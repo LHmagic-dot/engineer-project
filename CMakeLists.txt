@@ -1,0 +1,122 @@
+cmake_minimum_required(VERSION 3.22)
+
+#
+# 工训大赛 智能搬运车主控 —— 树莓派串口桥 + X42S 车轮 CAN 桥
+#
+# 本文件可自由修改；CubeMX 重新生成代码时不会覆盖它。
+# 应用层源文件都加在下面的 target_sources 里。
+#
+
+# CLion 默认的 Debug 配置不读 CMakePresets.json，不指定工具链就会拿 ARM gcc
+# 当 Windows 编译器去链接（报 unrecognized option '--major-image-version'）。
+# 这里兜底：没指定工具链时，用工程自带的 ARM 工具链文件。必须在 project() 之前。
+if(NOT CMAKE_TOOLCHAIN_FILE)
+    set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/gcc-arm-none-eabi.cmake")
+endif()
+
+# Setup compiler settings
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS ON)
+
+# Define the build type
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE "Debug")
+endif()
+
+# Set the project name
+set(CMAKE_PROJECT_NAME SmartHandling_RC)
+
+# Enable compile command to ease indexing with e.g. clangd
+set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
+
+# Core project settings
+project(${CMAKE_PROJECT_NAME})
+message("Build type: " ${CMAKE_BUILD_TYPE})
+
+# Enable CMake support for ASM and C languages
+enable_language(C ASM)
+
+# Create an executable object type
+add_executable(${CMAKE_PROJECT_NAME})
+
+# Add STM32CubeMX generated sources
+add_subdirectory(cmake/stm32cubemx)
+
+# Link directories setup
+target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
+    # Add user defined library search paths
+)
+
+# Add sources to executable
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE
+    # 应用层
+    Core/Src/app.c
+    Core/Src/uart_io.c
+    Core/Src/pi_link.c
+    Core/Src/can_bridge.c
+    Core/Src/slcan.c
+    Core/Src/tjc6_wire.c
+    Core/Src/tjc6_screen.c
+    Core/Src/tjc6_ui.c
+    Core/Src/nav_core.c
+    Core/Src/nav_bus.c
+    Core/Src/nav_io.c
+    Core/Src/mechanism_remote.c
+    Core/Src/mechanism_app.c
+    Core/Src/mechanism_port.c
+    Core/Src/actuator_frames.c
+    Core/Src/dm_j4310_yaw_guard.c
+    Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_i2c.c
+)
+
+# The localization adapter owns I2C1 without modifying CubeMX-generated config.
+# Apply consistently to the executable and generated HAL driver targets.
+target_compile_definitions(stm32cubemx INTERFACE HAL_I2C_MODULE_ENABLED)
+set_source_files_properties(Core/Src/mechanism_remote.c Core/Src/mechanism_app.c
+ Core/Src/mechanism_port.c Core/Src/actuator_frames.c Core/Src/dm_j4310_yaw_guard.c
+ PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-fstack-usage")
+
+# Add include paths
+target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
+    # Add user defined include paths
+)
+
+# Add project symbols (macros)
+target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
+    # Add user defined symbols
+)
+
+# 应用层按较严格的告警编译，HAL 驱动沿用默认设置
+set_source_files_properties(
+    Core/Src/app.c
+    Core/Src/uart_io.c
+    Core/Src/pi_link.c
+    Core/Src/can_bridge.c
+    Core/Src/slcan.c
+    PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra"
+)
+
+set_source_files_properties(Core/Src/nav_core.c Core/Src/nav_io.c Core/Src/nav_bus.c
+    PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-fstack-usage")
+
+# Remove wrong libob.a library dependency when using cpp files
+list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
+
+# Add linked libraries
+target_link_libraries(${CMAKE_PROJECT_NAME}
+    stm32cubemx
+
+    # Add user defined libraries
+)
+
+# 生成 .bin 和 .hex，便于烧录和校验。
+# 工程路径里有中文（工训大赛），传绝对路径会在 cmd 里被转码弄乱，
+# 所以这里只用文件名，命令本身就在 build 目录下执行。
+add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE_NAME:${CMAKE_PROJECT_NAME}> ${CMAKE_PROJECT_NAME}.bin
+    COMMAND ${CMAKE_OBJCOPY} -O ihex   $<TARGET_FILE_NAME:${CMAKE_PROJECT_NAME}> ${CMAKE_PROJECT_NAME}.hex
+    COMMAND ${CMAKE_SIZE} $<TARGET_FILE_NAME:${CMAKE_PROJECT_NAME}>
+    COMMAND ${CMAKE_COMMAND} -E sha256sum $<TARGET_FILE_NAME:${CMAKE_PROJECT_NAME}> ${CMAKE_PROJECT_NAME}.bin ${CMAKE_PROJECT_NAME}.hex
+    COMMENT "Generating .bin/.hex and printing size"
+)

@@ -1,0 +1,267 @@
+"""Recording tests use fake serial traffic and temporary D-drive files only."""
+import json
+import math
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+from sensor_log import SessionRecorder, marker_payload
+from sensor_log_export import export_session
+from test_sensor_view import PACKET
+
+
+class RecordingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(dir=str(Path(__file__).resolve().parents[1]/'cmake-build-debug'))
+        self.root=Path(self.tmp.name)
+        self.recorders=[]
+
+    def tearDown(self):
+        for r in self.recorders:
+            r.stop('test_cleanup');r.wait(3)
+        self.tmp.cleanup()
+
+    def recorder(self, **kwargs):
+        r=SessionRecorder(self.root, {'data_origin':'offline_test','port':'FAKE','drive_config':{}}, **kwargs)
+        self.recorders.append(r)
+        return r
+
+    def events(self,r):
+        self.assertTrue(r.wait(3))
+        return [json.loads(line) for line in r.path.read_text(encoding='utf-8').splitlines()]
+
+    def test_roundtrip_provenance_order_and_stop(self):
+        r=self.recorder()
+        self.assertTrue(r.record('rx_line',{'line':PACKET},host_ns=1234567))
+        self.assertTrue(r.record('marker',marker_payload('forward','start','','','begin')))
+        r.stop('operator_stop')
+        rows=self.events(r)
+        self.assertEqual(rows[0]['kind'],'session_start')
+        self.assertEqual(rows[0]['payload']['data_origin'],'offline_test')
+        self.assertEqual(rows[1]['host_monotonic_ns'],1234567)
+        self.assertEqual([x['seq'] for x in rows],list(range(len(rows))))
+        self.assertEqual(rows[-1]['kind'],'session_end')
+        self.assertEqual(rows[-1]['payload']['reason'],'operator_stop')
+        self.assertTrue(r.snapshot()['complete'])
+        self.assertFalse(r.record('rx_line',{'line':'too late'}))
+        json.loads((r.directory/'status.json').read_text(encoding='utf-8'))
+
+    def test_full_queue_never_waits_for_disk(self):
+        gate=threading.Event();entered=threading.Event()
+        original=SessionRecorder._write_line
+        def blocked(rec, stream, value):
+            entered.set();gate.wait(2);return original(rec,stream,value)
+        with mock.patch.object(SessionRecorder,'_write_line',blocked):
+            r=self.recorder(queue_size=2)
+            self.assertTrue(entered.wait(1))
+            t=time.monotonic()
+            results=[r.record('rx_line',{'line':str(i)}) for i in range(10)]
+            elapsed=time.monotonic()-t
+            self.assertLess(elapsed,.2)
+            self.assertEqual(sum(results),2)
+            self.assertEqual(r.snapshot()['dropped'],8)
+            r.stop('full');gate.set();rows=self.events(r)
+        self.assertEqual(rows[-1]['payload']['dropped'],8)
+        self.assertEqual(r.snapshot()['written'],2)
+
+    def test_disk_failure_is_visible_and_does_not_raise_on_record(self):
+        with mock.patch.object(SessionRecorder,'_write_line',side_effect=OSError('disk full')):
+            r=self.recorder();self.assertTrue(r.wait(2))
+        self.assertIn('disk full',r.snapshot()['error'])
+        self.assertFalse(r.snapshot()['complete'])
+        self.assertFalse(r.record('rx_line',{'line':'cannot write'}))
+
+    def test_multiple_producers_and_isolated_sessions(self):
+        a=self.recorder();b=self.recorder()
+        self.assertNotEqual(a.directory,b.directory)
+        threads=[threading.Thread(target=lambda k=k:[a.record('test',{'producer':k,'i':i}) for i in range(50)]) for k in range(3)]
+        for t in threads:t.start()
+        for t in threads:t.join()
+        a.stop('done');rows=self.events(a)
+        self.assertEqual(len([x for x in rows if x['kind']=='test']),150)
+        self.assertEqual(len({x['seq'] for x in rows}),len(rows))
+
+    def test_marker_numbers_are_explicit_optional_and_finite(self):
+        p=marker_payload('forward','end','1000','90','尺量')
+        self.assertEqual(p['reference_distance_mm'],1000.)
+        self.assertEqual(p['reference_yaw_deg'],90.)
+        self.assertEqual(p['reference_origin'],'operator_reported_not_verified')
+        blank=marker_payload('static','start','','','')
+        self.assertIsNone(blank['reference_distance_mm'])
+        for v in ['nan','inf','x']:
+            with self.assertRaises(ValueError):marker_payload('forward','end',v,'','')
+        with self.assertRaises(ValueError):marker_payload('not_a_case','start','','','')
+
+    def test_passive_bridge_hooks_do_not_write_commands(self):
+        import x42s
+        r=self.recorder();b=x42s.SlcanBridge.__new__(x42s.SlcanBridge)
+        b._recorder=None;b._wlock=threading.Lock();b.telemetry=__import__('sensor_view').TelemetryStore()
+        b.errors=0;b.on_frame=lambda *args:None
+        writes=[]
+        class FakeSerial:
+            def write(self,data):writes.append(data);return len(data)
+        b.ser=FakeSerial();b.attach_recorder(r)
+        self.assertEqual(writes,[])
+        b._write('V\r');b._handle_line(PACKET);b._handle_line('T0000020073600000100006B')
+        b.detach_recorder(r)
+        self.assertEqual(writes,[b'V\r'])
+        r.stop('done');rows=self.events(r)
+        self.assertEqual(len([x for x in rows if x['kind']=='rx_line']),2)
+        tx=[x for x in rows if x['kind']=='tx_write']
+        self.assertEqual(tx[0]['payload']['accepted_bytes'],2)
+
+    def test_export_does_not_invent_pose_or_accept_corrupt_wheel_feedback(self):
+        r=self.recorder()
+        r.record('rx_line',{'line':PACKET+' fe=0'})
+        r.record('rx_line',{'line':'T0000020073600000100006B'})
+        r.record('rx_line',{'line':'T0000030073601000100006B'})
+        r.record('rx_line',{'line':'T00000200736000001000000'})
+        r.record('marker',marker_payload('forward','end','1000','','尺量'))
+        r.stop('done');self.events(r)
+        output=self.root/'export';summary=export_session(r.directory,output)
+        self.assertEqual(summary['data_origin'],'offline_test')
+        self.assertEqual(summary['imu_rows'],1)
+        self.assertEqual(summary['wheel_rows'],2)
+        self.assertGreaterEqual(summary['invalid_can_frames'],1)
+        self.assertFalse(summary['position_accuracy_validated'])
+        import csv
+        with (output/'wheels.csv').open(encoding='utf-8',newline='') as stream:rows=list(csv.DictReader(stream))
+        self.assertEqual([int(x['encoder_counts']) for x in rows],[65536,-65536])
+        with (output/'imu.csv').open(encoding='utf-8',newline='') as stream:row=next(csv.DictReader(stream))
+        self.assertAlmostEqual(float(row['ax_g']),-.045)
+        self.assertAlmostEqual(float(row['gz_rad_s']),1.)
+        with self.assertRaises(FileExistsError):export_session(r.directory,output)
+
+    def test_logger_exception_cannot_break_transport(self):
+        import x42s
+        b=x42s.SlcanBridge.__new__(x42s.SlcanBridge);b._wlock=threading.Lock()
+        class BadRecorder:
+            def record(self,*a,**kw):raise OSError('broken logger')
+        class Serial:
+            def write(self,data):return len(data)
+        b._recorder=BadRecorder();b.ser=Serial();b._write('\r')
+        self.assertGreater(b.recording_errors,0)
+
+    def test_gui_recording_and_markers_never_change_motor_targets(self):
+        import tkinter as tk
+        import keyboard_drive as kd
+        from test_keyboard_drive import make_ctrl
+        from sensor_view import TelemetryStore
+        root=tk.Tk();root.withdraw();ctrl=None
+        with mock.patch.object(kd,'RECORDING_ROOT',self.root), mock.patch.object(kd,'session_metadata',return_value={'data_origin':'offline_test','port':'FAKE'}):
+            try:
+                app=kd.App(root);bridge,ctrl=make_ctrl()
+                bridge.sensor_supported=True;bridge.port_name='FAKE';bridge.telemetry=TelemetryStore()
+                bridge.attach_recorder=lambda r:setattr(bridge,'recorder',r)
+                bridge.detach_recorder=lambda r:setattr(bridge,'recorder',None)
+                app.bridge,app.ctrl=bridge,ctrl
+                app.keys.actions=lambda:{'forward'};app.keys.focused=lambda:True
+                app.toggle_recording();r=app.recorder;self.recorders.append(r)
+                self.assertEqual(bridge.frames,[])
+                bridge.telemetry.accept(PACKET+' fe=0')
+                r.record('rx_line',{'line':PACKET+' fe=0'})
+                app.var_case.set('前进');app.var_phase.set('起点');app.add_marker()
+                app.toggle_arm();bridge.clear();app.tick()
+                self.assertEqual(dict(bridge.speed_frames()),{2:40,3:-40,1:40,4:-40})
+                before=list(bridge.frames)
+                app.var_phase.set('终点');app.var_distance.set('1000');app.add_marker()
+                self.assertEqual(bridge.frames,before)
+                app.var_distance.set('nan');app.add_marker()
+                self.assertEqual(bridge.frames,before)
+                app.toggle_recording();self.assertEqual(bridge.frames,before)
+                rows=self.events(r)
+                marks=[x for x in rows if x['kind']=='marker']
+                self.assertEqual(len(marks),2)
+                self.assertEqual(marks[-1]['payload']['reference_distance_mm'],1000.)
+                self.assertTrue(any(x['kind']=='control_state' for x in rows))
+                app.emergency_stop();self.assertFalse(app.armed)
+                self.assertEqual(sorted(mid for mid,d in bridge.frames if d[:2]==b'\xfe\x98'),[1,2,3,4])
+                root.update_idletasks()
+                self.assertLessEqual(root.winfo_reqwidth(),1280)
+                self.assertLessEqual(root.winfo_reqheight(),740)
+            finally:
+                if ctrl is not None:ctrl._running=False;ctrl._thread.join(timeout=1)
+                root.destroy()
+
+    def test_gui_refuses_start_while_driving_and_stops_on_disconnect(self):
+        import tkinter as tk
+        import keyboard_drive as kd
+        from test_keyboard_drive import make_ctrl
+        root=tk.Tk();root.withdraw();ctrl=None
+        with mock.patch.object(kd,'RECORDING_ROOT',self.root), mock.patch.object(kd,'session_metadata',return_value={'data_origin':'offline_test','port':'FAKE'}):
+            try:
+                app=kd.App(root);bridge,ctrl=make_ctrl();bridge.port_name='FAKE';bridge.sensor_supported=True
+                bridge.attach_recorder=lambda r:None;bridge.detach_recorder=lambda r:None
+                app.bridge,app.ctrl=bridge,ctrl;app.armed=True
+                app.toggle_recording();self.assertIsNone(app.recorder)
+                app.armed=False;app.toggle_recording();r=app.recorder;self.recorders.append(r)
+                app.disconnect();rows=self.events(r)
+                self.assertEqual(rows[-1]['payload']['reason'],'disconnect')
+                self.assertIsNone(app.bridge)
+            finally:
+                if ctrl is not None:ctrl._running=False;ctrl._thread.join(timeout=1)
+                root.destroy()
+
+    def test_export_truncated_and_invalid_samples_stay_explicit(self):
+        r=self.recorder()
+        r.record('rx_line',{'line':PACKET.replace('iv=1','iv=0')+' fe=0'})
+        r.record('rx_line',{'line':'T000002005350000286B'})
+        r.record('rx_line',{'line':'T0000030043C03016B'})
+        r.record('marker',marker_payload('static','start','','',''))
+        r.stop('done');rows=self.events(r)
+        # Emulate a forced termination: no session_end, incomplete last JSON line.
+        r.path.write_text('\n'.join(json.dumps(x) for x in rows[:-1])+'\n{"seq":',encoding='utf-8')
+        summary=export_session(r.directory,self.root/'incomplete_export')
+        self.assertFalse(summary['clean_session_end'])
+        self.assertEqual(summary['damaged_json_lines'],1)
+        self.assertFalse(summary['capture_complete'])
+        import csv
+        with (self.root/'incomplete_export'/'imu.csv').open(encoding='utf-8',newline='') as f:imu=list(csv.DictReader(f))
+        self.assertEqual(imu[0]['valid'],'0')
+        self.assertEqual(imu[0]['ax_g'],'')
+        with (self.root/'incomplete_export'/'wheels.csv').open(encoding='utf-8',newline='') as f:wheel=list(csv.DictReader(f))
+        self.assertEqual(wheel[0]['motor_rpm'],'40')
+        self.assertEqual(wheel[1]['encoder_counts'],'')
+        self.assertEqual(wheel[1]['status_h'],'3')
+        self.assertEqual(wheel[1]['status_m'],'1')
+
+    def test_export_corrupt_sequence_is_not_a_complete_capture(self):
+        r=self.recorder();r.record('rx_line',{'line':PACKET});r.stop('done')
+        rows=self.events(r);rows[1]['seq']=99
+        r.path.write_text(''.join(json.dumps(x)+'\n' for x in rows),encoding='utf-8')
+        summary=export_session(r.directory,self.root/'bad_sequence')
+        self.assertGreater(summary['sequence_errors'],0)
+        self.assertFalse(summary['capture_complete'])
+
+    def test_status_file_reports_writer_finished(self):
+        r=self.recorder();r.stop('done');self.events(r)
+        state=json.loads((r.directory/'status.json').read_text(encoding='utf-8'))
+        self.assertTrue(state['finished'])
+
+    def test_live_metadata_does_not_claim_device_firmware_is_verified(self):
+        from sensor_log import session_metadata
+        p=Path(__file__).resolve().parents[1]
+        data=session_metadata(p,'FAKE',{'reverse':{'RF':True}},True)
+        self.assertEqual(data['data_origin'],'live_serial')
+        self.assertFalse(data['geometry_calibrated_by_recording'])
+        self.assertIn('local_firmware_candidates_not_device_verified',data)
+        self.assertIn('Core/Inc/nav_config.h',data['source_sha256'])
+
+    def test_export_tracks_timing_and_gyro_without_claiming_sample_rate(self):
+        r=self.recorder()
+        p=PACKET+' fe=0'
+        r.record('rx_line',{'line':p},host_ns=r.started_ns+100000000)
+        # Same MCU sample read again; must not look like a new IMU observation.
+        r.record('rx_line',{'line':p},host_ns=r.started_ns+300000000)
+        p=p.replace('t=1000','t=1200').replace('it=990','it=1190')
+        r.record('rx_line',{'line':p},host_ns=r.started_ns+500000000)
+        r.stop('done');self.events(r)
+        summary=export_session(r.directory,self.root/'timed')
+        self.assertEqual(summary['repeated_mcu_sample_timestamps'],1)
+        self.assertAlmostEqual(summary['imu_arrival_interval_ms']['mean'],200.)
+        self.assertTrue(summary['capture_complete'])
+
+if __name__=='__main__':unittest.main()

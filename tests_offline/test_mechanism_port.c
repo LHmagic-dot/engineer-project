@@ -1,0 +1,330 @@
+/* Compile the actual hardware adapter against an in-memory HAL, never a device. */
+#define __MAIN_H
+#include <stdint.h>
+#include <stdbool.h>
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+typedef struct {uint32_t ESR,TSR;} CAN_TypeDef;
+typedef struct {CAN_TypeDef *Instance;struct{uint32_t Prescaler,Mode,SyncJumpWidth,TimeSeg1,TimeSeg2,ReceiveFifoLocked,TransmitFifoPriority;}Init;} CAN_HandleTypeDef;
+typedef struct {uint32_t Pin,Mode,Speed,Alternate,Pull;} GPIO_InitTypeDef;
+typedef struct {uint32_t StdId,ExtId,IDE,RTR,DLC;} CAN_TxHeaderTypeDef;
+typedef CAN_TxHeaderTypeDef CAN_RxHeaderTypeDef;
+typedef struct {uint32_t FilterBank,SlaveStartFilterBank,FilterMode,FilterScale,FilterIdHigh,FilterIdLow,FilterMaskIdHigh,FilterMaskIdLow,FilterFIFOAssignment,FilterActivation;} CAN_FilterTypeDef;
+typedef struct {uint32_t CR1,CCER,PSC,ARR,CCMR1,CCMR2,EGR,CCR1,CCR2,CCR3,CNT;} Timer;
+static Timer timer;static struct{uint32_t CFGR;} rcc={1};static CAN_TypeDef can2;
+#define TIM4 (&timer)
+#define RCC (&rcc)
+#define CAN2 (&can2)
+#define GPIOB 2
+#define GPIOD 4
+#define GPIOE 5
+#define GPIO_PIN_12 4096u
+#define GPIO_PIN_13 8192u
+#define GPIO_PIN_14 16384u
+#define GPIO_MODE_AF_PP 2
+#define GPIO_MODE_INPUT 0
+#define GPIO_SPEED_FREQ_VERY_HIGH 3
+#define GPIO_SPEED_FREQ_LOW 0
+#define GPIO_AF9_CAN2 9
+#define GPIO_AF2_TIM4 2
+#define GPIO_PULLUP 1
+#define GPIO_PULLDOWN 2
+#define GPIO_PIN_RESET 0
+#define CAN_TX_MAILBOX0 1u
+#define CAN_TX_MAILBOX1 2u
+#define CAN_TX_MAILBOX2 4u
+#define CAN_ID_STD 0
+#define CAN_ID_EXT 4u
+#define CAN_RTR_DATA 0
+#define CAN_MODE_NORMAL 0
+#define CAN_SJW_1TQ 0
+#define CAN_BS1_11TQ 0
+#define CAN_BS2_2TQ 0
+#define CAN_FILTERMODE_IDMASK 0
+#define CAN_FILTERSCALE_32BIT 0
+#define CAN_FILTER_FIFO0 0
+#define CAN_RX_FIFO0 0
+#define CAN_ESR_BOFF 4u
+#define CAN_ESR_EPVF 2u
+#define CAN_FLAG_FOV0 1u
+#define CAN_TSR_RQCP0 1u
+#define CAN_TSR_TXOK0 2u
+#define CAN_TSR_ABRQ0 128u
+#define RCC_CFGR_PPRE1 1u
+#define TIM_EGR_UG 1u
+#define TIM_CR1_ARPE 128u
+#define TIM_CR1_CEN 1u
+#define HAL_OK 0
+#define ENABLE 1
+#define __HAL_RCC_GPIOB_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_GPIOD_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_GPIOE_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_CAN1_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_CAN2_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_TIM4_CLK_ENABLE() ((void)0)
+static bool rx_overrun;
+#define __HAL_CAN_GET_FLAG(h,f) (rx_overrun)
+#define __HAL_CAN_CLEAR_FLAG(h,f) (rx_overrun=false)
+#ifdef TEST_DEPLOYED_CONFIG
+#include "board_CAN2_1M_X35_ID5_X28_ID6_DM4310_MANUAL_JOG.h"
+#else
+#define BOARD_CAN2_X_DM_SETUP_H
+#define RC_MANUAL_COMMISSIONING_AXES_MASK 0u
+#define RC_YAW_24V_WIRING_AND_ENVELOPE_VERIFIED 1
+#define RC_CAN2_PB13_PB12_CONFIRMED 1
+#ifndef RC_CAN2_COMMON_BITRATE
+#define RC_CAN2_COMMON_BITRATE 1000000u
+#endif
+#define RC_YAW_CAN_ID 1
+#define RC_YAW_MASTER_ID 0
+#define RC_LIFT_X_CAN_CONFIRMED 1
+#define RC_EXTEND_X_CAN_CONFIRMED 1
+#define RC_LIFT_LIMITS_DIRECTION_AND_LOAD_VERIFIED 1
+#define RC_EXTEND_LIMITS_DIRECTION_AND_LOAD_VERIFIED 1
+#define RC_LIFT_CAN_ID 5
+#define RC_EXTEND_CAN_ID 6
+#define RC_LIFT_DIRECTION 1
+#define RC_EXTEND_DIRECTION -1
+#define RC_AXIS_SPEED_LIMIT_RPM10 100
+#define RC_AXIS_ACCEL_RPM_S 50
+#define RC_SERVO_PD12_PD13_PD14_VERIFIED 1
+#define RC_SERVO_SIGNAL_LOSS_STOPS_VERIFIED 1
+#define RC_GRIPPER_SERVO_KIND 1
+#define RC_TRIM_SERVO_KIND 1
+#define RC_CAROUSEL_SERVO_KIND 1
+#define RC_GRIPPER_NEUTRAL_US 1500
+#define RC_TRIM_NEUTRAL_US 1500
+#define RC_CAROUSEL_NEUTRAL_US 1500
+#define RC_SERVO_SPAN_US 100
+#define RC_LIMIT_GPIO GPIOE
+#define RC_YAW_NEG_PIN 1u
+#define RC_YAW_POS_PIN 2u
+#define RC_LIFT_NEG_PIN 4u
+#define RC_LIFT_POS_PIN 8u
+#define RC_EXTEND_NEG_PIN 16u
+#define RC_EXTEND_POS_PIN 32u
+#define RC_GRIPPER_NEG_PIN 64u
+#define RC_GRIPPER_POS_PIN 128u
+#define RC_TRIM_NEG_PIN 256u
+#define RC_TRIM_POS_PIN 512u
+#define RC_CAROUSEL_NEG_PIN 1024u
+#define RC_CAROUSEL_POS_PIN 2048u
+#endif
+static uint32_t now=1000;static uint16_t inputs;static unsigned pwm_pins_enabled,sends,can1_sends;
+static bool reject_stop,fail_init;static unsigned used_mailboxes;static unsigned init_count;
+static uint32_t abort_mask;static CAN_FilterTypeDef filters[3];static unsigned filter_count;
+#include "can_bridge.h"
+static CanFrame_t last_frame;
+static CanFrame_t rx_queue[32];static unsigned rx_head,rx_tail;
+static CanFrame_t sent_frames[512];
+static void write_register(uint32_t *reg,uint32_t value){
+ assert(reg==&can2.TSR);unsigned mask=0;
+ for(unsigned i=0;i<3;i++){
+  if(value&(CAN_TSR_RQCP0<<(8*i)))*reg&=~(0x0fu<<(8*i));
+  if(value&(CAN_TSR_ABRQ0<<(8*i))){mask|=1u<<i;used_mailboxes&=~(1u<<i);*reg|=CAN_TSR_RQCP0<<(8*i);}
+ }
+ if(mask)abort_mask=mask;
+}
+#define WRITE_REG(REG,VAL) write_register(&(REG),(VAL))
+uint32_t HAL_GetTick(void){return now;}
+uint32_t HAL_RCC_GetPCLK1Freq(void){return 42000000;}
+void HAL_GPIO_Init(unsigned port,GPIO_InitTypeDef *g){if(port==GPIOD&&g->Mode==GPIO_MODE_AF_PP)pwm_pins_enabled|=g->Pin;}
+int HAL_GPIO_ReadPin(unsigned port,uint16_t pin){(void)port;return (inputs&pin)!=0;}
+int HAL_CAN_AbortTxRequest(CAN_HandleTypeDef *h,uint32_t m){assert(h->Instance==CAN2);abort_mask=m;used_mailboxes&=~m;return 0;}
+uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *h){assert(h->Instance==CAN2);return 3u-((used_mailboxes&1u)!=0)-((used_mailboxes&2u)!=0)-((used_mailboxes&4u)!=0);}
+int HAL_CAN_AddTxMessage(CAN_HandleTypeDef *h,CAN_TxHeaderTypeDef *t,const uint8_t *d,uint32_t *box){
+ assert(h->Instance==CAN2);if(reject_stop&&t->IDE==CAN_ID_EXT&&d[0]==0xfe)return 1;
+ for(unsigned i=0;i<3;i++)if(!(used_mailboxes&(1u<<i))){
+  used_mailboxes|=1u<<i;*box=1u<<i;last_frame=(CanFrame_t){.id=t->IDE==CAN_ID_EXT?t->ExtId:t->StdId,.ext=t->IDE==CAN_ID_EXT,.rtr=t->RTR!=CAN_RTR_DATA,.dlc=(uint8_t)t->DLC};
+  memcpy(last_frame.data,d,t->DLC);assert(sends<512);sent_frames[sends++]=last_frame;return 0;
+ }return 1;
+}
+int HAL_CAN_Init(CAN_HandleTypeDef *h){assert(h->Instance==CAN2);assert(h->Init.Prescaler==(RC_CAN2_COMMON_BITRATE==500000u?6u:3u));init_count++;return fail_init?1:0;}
+int HAL_CAN_Start(CAN_HandleTypeDef *h){(void)h;return 0;}
+int HAL_CAN_Stop(CAN_HandleTypeDef *h){(void)h;return 0;}
+int HAL_CAN_ConfigFilter(CAN_HandleTypeDef *h,CAN_FilterTypeDef *f){assert(h->Instance==CAN2);assert(f->FilterBank>=14&&f->SlaveStartFilterBank==14);filters[filter_count++%3]=*f;return 0;}
+uint32_t HAL_CAN_GetRxFifoFillLevel(CAN_HandleTypeDef *h,uint32_t f){assert(h->Instance==CAN2);(void)f;return rx_head-rx_tail;}
+int HAL_CAN_GetRxMessage(CAN_HandleTypeDef *h,uint32_t f,CAN_RxHeaderTypeDef *hdr,uint8_t *data){
+ assert(h->Instance==CAN2);(void)f;if(rx_tail==rx_head)return 1;CanFrame_t r=rx_queue[rx_tail++%32];
+ *hdr=(CAN_RxHeaderTypeDef){.StdId=r.id,.ExtId=r.id,.IDE=r.ext?CAN_ID_EXT:CAN_ID_STD,.RTR=r.rtr?1:CAN_RTR_DATA,.DLC=r.dlc};memcpy(data,r.data,8);return 0;
+}
+bool CanBridge_IsOpen(void){return true;}
+bool CanBridge_Send(const CanFrame_t *f){(void)f;can1_sends++;return true;}
+bool CanBridge_PriorityStop(uint8_t a){(void)a;can1_sends++;return true;}
+#include "../Core/Src/mechanism_port.c"
+static void enqueue(CanFrame_t f){rx_queue[rx_head++%32]=f;}
+static void poll_once(uint32_t t){
+ now=t;can2.TSR=0;
+ for(unsigned i=0;i<3;i++)if(used_mailboxes&(1u<<i))can2.TSR|=3u<<(8*i);
+ used_mailboxes=0;MP_Service(now);can2.TSR=0;
+}
+static void poll_at(uint32_t t){while((uint32_t)(t-now)>10u)poll_once(now+10u);poll_once(t);}
+static void status_reply(unsigned id){enqueue((CanFrame_t){.ext=1,.id=id<<8,.dlc=4,.data={0x3c,3,1,0x6b}});}
+static void stopped_reply(unsigned id){enqueue((CanFrame_t){.ext=1,.id=id<<8,.dlc=5,.data={0x35,0,0,0,0x6b}});}
+static void refresh_status(unsigned i){
+ for(unsigned k=0;k<20&&(!status_waiting[i]||(uint32_t)(now-status_request[i])>=90u);k++)poll_at(now+10u);
+ assert(status_waiting[i]&&(uint32_t)(now-status_request[i])<90u);status_reply(step_id[i]);poll_at(now+1u);
+}
+static void confirm_stopped(unsigned i){
+ for(unsigned k=0;k<50&&(step_stopping&(1u<<i));k++){
+  unsigned before=sends;
+  poll_at(now+10u);
+  for(unsigned n=before;n<sends;n++)assert(!(sent_frames[n].ext&&sent_frames[n].data[0]==0xf3));
+  if(speed_waiting[i]){stopped_reply(step_id[i]);poll_at(now+1u);}
+  if(step_stopping&(1u<<i))for(unsigned n=before;n<sends;n++)assert(!(sent_frames[n].ext&&sent_frames[n].data[0]==0xf3));
+ }
+ assert(!(step_stopping&(1u<<i)));
+}
+static void prepare_axis(unsigned i){
+ refresh_status(i);assert(MP_EnableAxis(i+1u,now));
+ confirm_stopped(i);poll_at(now+10u);refresh_status(i);poll_at(now+1u);
+ assert(!MP_Busy()&&(MP_ReadyMask(now)&(1u<<(i+1u))));
+}
+int main(void){
+ MP_Init();assert(sends==0&&can1_sends==0&&pwm_pins_enabled==0&&TIM4->CCER==0);
+#ifdef TEST_DEPLOYED_CONFIG
+ assert(RC_CAN2_COMMON_BITRATE==1000000u);
+ assert(init_count==1&&filter_count==3);
+ assert(MP_ReadyMask(now)==0); /* Inert until actual feedback arrives. */
+ uint8_t neg,pos;MP_Limits(&neg,&pos);assert((neg&7u)==0&&(pos&7u)==0);
+ poll_at(1000);
+ /* Enabled feedback after boot cannot substitute for operator preparation. */
+ status_reply(5);poll_at(1010);assert(!(MP_ReadyMask(now)&2));
+ assert(!MP_Output(0,MR_LIFT,250));
+ for(unsigned k=0;k<20&&(!status_waiting[0]||(uint32_t)(now-status_request[0])>=90u);k++)poll_at(now+10u);
+ enqueue((CanFrame_t){.ext=1,.id=0x500,.dlc=4,.data={0x3c,3,0,0x6b}});poll_at(now+1u);
+ assert(!(MP_ReadyMask(now)&2));assert(MP_EnableAxis(MR_LIFT,now));
+ assert(MP_Busy()&&last_frame.data[0]==0xfe);
+ confirm_stopped(0);poll_at(now+10u);
+ bool enabled_sent=false;for(unsigned i=0;i<sends;i++)if(sent_frames[i].id==0x500&&sent_frames[i].dlc==5&&sent_frames[i].data[0]==0xf3){
+  const uint8_t enable[]={0xf3,0xab,1,0,0x6b};assert(memcmp(sent_frames[i].data,enable,5)==0);enabled_sent=true;
+ }
+ assert(enabled_sent);refresh_status(0);poll_at(now+1u);assert(!MP_Busy());
+ assert(MP_ReadyMask(now)&2);
+ /* Explicit preparation did not send any speed command. */
+ for(unsigned i=0;i<sends;i++)assert(sent_frames[i].data[0]!=0xf6);
+ /* Cancel a second preparation before stop confirmation: no late enable. */
+ for(unsigned i=0;i<20&&(!status_waiting[0]||(uint32_t)(now-status_request[0])>=90u);i++)poll_at(now+10u);
+ enqueue((CanFrame_t){.ext=1,.id=0x500,.dlc=4,.data={0x3c,3,0,0x6b}});poll_at(now+1u);
+ assert(MP_EnableAxis(MR_LIFT,now));unsigned before_cancel=sends;MP_StopAll();confirm_stopped(0);poll_at(now+100u);
+ for(unsigned i=before_cancel;i<sends;i++)assert(sent_frames[i].data[0]!=0xf3);
+ /* An already-enabled drive still needs a stop + fresh zero-speed confirmation. */
+ for(unsigned axis=0;axis<2;axis++){
+  refresh_status(axis);unsigned begin=sends;
+  assert(MP_EnableAxis(axis+1u,now));
+  assert(MP_Busy()&&sends>begin&&last_frame.data[0]==0xfe);
+  confirm_stopped(axis);poll_at(now+10u);refresh_status(axis);poll_at(now+1u);
+  assert(!MP_Busy());bool found=false;
+  for(unsigned n=begin;n<sends;n++){
+   assert(sent_frames[n].data[0]!=0xf6);
+   if(sent_frames[n].ext&&sent_frames[n].id==(uint32_t)step_id[axis]<<8&&sent_frames[n].data[0]==0xf3)found=true;
+  }
+  assert(found);
+ }
+ refresh_status(0);
+ refresh_status(1);
+ for(unsigned i=0;i<30&&!(MP_ReadyMask(now)&1u);i++){
+  poll_at(now+10u);if(yaw_probe_waiting)enqueue((CanFrame_t){.id=0,.dlc=8,.data={1,0,0x33,0x0a,1,0,0,0}});
+ }
+ assert((MP_ReadyMask(now)&7u)==7u);assert((MP_ReadyMask(now)&0x38u)==0);
+ assert(MP_Output(0,MR_LIFT,250));assert(last_frame.ext&&last_frame.id==0x500&&last_frame.data[5]==25);
+ assert(MP_Output(0,MR_LIFT,0));confirm_stopped(0);
+ refresh_status(1);assert(MP_Output(0,MR_EXTEND,-250));assert(last_frame.ext&&last_frame.id==0x600&&last_frame.data[1]==1&&last_frame.data[5]==25);
+ assert(MP_Output(0,MR_EXTEND,0));confirm_stopped(1);
+ for(unsigned i=0;i<30&&!(MP_ReadyMask(now)&1u);i++){
+  poll_at(now+10u);
+  if(yaw_probe_waiting)enqueue((CanFrame_t){.id=0,.dlc=8,.data={1,0,0x33,0x0a,1,0,0,0}});
+ }
+ assert(MP_Output(0,MR_YAW,250));assert(yaw.state==DM_PRECHECK);
+ poll_at(now+10u);assert(last_frame.id==0x7ff&&!last_frame.ext); /* Only parameter precheck, not a blind move. */
+ assert(MP_Output(0,MR_YAW,0));assert(yaw.state==DM_FAULT);
+ assert(!MP_Output(0,MR_GRIPPER,250));assert(pwm_pins_enabled==0);
+ puts("PASS shipped configuration: 1M CAN2, all three axes reachable by manual command, servo disabled, boot inert");return 0;
+#endif
+ if(RC_CAN2_COMMON_BITRATE==0u){
+  poll_at(1000);assert(init_count==0&&sends==0&&!(MP_ReadyMask(now)&7));
+  assert(!MP_Output(0,MR_LIFT,250));puts("PASS unknown CAN2 bitrate: no init/TX/motion");return 0;
+ }
+ assert(init_count==1&&filter_count==3);assert(filters[0].FilterMaskIdLow==6);
+ assert(filters[1].FilterIdLow==0x2804u&&filters[2].FilterIdLow==0x3004u);
+ assert(filters[1].FilterMaskIdHigh==0xffff&&filters[1].FilterMaskIdLow==0xfffe);
+ assert(MP_ReadyMask(now)==0x38);
+ CanFrame_t status={.ext=1,.id=0x500,.dlc=4,.data={0x3c,3,1,0x6b}};MP_OnCan(&status,now);
+ assert(!(MP_ReadyMask(now)&2)); /* CAN1 replies must never arm CAN2 axes. */
+ enqueue(status);poll_at(1000);assert(!(MP_ReadyMask(now)&2)); /* unsolicited */
+ status_reply(5);poll_at(1010);assert(!(MP_ReadyMask(now)&2));
+ poll_at(1025);status_reply(6);poll_at(1030);assert(!(MP_ReadyMask(now)&6));
+ prepare_axis(0);prepare_axis(1);refresh_status(0);
+ for(unsigned i=0;i<30&&!(MP_ReadyMask(now)&1u);i++){
+  poll_at(now+10u);if(yaw_probe_waiting)enqueue((CanFrame_t){.id=0,.dlc=8,.data={1,0,0x33,0x0a,1,0,0,0}});
+ }
+ assert((MP_ReadyMask(now)&7u)==7u);
+ assert(MP_Output(0,MR_LIFT,250));
+ const uint8_t expected[8]={0xf6,0,0,50,0,25,0,0x6b};
+ assert(last_frame.ext&&last_frame.id==0x500&&last_frame.dlc==8&&memcmp(last_frame.data,expected,8)==0);
+ /* Standard parameter traffic and extended traffic retain separate mailbox ownership. */
+ DM_Frame read={.id=0x7ff,.len=4,.data={1,0,0x33,0x0a}};assert(yaw_send(0,&read));
+ assert(MP_Output(0,MR_LIFT,0));assert(MP_Busy());
+ assert(abort_mask==1u);assert(last_frame.ext&&last_frame.id==0x500&&last_frame.data[0]==0xfe);
+ uint32_t stopped_at=now;
+ poll_at(stopped_at+50);stopped_reply(5);poll_at(stopped_at+60);assert(MP_Busy());
+ poll_at(stopped_at+100);stopped_reply(5);poll_at(stopped_at+110);assert(MP_Busy());
+ poll_at(stopped_at+150);stopped_reply(5);poll_at(stopped_at+160);assert(!MP_Busy());
+ TIM4->CNT=12000;assert(MP_Output(0,MR_GRIPPER,250));assert(TIM4->CCR1==1525&&(TIM4->CCER&1)&&TIM4->CNT==0);
+ assert(MP_Output(0,MR_GRIPPER,0));assert(TIM4->CCR1==1500&&MP_Busy());
+ uint32_t servo_stopped_at=now;
+ poll_at(servo_stopped_at+99);assert(TIM4->CCER&1);poll_at(servo_stopped_at+100);assert(!(TIM4->CCER&1)&&!MP_Busy());
+ inputs=RC_GRIPPER_POS_PIN;assert(!MP_Output(0,MR_GRIPPER,250));inputs=0;
+ /* A CAN2 wheel frame cannot populate CAN1 chassis telemetry. */
+ enqueue((CanFrame_t){.ext=1,.id=0x100,.dlc=5,.data={0x35,0,0,0,0x6b}});poll_at(now+1u);assert(wheel_seen==0);
+ /* Wrong IDE/packet/checksum/sign cannot become a good ZDT reply. */
+ refresh_status(1);uint32_t before=step_at[1];
+ CanFrame_t invalid={.id=0x600,.dlc=4,.data={0x3c,3,1,0x6b}};
+ enqueue(invalid);invalid.ext=1;invalid.id=0x601;enqueue(invalid);invalid.id=0x600;invalid.data[3]=0;enqueue(invalid);
+ poll_at(now+1u);assert(step_at[1]==before);
+ assert(MP_Output(0,MR_EXTEND,250));assert(last_frame.ext&&last_frame.id==0x600&&last_frame.dlc==8&&last_frame.data[1]==1&&last_frame.data[5]==25);
+ /* Failed stop submission is retained, retries target CAN2 ID6 only. */
+ reject_stop=true;assert(!MP_Output(0,MR_EXTEND,0));assert(MP_Busy());poll_at(now+100u);assert(MP_Busy());
+ reject_stop=false;confirm_stopped(1);
+ /* Negative command ACK latches a port fault and begins controlled stop. */
+ refresh_status(0);assert(MP_Output(0,MR_LIFT,250));
+ enqueue((CanFrame_t){.ext=1,.id=0x500,.dlc=3,.data={0xf6,0xe2,0x6b}});poll_at(now+1u);
+ assert(MP_Fault()&&MP_Busy());confirm_stopped(0);assert(MP_Reset());
+ refresh_status(0);assert(!(MP_ReadyMask(now)&2));assert(!MP_Output(0,MR_LIFT,250));prepare_axis(0);
+ /* Pending transfer failure faults the shared bus, not just the DM controller. */
+ refresh_status(0);assert(MP_Output(0,MR_LIFT,250));
+ now++;can2.TSR=1u;used_mailboxes=0;MP_Service(now);can2.TSR=0;
+ assert(can2_fault&&MP_Busy()&&MP_ReadyMask(now)==0);assert(!MP_Output(0,MR_EXTEND,250));
+ assert(!MP_Reset());assert(!can2_fault&&MP_Busy());confirm_stopped(0);assert(MP_Reset());
+ prepare_axis(0);
+ /* An ISR/service gap cannot publish pre-gap RX as fresh, or restart motion. */
+ refresh_status(0);assert(MP_Output(0,MR_LIFT,250));status_reply(5);poll_once(now+31u);
+ assert(can2_fault&&MP_Busy()&&!(step_seen&1u));assert(!MP_Reset());confirm_stopped(0);assert(MP_Reset());
+ /* FIFO overrun and bus-off also latch globally; explicit recovery never arms. */
+ rx_overrun=true;poll_at(now+1u);assert(can2_fault&&MP_ReadyMask(now)==0);assert(MP_Reset());
+ can2.ESR=CAN_ESR_BOFF;poll_at(now+1u);assert(can2_fault);can2.ESR=0;assert(MP_Reset());
+ can2_fault=true;fail_init=true;assert(!MP_Reset()&&!can2_ready&&can2_fault);
+ fail_init=false;assert(MP_Reset()&&can2_ready&&!can2_fault);
+ assert(!step_moving&&!step_stopping&&!DM_Active(&yaw));
+ /* Tick rollover preserves X read/stop deadlines. */
+ poll_once(UINT32_MAX-20u);prepare_axis(0);assert(MP_Output(0,MR_LIFT,250));
+ poll_at(now+10u);assert(MP_Output(0,MR_LIFT,0));confirm_stopped(0);assert(!MP_Fault());
+ /* A completed DM TX error must survive an X priority stop on another mailbox. */
+ poll_at(now+10u);assert(yaw_send(0,&read));
+ unsigned dm_box=0;for(unsigned i=0;i<3;i++)if(pending[i]&&pending_owner[i]==1)dm_box=i;
+ can2.TSR=CAN_TSR_RQCP0<<(8*dm_box);used_mailboxes&=~(1u<<dm_box);
+ assert(step_stop(0));assert(can2_fault);
+ assert(MP_Reset());
+ /* A cancelled speed-read ceases to qualify old replies immediately. */
+ assert(step_query(0,0x35,now));assert(speed_waiting[0]&&!speed_sent[0]);
+ assert(yaw_send(0,&read));
+ CanFrame_t extra={.ext=1,.id=0x600,.dlc=2,.data={0x3c,0x6b}};
+ assert(can2_send(&extra,6,false));assert(HAL_CAN_GetTxMailboxesFreeLevel(&mechanism_can2)==0);
+ assert(step_stop(0));assert(!speed_waiting[0]&&!speed_sent[0]);
+ bool dm_pending=false,other_pending=false;
+ for(unsigned i=0;i<3;i++){dm_pending|=pending[i]&&pending_owner[i]==1;other_pending|=pending[i]&&pending_owner[i]==6;}
+ assert(dm_pending&&other_pending);poll_at(now+1u);
+ assert(can1_sends==0);
+ puts("PASS shared CAN2: X units/IDs, filters, reply isolation, owner aborts, stop retries, TX errors, gaps, overflow, bus-off; servo regression");return 0;
+}

@@ -1,0 +1,84 @@
+"""Offline Tk smoke test. Opens only test windows; never creates a serial bridge."""
+import sys
+import time
+from pathlib import Path
+import tkinter as tk
+import ctypes
+from ctypes import wintypes
+from PIL import ImageGrab
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'pc_remote'))
+import keyboard_drive as kd
+import x42s
+
+root=tk.Tk()
+out=Path(__file__).resolve().parents[1]/'cmake-build-debug'/'ui_checked'
+out.mkdir(exist_ok=True)
+old=x42s.list_ports
+x42s.list_ports=lambda:[]
+def capture(window,path):
+    user32=ctypes.windll.user32
+    user32.SetThreadDpiAwarenessContext.argtypes=[ctypes.c_void_p]
+    user32.SetThreadDpiAwarenessContext.restype=ctypes.c_void_p
+    old_context=user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    try:
+        rect=wintypes.RECT()
+        hwnd=user32.GetParent(window.winfo_id())
+        assert user32.GetWindowRect(hwnd,ctypes.byref(rect))
+        ImageGrab.grab(bbox=(rect.left,rect.top,rect.right,rect.bottom)).save(path)
+    finally:user32.SetThreadDpiAwarenessContext(old_context)
+try:
+    app=kd.App(root)
+    root.geometry('+25+25')
+    root.update()
+    assert app.bridge is None and app.ctrl is None and not app.armed
+    assert root.winfo_reqwidth()<=1280 and root.winfo_reqheight()<=800
+    root.lift();root.update();time.sleep(.15)
+    capture(root,out/'chassis_remote_offline.png')
+    app.mechanisms.open()
+    window=app.mechanisms.window
+    window.geometry('+40+40');window.lift();window.update();time.sleep(.15)
+    assert len(app.mechanisms.buttons)==6
+    assert all(b.instate(['disabled']) for pair in app.mechanisms.buttons for b in pair)
+    assert window.winfo_reqwidth()<=900 and window.winfo_reqheight()<=600
+    for pair in app.mechanisms.buttons:
+        for b in pair:assert b.winfo_width()>=60 and b.winfo_height()>=20
+    capture(window,out/'mechanisms_locked_offline.png')
+    class FakeBridge:
+        alive=True
+        def __init__(self):
+            self.writes=[]
+            self.mechanism_status=(time.monotonic(),'U,ok=1,ready=07,armed=0,fault=0,axis=255,token=00000000,seq=0000,neg=38,pos=38,busy=0')
+        def _write(self,text):self.writes.append(text)
+    fake=FakeBridge();app.bridge=fake
+    app.mechanisms.tick()
+    assert all(not b.instate(['disabled']) for pair in app.mechanisms.buttons[:3] for b in pair)
+    assert all(b.instate(['disabled']) for pair in app.mechanisms.buttons[3:] for b in pair)
+    assert not any(x.startswith(('UJ','UE','UA')) for x in fake.writes)
+    app.mechanisms.enable_axis(1);assert fake.writes[-1]=='UE1\rU?\r'
+    app.mechanisms.enable_axis(2);assert fake.writes[-1]=='UE2\rU?\r'
+    # No jog intent exists while preparing: close must still cancel firmware work.
+    assert app.mechanisms.client.intent is None
+    app.mechanisms.close();assert fake.writes[-1]=='US\r'
+    assert app.mechanisms.window is None
+    # Deterministic focus tests avoid relying on the desktop window manager.
+    class FocusWindow:
+        def __init__(self):self.focused=None;self.destroyed=False
+        def winfo_exists(self):return True
+        def focus_displayof(self):return self.focused
+        def winfo_toplevel(self):return self
+        def destroy(self):self.destroyed=True
+    focus=FocusWindow();app.mechanisms.window=focus
+    app.mechanisms.enable_axis(1);before=len(fake.writes)
+    focus.focused=focus;app.mechanisms.check_focus();assert len(fake.writes)==before
+    focus.focused=None;app.mechanisms.check_focus();assert fake.writes[-1]=='US\r'
+    focus.focused=root;app.mechanisms.enable_axis(2)
+    app.mechanisms.check_focus();assert fake.writes[-1]=='US\r'
+    def broken_write(text):raise OSError('simulated link loss')
+    fake._write=broken_write
+    app.mechanisms.close();assert focus.destroyed and app.mechanisms.window is None
+    app.bridge=None
+    print('PASS simulated online UI: three motor axes enabled, servo axes disabled, explicit prepare buttons')
+    print('PASS Tk layout, six axes locked, no serial bridge, no armed outputs')
+finally:
+    x42s.list_ports=old
+    root.destroy()

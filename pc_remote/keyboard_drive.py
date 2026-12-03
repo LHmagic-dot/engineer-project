@@ -1,0 +1,645 @@
+"""键盘开车：像玩游戏一样用键盘控制四轮麦克纳姆小车（经 STM32 串口转 CAN）。
+
+    W / S       前进 / 后退            ↑ / ↓   前进 / 后退
+    A / D       左平移 / 右平移         ← / →   原地左转 / 右转
+    Q / E       原地左转 / 右转
+    1 / 2 / 3   换挡（低 / 中 / 高速）
+    Enter       解锁 / 锁定（解锁后按键才会让车动）
+    空格 / Esc   急停并锁定
+
+按住才走，松手就停；窗口不在前台、界面卡住、串口断开都会自动停车。
+第一次使用先把车架空，在右侧逐个“测试”轮子校准方向。
+用法：python keyboard_drive.py
+      python keyboard_drive.py --smooth    平滑试验模式：只有 1 档，单轮不超过 40 RPM，
+                                           起步和松手各用约 0.1 秒缓变；出任何状况都立即
+                                           下发停止并锁定，松开所有按键后才能重新解锁。
+"""
+import argparse
+import collections
+import ctypes
+from dataclasses import asdict, replace
+import os
+from pathlib import Path
+import sys
+import time
+import tkinter as tk
+from tkinter import ttk
+import serial
+import drive
+import x42s
+from sensor_view import ImuPanel, SensorWindow
+from sensor_log import SessionRecorder, marker_payload, session_metadata
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'drive_config.json')
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+RECORDING_ROOT = PROJECT_ROOT / 'recordings'
+EXPERIMENTS = {'静止': 'static', '前进': 'forward', '后退': 'backward', '左移': 'left', '右移': 'right', '左转': 'ccw', '右转': 'cw', '矩形': 'rectangle', '自定义': 'custom'}
+MARKER_PHASES = {'起点': 'start', '终点': 'end', '备注': 'note'}
+TICK_MS = 40
+TEST_SECONDS = 1.5
+TYPING_CLASSES = ('TEntry', 'Entry', 'TSpinbox', 'Spinbox', 'TCombobox')
+FONT = 'Microsoft YaHei UI'
+
+def typing_focus(root):
+    """焦点在输入框里时，字母和数字是在打字，不能当驾驶按键。"""
+    try:
+        w = root.focus_get()
+    except (KeyError, tk.TclError):
+        return False
+    return w is not None and w.winfo_class() in TYPING_CLASSES
+
+class KeyReader:
+    """现在按住了哪些驾驶动作。
+
+    Windows 上直接读物理按键状态（GetAsyncKeyState）：不受输入法、按键连发、
+    漏掉 KeyRelease 的影响。只在本窗口处于前台时读，在别的程序里打字不会开车。
+    其他系统退回到 Tk 的 KeyPress / KeyRelease 事件。
+    """
+
+    def __init__(self, root):
+        self.root = root
+        self.win = sys.platform == 'win32'
+        self.held = set()
+        if self.win:
+            u = self.user32 = ctypes.windll.user32
+            u.GetAsyncKeyState.restype = ctypes.c_short
+            u.GetForegroundWindow.restype = ctypes.c_void_p
+            u.GetAncestor.restype = ctypes.c_void_p
+            u.GetAncestor.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+        else:
+            root.bind_all('<KeyPress>', lambda e: self.held.add(e.keysym.lower()), add='+')
+            root.bind_all('<KeyRelease>', lambda e: self.held.discard(e.keysym.lower()), add='+')
+
+    def focused(self):
+        """本程序窗口是否在前台。"""
+        if self.win:
+            top = self.user32.GetAncestor(self.root.winfo_id(), 2)
+            return bool(top) and top == self.user32.GetForegroundWindow()
+        return self.root.focus_displayof() is not None
+
+    def actions(self):
+        if not self.focused() or typing_focus(self.root):
+            self.held.clear()
+            return set()
+        if self.win:
+            keys = [k for k, vk in drive.VK.items() if self.user32.GetAsyncKeyState(vk) & 32768]
+        else:
+            keys = self.held
+        return {drive.KEY_ACTIONS[k] for k in keys if k in drive.KEY_ACTIONS}
+
+def disable_ime(root):
+    """中文输入法会把空格、数字吞成候选词，驾驶窗口里把它关掉。"""
+    if sys.platform != 'win32':
+        return
+    try:
+        user32, imm32 = (ctypes.windll.user32, ctypes.windll.imm32)
+        user32.GetAncestor.restype = ctypes.c_void_p
+        user32.GetAncestor.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+        imm32.ImmAssociateContextEx.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint)
+        hwnd = user32.GetAncestor(root.winfo_id(), 2)
+        imm32.ImmAssociateContextEx(hwnd, None, 1)
+    except (AttributeError, OSError):
+        pass
+
+class App:
+
+    def __init__(self, root):
+        self.root = root
+        self.cfg = drive.DriveConfig.load(CONFIG_PATH)
+        self.planner = None
+        self.tick_ms = TICK_MS
+        self.bridge = None
+        self.ctrl = None
+        self.sensor_window = None
+        self.recorder = None
+        self._recorders = []
+        self._recorded_state = None
+        self._recording_error_shown = False
+        self.armed = False
+        self.gear = 1
+        self.test_wheel = None
+        self.sent = {mid: 0 for mid in drive.WHEEL_ID.values()}
+        self.speeds = {w: 0 for w in drive.WHEELS}
+        self.requested_speeds = {w: 0 for w in drive.WHEELS}
+        self.active = set()
+        self._log_queue = collections.deque()
+        self._ready = False
+        self.keys = KeyReader(root)
+        root.title('键盘开车 · 麦克纳姆四轮（STM32 串口转 CAN）')
+        root.resizable(False, False)
+        self._build_top()
+        self._build_body()
+        self._build_bottom()
+        from mechanism_panel import MechanismPanel
+        self.mechanisms = MechanismPanel(self)
+        root.title('整车遥控 · 底盘 / 机械臂 / 物料转盘 · OPS 未安装')
+        self._ready = True
+        root.bind_all('<space>', lambda e: self.emergency_stop())
+        root.bind_all('<Escape>', lambda e: self.emergency_stop())
+        root.bind_all('<Return>', lambda e: None if typing_focus(root) or e.widget.winfo_toplevel() is not root else self.toggle_arm())
+        for i in range(3):
+            root.bind_all(str(i + 1), lambda e, i=i: self.set_gear(i))
+        root.protocol('WM_DELETE_WINDOW', self.on_close)
+        root.after(200, lambda: disable_ime(root))
+        self.log('第一次用：先把车架空（四轮离地），连接后在右侧逐个点“测试”，轮子顶部往车尾转的就勾上“反向”。')
+        root.after(self.tick_ms, self.tick)
+
+    def _build_top(self):
+        top = ttk.Frame(self.root, padding=(8, 8, 8, 0))
+        top.pack(fill='x')
+        ttk.Label(top, text='串口').pack(side='left')
+        ports = x42s.list_ports()
+        self.var_port = tk.StringVar(value='COM9' if 'COM9' in ports else ports[0] if ports else '')
+        ttk.Combobox(top, textvariable=self.var_port, values=ports, width=8).pack(side='left', padx=4)
+        self.btn_conn = ttk.Button(top, text='连接', takefocus=False, command=self.toggle_connect)
+        self.btn_conn.pack(side='left', padx=4)
+        self.lbl_conn = ttk.Label(top, text='未连接', foreground='gray')
+        self.lbl_conn.pack(side='left', padx=8)
+        ttk.Button(top, text='机械臂 / 物料转盘', takefocus=False, command=lambda: self.mechanisms.open()).pack(side='left', padx=4)
+        ttk.Label(top, text='WASD 平移  QE 转向  1/2/3 换挡  Enter 解锁  空格急停', foreground='#555').pack(side='right')
+
+    def _build_body(self):
+        body = ttk.Frame(self.root, padding=8)
+        body.pack(fill='x')
+        self.canvas = tk.Canvas(body, width=460, height=420, bg='#1e1e24', highlightthickness=0, takefocus=True)
+        self.canvas.pack(side='left')
+        self.canvas.bind('<Button-1>', lambda e: self.canvas.focus_set())
+        side = ttk.Frame(body, padding=(12, 0, 0, 0))
+        side.pack(side='left', fill='y')
+        cal = ttk.LabelFrame(side, text=' 方向校准（架空后逐个测试） ', padding=8)
+        cal.pack(fill='x')
+        self.var_rev = {}
+        for r, w in enumerate(drive.WHEELS):
+            ttk.Label(cal, text=f'{drive.WHEEL_NAME[w]} ID{drive.WHEEL_ID[w]}', width=9).grid(row=r, column=0, sticky='w')
+            v = self.var_rev[w] = tk.BooleanVar(value=self.cfg.reverse[w])
+            v.trace_add('write', self._on_setting)
+            ttk.Checkbutton(cal, text='反向', variable=v, takefocus=False).grid(row=r, column=1, padx=6)
+            ttk.Button(cal, text='测试', width=6, takefocus=False, state='normal', command=lambda w=w: self.test_one(w)).grid(row=r, column=2, pady=1)
+        self.var_swap = tk.BooleanVar(value=self.cfg.strafe_swap)
+        self.var_swap.trace_add('write', self._on_setting)
+        ttk.Checkbutton(cal, text='按 A 往右走时勾上（左右对调）', variable=self.var_swap, takefocus=False).grid(row=4, column=0, columnspan=3, sticky='w', pady=(6, 0))
+        spd = ttk.LabelFrame(side, text=' 速度（电机转速 RPM） ', padding=8)
+        spd.pack(fill='x', pady=8)
+        rows = [(f'{i + 1} 档', self.cfg.gears[i], 1, 600, 5) for i in range(3)]
+        rows += [('单轮上限', self.cfg.max_rpm, 5, 600, 10), ('加速度档', self.cfg.acc, 1, 255, 1)]
+        spin_vars = []
+        for r, (label, value, lo, hi, step) in enumerate(rows):
+            ttk.Label(spd, text=label).grid(row=r, column=0, sticky='w')
+            v = tk.IntVar(value=value)
+            v.trace_add('write', self._on_setting)
+            ttk.Spinbox(spd, from_=lo, to=hi, increment=step, textvariable=v, width=6).grid(row=r, column=1, padx=6, pady=1)
+            spin_vars.append(v)
+        self.var_gear, (self.var_max, self.var_acc) = (spin_vars[:3], spin_vars[3:])
+        ttk.Label(spd, text='转向力度').grid(row=5, column=0, sticky='w')
+        self.var_rot = tk.DoubleVar(value=self.cfg.rot_ratio)
+        self.var_rot.trace_add('write', self._on_setting)
+        ttk.Scale(spd, from_=0.1, to=1.0, variable=self.var_rot, length=100, takefocus=False).grid(row=5, column=1, padx=6)
+        ttk.Button(side, text='使能四轮电机', takefocus=False, command=self.enable_all).pack(fill='x')
+        ttk.Button(side, text='保存设置', takefocus=False, command=self.save_config).pack(fill='x', pady=4)
+        self.imu_panel = ImuPanel(body)
+        self.imu_panel.refresh(None)
+        model = ttk.Frame(body, padding=(12, 0, 0, 0))
+        model.pack(side='left', fill='y')
+        ttk.Label(model, text='V2 机构参考', font=(FONT, 11)).pack(anchor='w', pady=(4, 12))
+        image_path = PROJECT_ROOT / 'assets' / 'v2_mechanism_reference.png'
+        if image_path.is_file():
+            self.model_image = tk.PhotoImage(file=str(image_path))
+            ttk.Label(model, image=self.model_image).pack()
+        ttk.Label(model, text='当前：人工遥控', font=(FONT, 11)).pack(anchor='w', pady=(18, 6))
+        ttk.Label(model, text='OPS：未安装').pack(anchor='w', pady=4)
+        ttk.Label(model, text='自动任务：未启用').pack(anchor='w', pady=4)
+        ttk.Label(model, text='CAN2 1M：三个轴人工点动').pack(anchor='w', pady=4)
+
+    def _build_bottom(self):
+        bottom = ttk.Frame(self.root, padding=(8, 0, 8, 8))
+        bottom.pack(fill='x')
+        row = ttk.Frame(bottom)
+        row.pack(fill='x')
+        self.btn_arm = tk.Button(row, text='解锁驾驶（Enter）', font=(FONT, 12, 'bold'), bg='#2e7d32', fg='white', takefocus=False, command=self.toggle_arm)
+        self.btn_arm.pack(side='left', ipadx=8, ipady=4)
+        tk.Button(row, text='急停（空格）', font=(FONT, 12, 'bold'), bg='#c62828', fg='white', takefocus=False, command=self.emergency_stop).pack(side='left', padx=10, ipadx=8, ipady=4)
+        self.btn_record = ttk.Button(row, text='开始记录', takefocus=False, command=self.toggle_recording)
+        self.btn_record.pack(side='left', padx=6)
+        self.lbl_record = ttk.Label(row, text='未记录', width=29, anchor='w')
+        self.lbl_record.pack(side='left', padx=6)
+        marks = ttk.Frame(bottom)
+        marks.pack(fill='x', pady=(5, 0))
+        self.var_case = tk.StringVar(value='静止')
+        self.var_phase = tk.StringVar(value='起点')
+        self.var_distance = tk.StringVar()
+        self.var_yaw = tk.StringVar()
+        self.var_note = tk.StringVar()
+        ttk.Combobox(marks, textvariable=self.var_case, values=list(EXPERIMENTS), state='readonly', width=7, takefocus=False).pack(side='left')
+        ttk.Combobox(marks, textvariable=self.var_phase, values=list(MARKER_PHASES), state='readonly', width=5, takefocus=False).pack(side='left', padx=4)
+        ttk.Label(marks, text='尺量 mm').pack(side='left', padx=(6, 2))
+        ttk.Entry(marks, textvariable=self.var_distance, width=8).pack(side='left')
+        ttk.Label(marks, text='转角 °').pack(side='left', padx=(6, 2))
+        ttk.Entry(marks, textvariable=self.var_yaw, width=7).pack(side='left')
+        ttk.Label(marks, text='备注').pack(side='left', padx=(6, 2))
+        ttk.Entry(marks, textvariable=self.var_note, width=22).pack(side='left')
+        ttk.Button(marks, text='打点', width=7, takefocus=False, command=self.add_marker).pack(side='left', padx=5)
+        self.txt = tk.Text(bottom, height=4, state='disabled')
+        self.txt.pack(fill='x', pady=(8, 0))
+
+    def toggle_recording(self):
+        if self.recorder is not None and self.recorder.snapshot()['accepting']:
+            self._stop_recording('operator_stop')
+            return
+        if not self.bridge or not self.bridge.alive:
+            self.log('记录未开始：请先连接主控串口。')
+            return
+        if self.armed or self.test_wheel:
+            self.log('记录未开始：先停车并锁定驾驶，再建立记录文件。')
+            return
+        if any((not r.snapshot()['finished'] for r in self._recorders)):
+            self.log('上一份记录仍在写盘，请稍候。')
+            return
+        try:
+            metadata = session_metadata(PROJECT_ROOT, self.bridge.port_name, asdict(self.cfg), self.bridge.sensor_supported)
+            recorder = SessionRecorder(RECORDING_ROOT, metadata)
+            self.recorder = recorder
+            self._recorders.append(recorder)
+            self._recorded_state = None
+            self._recording_error_shown = False
+            self.bridge.attach_recorder(recorder)
+            recorder.record('lifecycle', {'event': 'recording_attached', 'port': self.bridge.port_name})
+            self.log('记录目录：' + str(recorder.directory))
+        except (OSError, ValueError, AttributeError) as exc:
+            self.log('记录未开始：' + str(exc))
+            if self.recorder is not None:
+                self.recorder.stop('attach_failed')
+        self._refresh_recording()
+        self.canvas.focus_set()
+
+    def _stop_recording(self, reason):
+        recorder = self.recorder
+        if recorder is None:
+            return
+        if self.bridge is not None:
+            detach = getattr(self.bridge, 'detach_recorder', None)
+            if detach:
+                detach(recorder)
+        recorder.stop(reason)
+        self._refresh_recording()
+
+    def _record_event(self, kind, payload):
+        if self.recorder is None:
+            return False
+        try:
+            return self.recorder.record(kind, payload)
+        except Exception:
+            return False
+
+    def add_marker(self):
+        if self.recorder is None or not self.recorder.snapshot()['accepting']:
+            self.log('未打点：请先开始记录。')
+            return
+        try:
+            payload = marker_payload(EXPERIMENTS[self.var_case.get()], MARKER_PHASES[self.var_phase.get()], self.var_distance.get(), self.var_yaw.get(), self.var_note.get())
+        except (ValueError, KeyError) as exc:
+            self.log('未打点，输入无效：' + str(exc))
+            return
+        payload['armed'] = self.armed
+        if self._record_event('marker', payload):
+            self.log('已打点：' + self.var_case.get() + ' / ' + self.var_phase.get())
+            self.canvas.focus_set()
+        else:
+            self.log('打点未写入：记录队列已满或文件发生错误。')
+
+    def _record_control_state(self):
+        if self.recorder is None or not self.recorder.snapshot()['accepting']:
+            return
+        state = {'armed': self.armed, 'gear': self.gear + 1, 'actions': sorted(self.active), 'wheel_target_rpm': dict(self.speeds), 'motor_target_rpm': dict(self.sent), 'drive_config': asdict(self.cfg), 'test_wheel': self.test_wheel[0] if self.test_wheel else None, 'foreground': self.keys.focused(), 'typing': typing_focus(self.root)}
+        if state != self._recorded_state and self._record_event('control_state', state):
+            self._recorded_state = state
+
+    def _refresh_recording(self):
+        if self.recorder is None:
+            return
+        state = self.recorder.snapshot()
+        self.btn_record.configure(text='结束记录' if state['accepting'] else '开始记录')
+        if state['error']:
+            self.lbl_record.configure(text='记录失败；遥控未受影响', foreground='#b33a30')
+            if not self._recording_error_shown:
+                self._recording_error_shown = True
+                self.log('写盘失败：' + state['error'])
+                self._stop_recording('disk_error')
+        else:
+            mode = '记录中' if state['accepting'] else '已结束' if state['finished'] else '正在保存'
+            self.lbl_record.configure(text=f"{mode}  {state['written']}条  丢{state['dropped']}", foreground='#b33a30' if state['dropped'] else '#20733b')
+
+    def show_sensors(self):
+        if self.sensor_window is None or not self.sensor_window.exists():
+            self.sensor_window = SensorWindow(self.root)
+        else:
+            self.sensor_window.window.lift()
+        self.sensor_window.refresh(self.bridge)
+
+    def log(self, msg):
+        self._log_queue.append(time.strftime('%H:%M:%S ') + msg + '\n')
+
+    def _flush_log(self):
+        if not self._log_queue:
+            return
+        self.txt.configure(state='normal')
+        while self._log_queue:
+            self.txt.insert('end', self._log_queue.popleft())
+        self.txt.see('end')
+        self.txt.configure(state='disabled')
+
+    def _on_setting(self, *_):
+        if not self._ready:
+            return
+        try:
+            gears = [v.get() for v in self.var_gear]
+            max_rpm, acc, rot = (self.var_max.get(), self.var_acc.get(), self.var_rot.get())
+        except (tk.TclError, ValueError):
+            return
+        for w in drive.WHEELS:
+            self.cfg.reverse[w] = self.var_rev[w].get()
+        self.cfg.strafe_swap = self.var_swap.get()
+        self.cfg.gears, self.cfg.max_rpm, self.cfg.acc, self.cfg.rot_ratio = (gears, max_rpm, acc, rot)
+        self.cfg.clamp()
+        if self.ctrl:
+            self.ctrl.acc = self.cfg.acc
+
+    def save_config(self):
+        self._on_setting()
+        try:
+            self.cfg.save(CONFIG_PATH)
+            self.log(f'设置已保存到 {os.path.basename(CONFIG_PATH)}')
+        except OSError as e:
+            self.log(f'保存失败：{e}')
+
+    def toggle_connect(self):
+        if self.ctrl:
+            self.disconnect()
+            return
+        port = self.var_port.get().strip()
+        try:
+            self.bridge = x42s.SlcanBridge(port)
+            self.bridge.open_channel()
+            self.ctrl = x42s.MotorController(self.bridge, list(drive.WHEEL_ID.values()), acc=self.cfg.acc, log=self.log)
+        except Exception as e:
+            self.log(f'连接失败：{e}')
+            if self.bridge:
+                self.bridge.close()
+            self.bridge = self.ctrl = None
+            return
+        self.sent = {mid: 0 for mid in self.sent}
+        self.btn_conn.configure(text='断开')
+        self.lbl_conn.configure(text=f'已连接 {port}', foreground='green')
+        self.log(f'已连接 {port}，电机心跳保护 500 ms。按 Enter 解锁后才能开车。')
+        self.canvas.focus_set()
+
+    def disconnect(self):
+        if hasattr(self, 'mechanisms'):
+            try:
+                self.mechanisms.stop()
+            except OSError:
+                pass
+        self._record_event('lifecycle', {'event': 'disconnect_requested'})
+        was_connected = self.ctrl is not None
+        self._set_armed(False)
+        self.test_wheel = None
+        for resource in (self.ctrl, self.bridge):
+            if not resource:
+                continue
+            try:
+                resource.close()
+            except (serial.SerialException, OSError) as exc:
+                raise
+                self._record_event('lifecycle', {'event': 'disconnect_error', 'error': str(exc)})
+                self.log(f'关闭连接时串口报错：{exc}')
+        self._stop_recording('disconnect')
+        self.ctrl = self.bridge = None
+        self.btn_conn.configure(text='连接')
+        self.lbl_conn.configure(text='未连接', foreground='gray')
+        if was_connected:
+            self.log('已停止全部电机并断开')
+
+    def on_close(self):
+        self.disconnect()
+        self._on_setting()
+        try:
+            self.cfg.save(CONFIG_PATH)
+        except OSError:
+            pass
+        self._close_log_deadline = time.monotonic() + 2.0
+        self._close_after_logs()
+
+    def _close_after_logs(self):
+        if any((not r.snapshot()['finished'] for r in self._recorders)) and time.monotonic() < self._close_log_deadline:
+            self.root.after(40, self._close_after_logs)
+        else:
+            self.root.destroy()
+
+    def enable_all(self):
+        if not self.ctrl:
+            self.log('先连接串口')
+            return
+        self.ctrl.enable_all(True)
+        self.log('已给四个电机发使能')
+
+    def _set_armed(self, on):
+        self.armed = on
+        self._record_event('operator_action', {'action': 'arm' if on else 'lock'})
+        if on:
+            self.btn_arm.configure(text='锁定（Enter）', bg='#ef6c00')
+        else:
+            self.btn_arm.configure(text='解锁驾驶（Enter）', bg='#2e7d32')
+
+    def _gear_rpm(self, i):
+        """这一档实际生效的转速；受当前配置的转速上限限制。"""
+        return self.cfg.gears[i]
+
+    def toggle_arm(self):
+        if hasattr(self, 'mechanisms') and self.mechanisms.busy():
+            self.log('机构正在点动、停止或故障锁定，底盘保持锁定。')
+            return
+        if self.armed:
+            self._set_armed(False)
+            self.log('已锁定：按键不再控制小车')
+            return
+        if not self.ctrl:
+            self.log('先连接串口')
+            return
+        self.test_wheel = None
+        off = [mid for mid, m in self.ctrl.motors.items() if m.enabled is not True]
+        for mid in off:
+            self.ctrl.enable(mid, True)
+        if off:
+            self.log('已使能电机 ID ' + '、'.join(map(str, off)))
+        offline = [mid for mid, m in self.ctrl.motors.items() if not m.online]
+        if offline:
+            self.log('注意：ID ' + '、'.join(map(str, offline)) + ' 没有回复，对应的轮子不会转')
+        self._set_armed(True)
+        self.canvas.focus_set()
+        self.log(f'已解锁：按住 WASD / QE 开车，松手就停，空格急停。现在 {self.gear + 1} 档')
+
+    def emergency_stop(self, reason=None):
+        if hasattr(self, 'mechanisms'):
+            try:
+                self.mechanisms.stop()
+            except OSError:
+                pass
+        '立即停车并锁定。reason 为空 = 操作者按了空格 / Esc / 急停按钮；\n        否则是平滑模式自动触发或手动锁定的原因，这时不抢输入焦点。'
+        event = {'action': 'emergency_stop'}
+        if reason:
+            event['reason'] = reason
+        self._record_event('operator_action', event)
+        was_moving = any(self.speeds.values())
+        self._set_armed(False)
+        self.test_wheel = None
+        self.speeds = {w: 0 for w in drive.WHEELS}
+        if self.ctrl:
+            try:
+                self.ctrl.stop_all()
+            except (serial.SerialException, OSError) as exc:
+                raise
+                self._record_event('operator_action', {'action': 'stop_write_failed', 'error': str(exc)})
+                self.log(f'停车指令写入失败：{exc}。遥控已锁定，请现场确认停车，必要时切断电机电源。')
+                self.disconnect()
+                return
+            self.sent = {mid: 0 for mid in self.sent}
+            if reason:
+                self.log(f'{reason}：已下发立即停止并锁定。松开所有按键后按 Enter 重新解锁')
+            else:
+                self.log('急停：已立即停止全部电机并锁定' if was_moving else '已锁定')
+        if reason is None:
+            self.canvas.focus_set()
+
+    def set_gear(self, i):
+        if typing_focus(self.root):
+            return
+        self.gear = i
+        self.log(f'{i + 1} 档：{self._gear_rpm(i)} RPM')
+
+    def test_one(self, wheel):
+        if hasattr(self, 'mechanisms') and self.mechanisms.busy():
+            self.log('机构未停止，禁止单轮测试。')
+            return
+        if not self.ctrl:
+            self.log('先连接串口')
+            return
+        if self.armed:
+            self._set_armed(False)
+        mid = drive.WHEEL_ID[wheel]
+        if self.ctrl.motors[mid].enabled is not True:
+            self.ctrl.enable(mid, True)
+        self.test_wheel = (wheel, time.time() + TEST_SECONDS)
+        self.log(f'测试{drive.WHEEL_NAME[wheel]}（ID{mid}）{TEST_SECONDS:g} 秒：轮子顶部应当往车头方向转，往车尾转就勾上它的“反向”再测一次。')
+
+    def tick(self):
+        try:
+            if self.bridge and (not self.bridge.alive):
+                self.log('串口断开了（调试器拔出？）。单片机的掉线保护会让电机停下。')
+                self.disconnect()
+            self.active = self.keys.actions()
+            self._drive()
+            self._record_control_state()
+            self._refresh_recording()
+            self._redraw()
+            self.imu_panel.refresh(self.bridge)
+            if self.sensor_window is not None and self.sensor_window.exists():
+                self.sensor_window.refresh(self.bridge)
+            self._flush_log()
+        except (serial.SerialException, OSError) as e:
+            self.log(f'串口错误：{e}')
+            self.disconnect()
+        finally:
+            self.root.after(self.tick_ms, self.tick)
+
+    def _drive(self):
+        if self.test_wheel and time.time() >= self.test_wheel[1]:
+            self.test_wheel = None
+        if self.test_wheel:
+            w = self.test_wheel[0]
+            speeds = {k: self.cfg.gears[0] if k == w else 0 for k in drive.WHEELS}
+        elif self.armed and self.ctrl:
+            vx, vy, wz = drive.axes_from_actions(self.active)
+            speeds = drive.wheel_speeds(vx, vy, wz, self.cfg.gears[self.gear], self.cfg)
+        else:
+            speeds = {w: 0 for w in drive.WHEELS}
+        self.speeds = speeds
+        if not self.ctrl:
+            return
+        self._send(speeds)
+
+    def _send(self, speeds):
+        self.ctrl.feed()
+        targets = drive.motor_targets(speeds, self.cfg)
+        changed = {mid: rpm for mid, rpm in targets.items() if self.sent.get(mid) != rpm}
+        if changed:
+            self.ctrl.set_targets(changed)
+            self.sent.update(changed)
+
+    def _banner(self):
+        if not self.ctrl:
+            return ('未连接：选好串口点“连接”', '#9e9e9e')
+        if self.test_wheel:
+            return (f'单轮测试：{drive.WHEEL_NAME[self.test_wheel[0]]}', '#ffb300')
+        if not self.armed:
+            return ('已锁定：按 Enter 解锁', '#ffb300')
+        if not self.keys.focused():
+            return ('窗口不在前台：已停车', '#ffb300')
+        if typing_focus(self.root):
+            return ('正在改参数：点一下这里回到驾驶', '#ffb300')
+        return ('驾驶中：按住走，松手停，空格急停', '#66bb6a')
+
+    def _redraw(self):
+        c = self.canvas
+        c.delete('all')
+        cx, cy, bw, bh = (230, 190, 140, 200)
+        text, color = self._banner()
+        c.create_text(cx, 20, text=text, fill=color, font=(FONT, 13, 'bold'))
+        c.create_text(cx, cy - bh / 2 - 14, text='▲ 车头', fill='#bdbdbd', font=(FONT, 10))
+        c.create_rectangle(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2, outline='#90a4ae', width=2, fill='#263238')
+        for w, (sx, sy) in {'LF': (-1, -1), 'RF': (1, -1), 'LR': (-1, 1), 'RR': (1, 1)}.items():
+            self._draw_wheel(w, cx + sx * (bw / 2 + 20), cy + sy * (bh / 2 - 42), sx)
+        vx, vy, wz = drive.axes_from_actions(self.active) if self.armed else (0, 0, 0)
+        if vx or vy:
+            c.create_line(cx, cy, cx - vy * 45, cy - vx * 45, fill='#ffd54f', width=6, arrow='last', arrowshape=(14, 18, 7))
+        if wz:
+            c.create_arc(cx - 34, cy - 34, cx + 34, cy + 34, start=40, extent=280, style='arc', outline='#ffd54f', width=4)
+            c.create_text(cx, cy, text='逆时针' if wz > 0 else '顺时针', fill='#ffd54f', font=(FONT, 10, 'bold'))
+        caps = [('Q', 'ccw', 0, 0), ('W', 'forward', 1, 0), ('E', 'cw', 2, 0), ('A', 'left', 0, 1), ('S', 'back', 1, 1), ('D', 'right', 2, 1)]
+        for label, act, col, row in caps:
+            x0, y0 = (24 + col * 40, 330 + row * 40)
+            on = act in self.active
+            c.create_rectangle(x0, y0, x0 + 34, y0 + 34, fill='#ffd54f' if on else '#37474f', outline='#90a4ae')
+            c.create_text(x0 + 17, y0 + 17, text=label, fill='#212121' if on else '#cfd8dc', font=('Consolas', 13, 'bold'))
+        c.create_text(440, 352, anchor='e', text=f'{self.gear + 1} 档  {self._gear_rpm(self.gear)} RPM', fill='#e0e0e0', font=(FONT, 14, 'bold'))
+        c.create_text(440, 384, anchor='e', text='1 / 2 / 3 换挡', fill='#9e9e9e', font=(FONT, 10))
+
+    def _draw_wheel(self, wheel, x, y, side):
+        c = self.canvas
+        v = self.speeds[wheel]
+        fill = '#43a047' if v > 0 else '#e53935' if v < 0 else '#455a64'
+        c.create_rectangle(x - 16, y - 36, x + 16, y + 36, fill=fill, outline='#cfd8dc', width=2)
+        if v:
+            d = 1 if v > 0 else -1
+            c.create_line(x, y + 22 * d, x, y - 22 * d, fill='white', width=3, arrow='last')
+        mid = drive.WHEEL_ID[wheel]
+        lines = [f'{drive.WHEEL_NAME[wheel]} ID{mid}', f'目标 {v:+d}']
+        color = '#e0e0e0'
+        if self.ctrl:
+            m = self.ctrl.motors[mid]
+            if not m.online:
+                lines.append('离线')
+                color = '#ef5350'
+            elif m.rpm is not None:
+                actual = -m.rpm if self.cfg.reverse[wheel] else m.rpm
+                lines.append(f'实测 {actual:+d}')
+            if m.fault_text:
+                lines.append(m.fault_text)
+                color = '#ef5350'
+        c.create_text(x + side * 68, y, text='\n'.join(lines), fill=color, font=(FONT, 10), justify='center')
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='键盘开车：用键盘控制四轮麦克纳姆小车')
+    args = parser.parse_args(argv)
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+if __name__ == '__main__':
+    main()

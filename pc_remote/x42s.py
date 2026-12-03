@@ -1,0 +1,414 @@
+"""PC side of the X42S motor control: slcan serial bridge + ZDT X42S (Emm firmware) CAN protocol.
+
+Frame layout (ZDT manual V1.0.5): extended CAN ID = (address << 8) | packet, data = command bytes,
+last byte is the fixed checksum 0x6B. All frames used here fit in one packet.
+"""
+import threading
+import time
+
+import serial
+import serial.tools.list_ports
+from sensor_view import TelemetryStore
+
+CHECK = 0x6B
+COUNTS_PER_REV = 65536  # Emm 0x36 position: 65536 counts per motor shaft revolution
+
+
+class BridgeError(Exception):
+    pass
+
+
+class SlcanBridge:
+    """Talks to the STM32 CAN bridge firmware over a serial port."""
+
+    def __init__(self, port, baud=115200):
+        self.port_name = port
+        self.ser = serial.Serial(port, baud, timeout=0.05, write_timeout=0.5)
+        self._wlock = threading.Lock()
+        self._replies = []          # non-frame response lines (V..., E..., F...)
+        self._reply_cv = threading.Condition()
+        self.on_frame = None        # callback(ext_id: int, data: bytes)
+        self.tx_acks = 0
+        self.errors = 0
+        self.telemetry = TelemetryStore()
+        self.sensor_supported = False
+        self.mechanism_status = None
+        self._recorder = None
+        self.recording_errors = 0
+        self._running = True
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    # ------------------------------------------------------------ low level
+    def _write(self, text):
+        data = text.encode('ascii')
+        with self._wlock:
+            try:
+                accepted = self.ser.write(data)
+            except (serial.SerialException, OSError) as exc:
+                self._record('tx_error', {'ascii':text,'error':str(exc)})
+                raise
+            self._record('tx_write', {'ascii':text,'accepted_bytes':accepted})
+
+    def attach_recorder(self, recorder):
+        self._recorder = recorder
+
+    def detach_recorder(self, recorder):
+        if getattr(self, '_recorder', None) is recorder:
+            self._recorder = None
+
+    def _record(self, kind, payload):
+        recorder = getattr(self, '_recorder', None)
+        if recorder is not None:
+            try:
+                recorder.record(kind, payload)
+            except Exception:
+                self.recording_errors = getattr(self, 'recording_errors', 0) + 1
+
+    def _read_loop(self):
+        buf = bytearray()
+        overflow = False
+        while self._running:
+            try:
+                chunk = self.ser.read(256)
+            except (serial.SerialException, OSError):
+                self._record('lifecycle', {'event':'serial_read_failed'})
+                self._running = False
+                break
+            if chunk:
+                self._record('rx_chunk', {'hex':chunk.hex()})
+            for b in chunk:
+                if b == 0x07:
+                    self.errors += 1
+                elif b == 0x0D:
+                    if not overflow:
+                        self._handle_line(buf.decode("ascii", "replace"))
+                    buf.clear()
+                    overflow = False
+                elif not overflow and len(buf) < 1024:
+                    buf.append(b)
+                elif not overflow:
+                    self._record('rx_overflow', {'limit_bytes':1024})
+                    overflow = True
+                    buf.clear()
+                    self.errors += 1
+
+    def _handle_line(self, line):
+        self._record('rx_line', {'line':line})
+        line = line.strip()
+        if line.startswith(('L2 ', 'L ')) and not line.startswith('L RESET'):
+            if not self.telemetry.accept(line):
+                self.errors += 1
+            return
+        if line.startswith('U,'):
+            self.mechanism_status = (time.monotonic(),line)
+            return
+        if line[:1] == "T" and len(line) >= 10:
+            try:
+                ext_id = int(line[1:9], 16)
+                dlc = int(line[9])
+                data = bytes.fromhex(line[10:10 + 2 * dlc])
+            except ValueError:
+                return
+            if len(data) == dlc and self.on_frame:
+                self.on_frame(ext_id, data)
+        elif line in ("Z", "z"):
+            self.tx_acks += 1
+        else:
+            with self._reply_cv:
+                self._replies.append(line)
+                if len(self._replies) > 16:
+                    del self._replies[0]
+                self._reply_cv.notify_all()
+
+    def _command(self, cmd, prefix, timeout=0.5):
+        """Send a command and wait for a reply line starting with prefix ('' = bare OK)."""
+        with self._reply_cv:
+            self._replies.clear()
+        self._write(cmd + "\r")
+        deadline = time.time() + timeout
+        with self._reply_cv:
+            while True:
+                for i, line in enumerate(self._replies):
+                    if line.startswith(prefix) if prefix else line == "":
+                        return self._replies.pop(i)
+                left = deadline - time.time()
+                if left <= 0:
+                    raise BridgeError(f"no reply to {cmd!r}")
+                self._reply_cv.wait(left)
+
+    # ----------------------------------------------------------- public API
+    def open_channel(self):
+        self._write("\r\r")
+        time.sleep(0.05)
+        version = self._command("V", "V")
+        if version != "V1013":
+            raise BridgeError(f"unexpected firmware version {version!r}")
+        self._command("C", "")
+        self._command("S6", "")
+        errors_before = self.errors
+        self._write("O\r")
+        time.sleep(0.15)
+        if self.errors != errors_before:
+            raise BridgeError("bridge refused to open CAN (HSE clock missing or bus stuck)")
+        try:
+            self.sensor_supported = self._command('L?', 'LNAV1', timeout=0.3) == 'LNAV1'
+        except BridgeError:
+            self.sensor_supported = False  # Older bridge firmware remains usable.
+
+    def request_telemetry(self):
+        if self.sensor_supported:
+            self._write('L2\rL\r')
+
+    def diagnostics(self):
+        return self._command("E", "E,")
+
+    def send(self, ext_id, data):
+        data = bytes(data)
+        self._write(f"T{ext_id:08X}{len(data)}{data.hex().upper()}\r")
+
+    def keepalive(self):
+        self._write("\r")
+
+    @property
+    def alive(self):
+        return self._running
+
+    def close(self):
+        try:
+            if self._running:
+                self._write("C\r")
+                time.sleep(0.1)
+        except (serial.SerialException, OSError):
+            pass
+        self._running = False
+        self._reader.join(timeout=0.5)
+        self.ser.close()
+
+
+def list_ports():
+    return [p.device for p in serial.tools.list_ports.comports()]
+
+
+# ---------------------------------------------------------------- Emm protocol
+def frame_speed(rpm, acc):
+    """F6 dir v_hi v_lo acc sync 6B. Positive rpm -> DIR 0 (CW), negative -> DIR 1 (CCW)."""
+    v = min(abs(int(rpm)), 3000)
+    return bytes([0xF6, 1 if rpm < 0 else 0, v >> 8, v & 0xFF, acc & 0xFF, 0x00, CHECK])
+
+
+FRAME_STOP = bytes([0xFE, 0x98, 0x00, CHECK])
+
+
+def frame_enable(on):
+    return bytes([0xF3, 0xAB, 1 if on else 0, 0x00, CHECK])
+
+
+def frame_heartbeat(ms, save=False):
+    return bytes([0x68, 0x38, 1 if save else 0]) + int(ms).to_bytes(4, "big") + bytes([CHECK])
+
+
+def frame_read(code):
+    return bytes([code, CHECK])
+
+
+READ_SPEED, READ_POSITION, READ_STATUS = 0x35, 0x36, 0x3C
+
+
+class MotorState:
+    def __init__(self, addr):
+        self.addr = addr
+        self.target_rpm = 0
+        self.zero_resends = 0
+        self.rpm = None
+        self.position = None        # accumulated counts, signed
+        self.status_h = None        # 0x3C byte 1: encoder/calibration/protection flags
+        self.status_m = None        # 0x3C byte 2: enable/in-position/stall flags
+        self.last_ack = None        # (command, status byte)
+        self.last_seen = 0.0
+
+    @property
+    def online(self):
+        return time.time() - self.last_seen < 1.0
+
+    @property
+    def enabled(self):
+        return None if self.status_m is None else bool(self.status_m & 0x01)
+
+    @property
+    def fault_text(self):
+        faults = []
+        if self.status_h is not None:
+            if (self.status_h & 0x03) != 0x03:
+                faults.append("编码器/校准未就绪")
+            if self.status_h & 0x10:
+                faults.append("过热保护")
+            if self.status_h & 0x20:
+                faults.append("过流保护")
+        if self.status_m is not None and self.status_m & 0x0C:
+            faults.append("堵转")
+        return "、".join(faults)
+
+
+class MotorController:
+    """Runs a 10 Hz loop: refreshes speed commands and polls feedback for each motor."""
+
+    PERIOD = 0.1
+
+    def __init__(self, bridge, addrs, acc=10, heartbeat_ms=500, log=print):
+        self.bridge = bridge
+        self.motors = {a: MotorState(a) for a in addrs}
+        self.acc = acc
+        self.log = log
+        self._lock = threading.Lock()
+        self._running = True
+        self._deadman_timeout = None   # set by feed(); None = dead-man switch off
+        self._last_feed = 0.0
+        bridge.on_frame = self._on_frame
+        if heartbeat_ms:
+            # Motor-side timeout (not saved to flash): the motor stops by itself if
+            # it receives no valid command for this long, e.g. CAN wire pulled.
+            for a in addrs:
+                bridge.send(a << 8, frame_heartbeat(heartbeat_ms))
+                time.sleep(0.01)
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    # ---------------------------------------------------------------- commands
+    def set_target(self, addr, rpm):
+        with self._lock:
+            m = self.motors[addr]
+            if rpm == 0 and m.target_rpm != 0:
+                m.zero_resends = 3
+            m.target_rpm = int(rpm)
+
+    def set_targets(self, targets):
+        """Set several motors at once ({addr: rpm}) and send the changes right away.
+
+        Sending under the lock keeps the order right: the periodic loop can never
+        push an older speed after this newer one. Changed motors go out within
+        one call instead of waiting up to PERIOD for the next refresh.
+        """
+        with self._lock:
+            for addr, rpm in targets.items():
+                m = self.motors[addr]
+                rpm = int(rpm)
+                if rpm == m.target_rpm:
+                    continue
+                if rpm == 0:
+                    m.zero_resends = 3
+                m.target_rpm = rpm
+                self.bridge.send(addr << 8, frame_speed(rpm, self.acc))
+
+    def feed(self, timeout=0.3):
+        """Dead-man switch. Call this every UI tick; if the calls stop for longer
+        than `timeout` seconds while a motor is commanded to move (UI frozen),
+        the loop zeroes every target. Never called = never armed (motor_gui.py)."""
+        self._deadman_timeout = timeout
+        self._last_feed = time.time()
+
+    def enable_all(self, on=True):
+        for a in self.motors:
+            self.enable(a, on)
+            time.sleep(0.01)
+
+    def stop(self, addr):
+        with self._lock:
+            self.motors[addr].target_rpm = 0
+            self.motors[addr].zero_resends = 0
+        self.bridge.send(addr << 8, FRAME_STOP)
+
+    def stop_all(self):
+        with self._lock:
+            for m in self.motors.values():
+                m.target_rpm = 0
+                m.zero_resends = 0
+        for a in self.motors:
+            self.bridge.send(a << 8, FRAME_STOP)
+
+    def enable(self, addr, on):
+        if not on:
+            self.stop(addr)
+            time.sleep(0.02)
+        self.bridge.send(addr << 8, frame_enable(on))
+
+    # -------------------------------------------------------------- internals
+    def _on_frame(self, ext_id, data):
+        """只有校验通过的测量帧（0x35/0x36/0x3C）才刷新 last_seen；三字节 ACK 只记录。"""
+        if ext_id & 0xFF or not data:
+            return
+        m = self.motors.get(ext_id >> 8)
+        if m is None:
+            return
+        code = data[0]
+        checksum_ok = data[-1] == CHECK
+        if code == READ_SPEED and len(data) == 5 and checksum_ok and data[1] in (0, 1):
+            v = (data[2] << 8) | data[3]
+            m.rpm = -v if data[1] else v
+        elif code == READ_POSITION and len(data) == 7 and checksum_ok and data[1] in (0, 1):
+            p = int.from_bytes(data[2:6], "big")
+            m.position = -p if data[1] else p
+        elif code == READ_STATUS and len(data) == 4 and checksum_ok:
+            m.status_h, m.status_m = data[1], data[2]
+        else:
+            # 三字节回显是命令 ACK，只说明命令到了电机，不能证明电机还在回数据。
+            if len(data) == 3 and data[2] == CHECK:
+                m.last_ack = (code, data[1])
+                if data[1] != 0x02:
+                    why = {0xE2: "条件不满足", 0xEE: "命令错误"}.get(data[1], f"0x{data[1]:02X}")
+                    self.log(f"ID{m.addr} 拒绝命令 0x{code:02X}：{why}")
+            return
+        m.last_seen = time.time()
+
+    def _loop(self):
+        cycle = 0
+        tripped = False
+        while self._running and self.bridge.alive:
+            t0 = time.time()
+            try:
+                with self._lock:
+                    moving = any(m.target_rpm for m in self.motors.values())
+                    if (moving and self._deadman_timeout is not None
+                            and t0 - self._last_feed > self._deadman_timeout):
+                        for m in self.motors.values():
+                            if m.target_rpm:
+                                m.target_rpm = 0
+                                m.zero_resends = 3
+                        if not tripped:
+                            self.log("控制界面无响应，已自动停车")
+                        tripped = True
+                    elif t0 - self._last_feed <= (self._deadman_timeout or 0):
+                        tripped = False
+                    plan = []
+                    for m in self.motors.values():
+                        if m.target_rpm != 0:
+                            plan.append((m.addr, frame_speed(m.target_rpm, self.acc)))
+                        elif m.zero_resends > 0:
+                            m.zero_resends -= 1
+                            plan.append((m.addr, frame_speed(0, self.acc)))
+                    # Sent while holding the lock so set_targets() can't interleave.
+                    for addr, frame in plan:
+                        self.bridge.send(addr << 8, frame)
+                code = READ_STATUS if cycle % 10 == 0 else (READ_SPEED if cycle % 2 else READ_POSITION)
+                for addr in self.motors:
+                    self.bridge.send(addr << 8, frame_read(code))
+                if not plan:
+                    self.bridge.keepalive()
+                if cycle % 2 == 0:
+                    request = getattr(self.bridge, 'request_telemetry', None)
+                    if request:
+                        request()
+            except (serial.SerialException, OSError) as e:
+                self.log(f"串口错误：{e}")
+                break
+            cycle += 1
+            time.sleep(max(0.0, self.PERIOD - (time.time() - t0)))
+
+    def close(self):
+        try:
+            self.stop_all()
+            time.sleep(0.1)
+        except (serial.SerialException, OSError):
+            pass
+        self._running = False
+        self._thread.join(timeout=0.5)
