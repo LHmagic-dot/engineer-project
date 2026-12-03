@@ -45,6 +45,14 @@ bool CanBridge_PriorityStop(uint8_t address);
 bool CanBridge_PriorityStopWheels(void);
 /** Low-priority 0x36 read only. Never refreshes PC activity or motor motion state. */
 bool CanBridge_SendReadRequest(uint8_t address);
+/** Diagnostic only: enqueue volatile Ki=10/20 for wheels 1..4 with measured
+ * baseline Kp=18000, Kd=1024000. True means queued, not acknowledged/applied.
+ * Caller must establish fresh standstill and verify all four PID readbacks. */
+bool CanBridge_SetWheelKi(uint8_t ki);
+/** Fixed RAM-only baseline(0), Ki-half(1), Kd75(2), Kd125(3), Kp75(4), Kp125(5). */
+bool CanBridge_SetWheelPidPreset(uint8_t preset);
+/** Save only the validated fixed preset 5, with the same idle caller contract. */
+bool CanBridge_SaveWheelPidPreset5(void);
 /** 复制队首的帧但不移除；无数据返回 false */
 bool CanBridge_Peek(CanFrame_t *out);
 /** 移除队首的帧，配合 Peek 使用：上报成功后才丢弃 */

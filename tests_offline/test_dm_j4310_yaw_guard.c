@@ -82,7 +82,7 @@ typedef struct {
     unsigned head,tail,enables,disables,writes,controls;
     bool fail,drop_parameters,drop_feedback,drop_prime_feedback,enabled;
     uint32_t mode,timeout;
-    float gr,bus,oc,pmax,vmax,tmax,position,max_v,friction;
+    float gr,bus,uv,oc,pmax,vmax,tmax,position,max_v,friction;
 } Mock;
 static bool mock_send(void *user,const DM_Frame *f)
 {
@@ -94,10 +94,10 @@ static bool mock_send(void *user,const DM_Frame *f)
 static void setup(DM_Controller *m,Mock *b)
 {
     memset(b,0,sizeof(*b));
-    b->mode=1; b->gr=10; b->bus=24; b->oc=.8f;
+    b->mode=1; b->gr=10; b->bus=24; b->uv=15; b->oc=.8f;
     b->pmax=12.5f; b->vmax=30; b->tmax=10;
     b->friction=.3f; /* Hardware stayed still at Kd*v = 0.1 N*m (2026-11-12). */
-    DM_Init(m,(DM_Config){1,0,.2f,10,.5f,.1f},mock_send,b);
+    DM_Init(m,(DM_Config){1,0,.2f,10,.5f,.1f,false},mock_send,b);
 }
 static bool is_special(const DM_Frame *f)
 {
@@ -123,6 +123,7 @@ static void pump(DM_Controller *m,Mock *b,uint32_t now)
             case 0x0a: value=b->mode; break;
             case 0x14: value=fbits(b->gr); break;
             case 0x3c: value=fbits(b->bus); break;
+            case 0x00: value=fbits(b->uv); break;
             case 0x15: value=fbits(b->pmax); break;
             case 0x16: value=fbits(b->vmax); break;
             case 0x17: value=fbits(b->tmax); break;
@@ -339,6 +340,43 @@ static void test_manual_precheck_run_and_release(void)
     for(;t<3000&&m.state!=DM_DONE&&m.state!=DM_FAULT;t+=10){DM_Poll(&m,t);pump(&m,&b,t);}
     CHECK(m.state==DM_DONE&&!b.enabled); /* lost operator refresh stops the axis */
 }
+static void test_supply_against_motor_protection(void)
+{
+    DM_Controller m;Mock b;setup(&m,&b);b.bus=19;m.config.supply_24v_verified=true;
+    (void)run_to_running(&m,&b);CHECK(m.state==DM_RUNNING);
+    CHECK(m.supply_uv==15&&m.supply_voltage==19);
+    for(unsigned scenario=0;scenario<5;scenario++){
+        setup(&m,&b);b.bus=19;m.config.supply_24v_verified=scenario!=4;
+        if(scenario==0)b.uv=20; /* Higher-voltage protection must remain authoritative. */
+        if(scenario==1)b.bus=15.9f; /* 24V manual says >=15V; keep >=1V margin. */
+        if(scenario==2)b.uv=NAN;
+        if(scenario==3)b.uv=0;
+        CHECK(DM_Arm(&m)&&DM_Start(&m,100));
+        for(uint32_t t=100;t<600&&m.state!=DM_FAULT;t+=10){DM_Poll(&m,t);pump(&m,&b,t);}
+        CHECK(m.state==DM_FAULT&&m.fault==DM_BAD_PARAMETER&&b.enables==0);
+    }
+}
+static void test_parameter_reply_is_not_motion_feedback(void)
+{
+    DM_Controller m;Mock b;setup(&m,&b);uint32_t now=run_to_running(&m,&b);
+    DM_Feedback before=m.feedback;uint32_t last_rx=m.last_rx;
+    DM_Frame query={.id=0,.len=8,.data={1,0,0x33,0x0a,1,0,0,0}};
+    DM_OnFrame(&m,&query,now+1);
+    CHECK(m.state==DM_RUNNING&&m.fault==DM_OK);
+    CHECK(m.last_rx==last_rx&&memcmp(&before,&m.feedback,sizeof before)==0);
+    m.state=DM_DONE;query.data[2]=0x55;DM_OnFrame(&m,&query,now+2);
+    CHECK(m.state==DM_DONE&&m.last_rx==last_rx&&memcmp(&before,&m.feedback,sizeof before)==0);
+    /* Disabled feedback can share opcode-shaped position bytes near -PMAX. */
+    for(unsigned position_raw=0x33;position_raw<=0x55;position_raw+=0x22){
+        m.state=DM_WAIT_OFF;m.state_at=m.last_poll=now+3;
+        float position=(float)position_raw*25.0f/65535.0f-12.5f;
+        DM_Frame stopped=feedback(&m,position,0,0,30);
+        CHECK(stopped.data[1]==0&&stopped.data[2]==position_raw&&stopped.data[3]==0x80);
+        DM_OnFrame(&m,&stopped,now+3);
+        CHECK(m.state==DM_DONE&&m.last_rx==now+3);
+    }
+
+}
 int main(void)
 {
     DM_Controller manual;Mock bus;setup(&manual,&bus);
@@ -349,6 +387,8 @@ int main(void)
     setup(&manual,&bus);
     CHECK(!DM_ManualJog(&manual,NAN,100));
     CHECK(!DM_ManualJog(&manual,0.3f,100));
+    test_supply_against_motor_protection();
+    test_parameter_reply_is_not_motion_feedback();
     test_pack();
     test_feedback_profile();
     test_full_run();

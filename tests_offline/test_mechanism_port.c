@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 typedef struct {uint32_t ESR,TSR;} CAN_TypeDef;
-typedef struct {CAN_TypeDef *Instance;struct{uint32_t Prescaler,Mode,SyncJumpWidth,TimeSeg1,TimeSeg2,ReceiveFifoLocked,TransmitFifoPriority;}Init;} CAN_HandleTypeDef;
+typedef struct {CAN_TypeDef *Instance;struct{uint32_t Prescaler,Mode,SyncJumpWidth,TimeSeg1,TimeSeg2,ReceiveFifoLocked,TransmitFifoPriority,AutoRetransmission;}Init;} CAN_HandleTypeDef;
 typedef struct {uint32_t Pin,Mode,Speed,Alternate,Pull;} GPIO_InitTypeDef;
 typedef struct {uint32_t StdId,ExtId,IDE,RTR,DLC;} CAN_TxHeaderTypeDef;
 typedef CAN_TxHeaderTypeDef CAN_RxHeaderTypeDef;
@@ -72,6 +72,7 @@ static bool rx_overrun;
 #define BOARD_CAN2_X_DM_SETUP_H
 #define RC_MANUAL_COMMISSIONING_AXES_MASK 0u
 #define RC_YAW_24V_WIRING_AND_ENVELOPE_VERIFIED 1
+#define RC_YAW_24V_VARIANT_CONFIRMED 0 /* Unknown variant keeps conservative supply floor. */
 #define RC_CAN2_PB13_PB12_CONFIRMED 1
 #ifndef RC_CAN2_COMMON_BITRATE
 #define RC_CAN2_COMMON_BITRATE 1000000u
@@ -140,7 +141,7 @@ int HAL_CAN_AddTxMessage(CAN_HandleTypeDef *h,CAN_TxHeaderTypeDef *t,const uint8
   memcpy(last_frame.data,d,t->DLC);assert(sends<512);sent_frames[sends++]=last_frame;return 0;
  }return 1;
 }
-int HAL_CAN_Init(CAN_HandleTypeDef *h){assert(h->Instance==CAN2);assert(h->Init.Prescaler==(RC_CAN2_COMMON_BITRATE==500000u?6u:3u));init_count++;return fail_init?1:0;}
+int HAL_CAN_Init(CAN_HandleTypeDef *h){assert(h->Instance==CAN2);assert(h->Init.Prescaler==(RC_CAN2_COMMON_BITRATE==500000u?6u:3u));assert(h->Init.AutoRetransmission==ENABLE);init_count++;return fail_init?1:0;}
 int HAL_CAN_Start(CAN_HandleTypeDef *h){(void)h;return 0;}
 int HAL_CAN_Stop(CAN_HandleTypeDef *h){(void)h;return 0;}
 int HAL_CAN_ConfigFilter(CAN_HandleTypeDef *h,CAN_FilterTypeDef *f){assert(h->Instance==CAN2);assert(f->FilterBank>=14&&f->SlaveStartFilterBank==14);filters[filter_count++%3]=*f;return 0;}
@@ -154,6 +155,10 @@ bool CanBridge_Send(const CanFrame_t *f){(void)f;can1_sends++;return true;}
 bool CanBridge_PriorityStop(uint8_t a){(void)a;can1_sends++;return true;}
 #include "../Core/Src/mechanism_port.c"
 static void enqueue(CanFrame_t f){rx_queue[rx_head++%32]=f;}
+static void finish_all_tx(void){
+ for(unsigned i=0;i<3;i++)if(used_mailboxes&(1u<<i))can2.TSR|=(CAN_TSR_RQCP0|CAN_TSR_TXOK0)<<(8*i);
+ collect_tx_completions();can2.TSR=0;used_mailboxes=0;
+}
 static void poll_once(uint32_t t){
  now=t;can2.TSR=0;
  for(unsigned i=0;i<3;i++)if(used_mailboxes&(1u<<i))can2.TSR|=3u<<(8*i);
@@ -326,5 +331,70 @@ int main(void){
  for(unsigned i=0;i<3;i++){dm_pending|=pending[i]&&pending_owner[i]==1;other_pending|=pending[i]&&pending_owner[i]==6;}
  assert(dm_pending&&other_pending);poll_at(now+1u);
  assert(can1_sends==0);
+ /* Read-only diagnostics: snapshot, one rotating query per call, >=25 ms apart. */
+ MP_Diagnostics dg;unsigned ds=sends;memset(&dg,0xAA,sizeof dg);
+ MP_GetDiagnostics(&dg,now);
+ assert(sends==ds+1);
+ assert(sent_frames[sends-1].ext&&sent_frames[sends-1].id==(uint32_t)step_id[0]<<8);
+ assert(sent_frames[sends-1].dlc==2&&sent_frames[sends-1].data[0]==0x35&&sent_frames[sends-1].data[1]==0x6b);
+ assert(speed_waiting[0]&&!speed_sent[0]);
+ assert(!dg.port_fault&&!dg.can2_fault&&dg.step_stopping==0&&dg.zero_samples[0]==0&&dg.zero_samples[1]==0);
+ assert(!dg.speed_valid&&!dg.pos_valid&&dg.speed_at[0]==0&&dg.pos_at[0]==0);
+ assert(dg.yaw_state==(uint8_t)yaw.state&&dg.yaw_fault==(uint8_t)yaw.fault&&dg.yaw_last_rx==yaw.last_rx);
+ assert(!step_moving&&!step_stopping); /* diagnostics never command motion */
+ MP_GetDiagnostics(&dg,now);assert(sends==ds+1); /* rate limited */
+ finish_all_tx();assert(speed_waiting[0]&&speed_sent[0]);
+ {
+  CanFrame_t sp={.ext=1,.id=(uint32_t)step_id[0]<<8,.dlc=5,.data={0x35,1,0,100,0x6b}};
+  step_receive(&sp,now+1u);
+ }
+ assert(!speed_waiting[0]&&(diag_speed_valid&1u)&&diag_speed_rpm10[0]==-100&&diag_speed_at[0]==now+1u);
+ assert(zero_samples[0]==0&&!step_stopping); /* cached outside stopping, never stop proof */
+ poll_at(now+1u);
+ MP_GetDiagnostics(&dg,now);assert((dg.speed_valid&1u)&&dg.speed_rpm10[0]==-100&&dg.speed_at[0]==now);
+ /* Rotate to the axis-0 position read at the 25 ms boundary. */
+ poll_at(now+24u);abort_owner(0);ds=sends;
+ MP_GetDiagnostics(&dg,now);
+ assert(sends==ds+1);
+ assert(sent_frames[sends-1].ext&&sent_frames[sends-1].id==(uint32_t)step_id[0]<<8);
+ assert(sent_frames[sends-1].dlc==2&&sent_frames[sends-1].data[0]==0x36&&sent_frames[sends-1].data[1]==0x6b);
+ assert(pos_waiting[0]&&!pos_sent[0]);
+ finish_all_tx();assert(pos_waiting[0]&&pos_sent[0]);
+ {
+  CanFrame_t p={.ext=1,.id=(uint32_t)step_id[0]<<8,.dlc=7,.data={0x36,1,0,0,0x30,0x39,0x6b}};
+  CanFrame_t bad=p;
+  bad.data[1]=2;step_receive(&bad,now+1u);              /* wrong sign */
+  bad=p;bad.data[6]=0x6c;step_receive(&bad,now+1u);     /* wrong checksum */
+  bad=p;bad.dlc=6;bad.data[5]=0x6b;step_receive(&bad,now+1u); /* wrong length */
+  bad=(CanFrame_t){.ext=1,.id=(uint32_t)step_id[0]<<8,.dlc=5,.data={0x35,0,0,0,0x6b}};
+  step_receive(&bad,now+1u);                            /* wrong reply type */
+  assert(!(diag_pos_valid&1u));
+  pos_waiting[0]=false;step_receive(&p,now+1u);         /* unsolicited */
+  assert(!(diag_pos_valid&1u));
+  pos_waiting[0]=true;pos_sent[0]=true;step_receive(&p,now+100u); /* stale */
+  assert(!(diag_pos_valid&1u));
+  pos_waiting[0]=true;pos_sent[0]=true;step_receive(&p,now+99u);  /* fresh + matched */
+  assert((diag_pos_valid&1u)&&diag_pos_mag[0]==12345u&&diag_pos_negative[0]==1u&&diag_pos_at[0]==now+99u);
+ }
+ MP_GetDiagnostics(&dg,now);
+ assert((dg.pos_valid&1u)&&dg.pos_mag[0]==12345u&&dg.pos_negative[0]==1u&&dg.pos_at[0]==now+99u);
+ poll_at(now+1u);
+ /* Cached speed diagnostics cannot satisfy a stop proof; two zero samples still required. */
+ prepare_axis(0);assert(MP_Output(0,MR_LIFT,250));assert(MP_Output(0,MR_LIFT,0));
+ assert(step_stopping&1u);
+ for(unsigned k=0;k<20&&!speed_waiting[0];k++)poll_at(now+10u);
+ assert(speed_waiting[0]);finish_all_tx();assert(speed_sent[0]);
+ {
+  CanFrame_t nz={.ext=1,.id=(uint32_t)step_id[0]<<8,.dlc=5,.data={0x35,0,0,50,0x6b}};
+  step_receive(&nz,now+1u);
+ }
+ assert((diag_speed_valid&1u)&&diag_speed_rpm10[0]==50);
+ assert((step_stopping&1u)&&zero_samples[0]==0);
+ confirm_stopped(0);assert(!MP_Fault());
+ /* An explicit reset invalidates every cached timestamp/valid bit. */
+ assert(MP_Reset());unsigned rs=sends;
+ MP_GetDiagnostics(&dg,now);assert(sends==rs+1);
+ assert(!dg.speed_valid&&!dg.pos_valid&&dg.speed_at[0]==0&&dg.pos_at[0]==0);
+ assert(dg.speed_rpm10[0]==0&&dg.pos_mag[0]==0);
  puts("PASS shared CAN2: X units/IDs, filters, reply isolation, owner aborts, stop retries, TX errors, gaps, overflow, bus-off; servo regression");return 0;
 }

@@ -9,6 +9,7 @@
 所以每个轮子单独有一个"反向"开关，第一次使用时架空校准。
 """
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, field
 
@@ -130,3 +131,219 @@ def wheel_speeds(vx, vy, wz, speed, cfg):
 def motor_targets(speeds, cfg):
     """四轮前滚转速 -> {电机 ID: 下发给电机的 RPM}，按校准结果翻转方向。"""
     return {WHEEL_ID[k]: (-v if cfg.reverse[k] else v) for k, v in speeds.items()}
+
+
+class WheelTrajectory:
+    """四轮转速命令的三级一阶滤波串联整形器（不是 PID，也不回读电机）。
+
+    每个轮子维护三级串联滤波状态 (x1, x2, x3)，每级时间常数都是 tau：
+        x1' = (u - x1) / tau
+        x2' = (x1 - x2) / tau
+        x3' = (x2 - x3) / tau
+    这三个量都是经过不同级数低通滤波的转速状态，不是位置、速度、加速度。对外输出
+    取 x3：它是整形后的转速目标，x3 的一阶导数是加速度，二阶导数是加加速度（jerk）。
+
+    每个 40 ms 控制拍内假设目标转速 u 不变，用精确零阶保持解推进：
+
+        h = dt / tau
+        a = x1 - u, b = x2 - u, c = x3 - u
+        x1 = u + a * exp(-h)
+        x2 = u + (b + a*h) * exp(-h)
+        x3 = u + (c + b*h + a*h*h/2) * exp(-h)
+
+    每次 update() 先用"上一个目标"推进经过的时间，再接受新目标，所以换向/换挡时
+    x1、x2、x3 都不会跳变；输出 x3、加速度 x3' 和 jerk x3'' 连续，只有 x3''' 在
+    目标切换处跳变。四个轮子共用同一个时间基准和 tau（0.12 s），整形是线性的，目标
+    成比例时输出（取整前）也成比例；正目标序列的精确解单调逼近目标、不会超调，所以
+    取整前输出不会超过历史请求范围的上下界。
+
+    收敛是渐近的：剩余误差按 exp(-t/tau) 乘以二次多项式衰减。稳定时间取决于目标
+    幅值和 tau，不能用固定时间断言："0.5 s 内一定小于 1 RPM" 并不成立；例如目标
+    120 RPM、tau=0.12 s 时，0.5 s 后仍相差约 25.8 RPM。Emm 速度指令只有 1 RPM
+    分辨率，内部状态始终是 float，只在 update() 输出时四舍五入成整数 RPM，亚 RPM
+    的余量会被量化掉。
+
+    这只是命令整形，用来避免阶跃和换向冲击；它不测量轮速、不补偿打滑，不能证明
+    四轮严格直线行驶，也不能替代 PID 或现场标定。
+
+    update(targets, now)：targets 是四轮请求 RPM；第一次调用只建立时间基准并返回
+    全 0。时间倒退、非有限输入、或相邻两拍间隔超过 0.25 s 时抛 ValueError，调用方
+    应锁定并急停。reset(now) 清空目标和全部状态。
+    """
+
+    def __init__(self, tau=0.12, wheels=WHEELS):
+        tau = float(tau)
+        if not math.isfinite(tau) or tau <= 0:
+            raise ValueError("tau must be a positive finite number")
+        self.tau = tau
+        self.wheels = tuple(wheels)
+        self._now = None
+        self._clear()
+
+    def _clear(self):
+        self._target = {w: 0.0 for w in self.wheels}
+        self._x1 = {w: 0.0 for w in self.wheels}
+        self._x2 = {w: 0.0 for w in self.wheels}
+        self._x3 = {w: 0.0 for w in self.wheels}
+
+    def reset(self, now):
+        """丢掉目标与整形状态，并把时间基准设为 now。"""
+        now = float(now)
+        if not math.isfinite(now):
+            raise ValueError("now must be finite")
+        self._clear()
+        self._now = now
+
+    def update(self, targets, now):
+        """推进到 now 并返回四轮整形后的整数 RPM。"""
+        try:
+            now = float(now)
+        except (TypeError, ValueError):
+            raise ValueError("now must be a finite number")
+        if not math.isfinite(now):
+            raise ValueError("now must be finite")
+        try:
+            values = {w: float(targets[w]) for w in self.wheels}
+        except (TypeError, KeyError, ValueError):
+            raise ValueError("targets must provide a finite RPM for every wheel")
+        if any(not math.isfinite(v) for v in values.values()):
+            raise ValueError("targets must be finite")
+
+        if self._now is None:
+            # 第一次调用：只建立时间基准并记下目标，输出保持为零。
+            self._target = values
+            self._now = now
+            return {w: 0 for w in self.wheels}
+
+        dt = now - self._now
+        if dt < 0:
+            raise ValueError("now went backwards")
+        if dt > 0.25:
+            raise ValueError("trajectory clock gap exceeds 0.25 s")
+
+        h = dt / self.tau
+        decay = math.exp(-h)
+        for w in self.wheels:
+            target = self._target[w]
+            a = self._x1[w] - target
+            b = self._x2[w] - target
+            c = self._x3[w] - target
+            self._x1[w] = target + a * decay
+            self._x2[w] = target + (b + a * h) * decay
+            self._x3[w] = target + (c + b * h + a * h * h / 2.0) * decay
+        self._target = values
+        self._now = now
+        return {w: int(round(self._x3[w])) for w in self.wheels}
+
+
+class RelativeTurn:
+    """纯编码器相对角度转向原语，不读写硬件，也不复位电机计数器。
+
+    以 start_counts（LF/RF/LR/RR，已归一化为"向前滚"为正）为基准，按轮径、
+    轴距、轮距和减速比把编码器计数换算成几何车体偏航角。目标角度保留符号且
+    不做 360° 回绕。这里只是几何编码器估计，实际地面角度仍需外部测量标定。
+
+    update() 返回四轮"向前滚"目标 RPM（{-rpm,+rpm,-rpm,+rpm}）。调用方在
+    未完成时应把输出送进 WheelTrajectory 整形，完成时立即下发全零。转速环是
+    低带宽比例项（2.0 × 剩余弧度），只负责把车转到位，不是 PID 位置环。
+    """
+
+    def __init__(self, start_counts, target_degrees, now, wheel_radius_m,
+                 wheelbase_m, track_m, gear_ratio, max_rpm=12.0,
+                 tolerance_degrees=0.5, timeout_s=12.0, counts_per_rev=65536.0):
+        self._radius = self._positive(wheel_radius_m, "wheel_radius_m")
+        self._wheelbase = self._positive(wheelbase_m, "wheelbase_m")
+        self._track = self._positive(track_m, "track_m")
+        self._gear_ratio = self._positive(gear_ratio, "gear_ratio")
+        self._max_rpm = self._positive(max_rpm, "max_rpm")
+        if self._max_rpm < 1.0:
+            raise ValueError("max_rpm must support the 1 RPM Emm command resolution")
+        self._tolerance = self._positive(tolerance_degrees, "tolerance_degrees")
+        self._timeout = self._positive(timeout_s, "timeout_s")
+        self._counts_per_rev = self._positive(counts_per_rev, "counts_per_rev")
+        self._target = self._finite(target_degrees, "target_degrees")
+        self._start_now = self._now = self._finite(now, "now")
+        start = self._counts(start_counts)
+        self._start_counts = {w: start[w] for w in WHEELS}
+        self._angle = 0.0
+        self._done = abs(self._target) <= self._tolerance
+
+    @staticmethod
+    def _finite(value, name):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be a finite number")
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be a finite number")
+        return value
+
+    @classmethod
+    def _positive(cls, value, name):
+        value = cls._finite(value, name)
+        if value <= 0:
+            raise ValueError(f"{name} must be positive")
+        return value
+
+    @staticmethod
+    def _counts(counts):
+        try:
+            values = {w: float(counts[w]) for w in WHEELS}
+        except (TypeError, KeyError, ValueError):
+            raise ValueError("counts must provide a finite count for every wheel")
+        if any(not math.isfinite(v) for v in values.values()):
+            raise ValueError("counts must be finite")
+        return values
+
+    def _estimate(self, counts):
+        """Counts -> body yaw (rad), using only geometry from the start pose."""
+        per_count = 2.0 * math.pi / self._counts_per_rev / self._gear_ratio
+        a = {w: (counts[w] - self._start_counts[w]) * per_count for w in WHEELS}
+        half_span = (self._wheelbase + self._track) / 2.0
+        return self._radius * (-a["LF"] + a["RF"] - a["LR"] + a["RR"]) / (4.0 * half_span)
+
+    @property
+    def angle_degrees(self):
+        """Geometric encoder estimate of body yaw since start (CCW positive)."""
+        return self._angle
+
+    @property
+    def remaining_degrees(self):
+        """Signed target minus current estimate; never wrapped by 360."""
+        return self._target - self._angle
+
+    @property
+    def done(self):
+        """True once the target tolerance was reached; latches until discarded."""
+        return self._done
+
+    def update(self, counts, now):
+        """Validate one encoder/clock sample and return four requested wheel RPM."""
+        counts = self._counts(counts)
+        now = self._finite(now, "now")
+        if now < self._now:
+            raise ValueError("now went backwards")
+        self._now = now
+        self._angle = math.degrees(self._estimate(counts))
+        if self._done:
+            return {w: 0 for w in WHEELS}
+        remaining = self._target - self._angle
+        if abs(remaining) <= self._tolerance:
+            self._done = True
+            return {w: 0 for w in WHEELS}
+        if now - self._start_now >= self._timeout:
+            raise TimeoutError("relative turn timed out")
+        half_span = (self._wheelbase + self._track) / 2.0
+        yaw_rate = 2.0 * math.radians(remaining)
+        raw = half_span / self._radius * yaw_rate * 60.0 / (2.0 * math.pi)
+        magnitude = min(abs(raw), self._max_rpm)
+        if magnitude < 1.0:                       # integer RPM cannot resolve below one
+            magnitude = 1.0
+        rpm = int(round(magnitude))
+        if rpm < 1:
+            rpm = 1
+        if rpm > self._max_rpm:
+            rpm = int(self._max_rpm)
+        rpm = int(math.copysign(rpm, raw))
+        return {"LF": -rpm, "RF": rpm, "LR": -rpm, "RR": rpm}
+

@@ -148,10 +148,10 @@ class RecordingTests(unittest.TestCase):
     def test_gui_recording_and_markers_never_change_motor_targets(self):
         import tkinter as tk
         import keyboard_drive as kd
-        from test_keyboard_drive import make_ctrl
+        from test_keyboard_drive import make_ctrl, FakeClock, fake_monotonic, feed_healthy
         from sensor_view import TelemetryStore
-        root=tk.Tk();root.withdraw();ctrl=None
-        with mock.patch.object(kd,'RECORDING_ROOT',self.root), mock.patch.object(kd,'session_metadata',return_value={'data_origin':'offline_test','port':'FAKE'}):
+        root=tk.Tk();root.withdraw();ctrl=None;clock=FakeClock()
+        with mock.patch.object(kd,'RECORDING_ROOT',self.root), mock.patch.object(kd,'session_metadata',return_value={'data_origin':'offline_test','port':'FAKE'}), fake_monotonic(clock):
             try:
                 app=kd.App(root);bridge,ctrl=make_ctrl()
                 bridge.sensor_supported=True;bridge.port_name='FAKE';bridge.telemetry=TelemetryStore()
@@ -164,7 +164,10 @@ class RecordingTests(unittest.TestCase):
                 bridge.telemetry.accept(PACKET+' fe=0')
                 r.record('rx_line',{'line':PACKET+' fe=0'})
                 app.var_case.set('前进');app.var_phase.set('起点');app.add_marker()
+                feed_healthy(ctrl)
                 app.toggle_arm();bridge.clear();app.tick()
+                for _ in range(30):
+                    clock.advance(.04);feed_healthy(ctrl);app.tick()
                 self.assertEqual(dict(bridge.speed_frames()),{2:40,3:-40,1:40,4:-40})
                 before=list(bridge.frames)
                 app.var_phase.set('终点');app.var_distance.set('1000');app.add_marker()

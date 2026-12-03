@@ -184,9 +184,14 @@ static bool send_track(DM_Controller *m, float v, uint32_t now)
 /* Manual V1.4 p26: TIMEOUT units are 50us; OC_Value limits phase current.
  * All writes are volatile. No parameter-save command is ever generated. */
 static const uint8_t registers[] = {
-    0x0a,0x14,0x3c,0x15,0x16,0x17,0x03,0x16,0x16,0x03,0x03,0x09,0x09
+    0x0a,0x14,0x00,0x3c,0x15,0x16,0x17,0x03,0x16,0x16,0x03,0x03,0x09,0x09
 };
-static bool write_step(unsigned step) { return step==7 || step==9 || step==11; }
+static bool known_parameter_register(uint8_t reg)
+{
+    for(unsigned i=0;i<sizeof(registers);i++) if(registers[i]==reg)return true;
+    return false;
+}
+static bool write_step(unsigned step) { return step==8 || step==10 || step==12; }
 static uint32_t float_bits(float value)
 {
     uint32_t bits;
@@ -212,8 +217,8 @@ static void precheck_request(DM_Controller *m, uint32_t now)
     f.data[2] = 0x33;
     f.data[3] = registers[m->step];
     if (write_step(m->step)) {
-        uint32_t value = m->step==7 ? float_bits(1.0f) :
-            (m->step==9 ? float_bits(m->current_limit) : DM_TIMEOUT_COUNTS);
+        uint32_t value = m->step==8 ? float_bits(1.0f) :
+            (m->step==10 ? float_bits(m->current_limit) : DM_TIMEOUT_COUNTS);
         f.len = 8;
         f.data[2] = 0x55;
         for (unsigned i=0; i<4; ++i) f.data[4+i] = (uint8_t)(value >> (8*i));
@@ -228,21 +233,29 @@ static bool parameter_ok(DM_Controller *m, uint32_t bits)
     switch (m->step) {
     case 0: return bits == 1; /* Refuse non-MIT, never auto-switch mode. */
     case 1: return isfinite(value) && fabsf(value-10.0f) < .01f;
-    case 2: return isfinite(value) && value >= 20 && value <= 28;
-    case 3: m->limits.pmax=value; return isfinite(value) && value >= 3.14159f && value <= 100;
-    case 4: m->limits.vmax=value; return isfinite(value) && value > 0 && value <= 1000;
-    case 5: m->limits.tmax=value; return isfinite(value) && value >= .1f && value <= 20;
-    case 6:
+    case 2:
+        m->supply_uv=value;
+        return isfinite(value) && value>10.0f && value<=28.0f;
+    case 3:
+        m->supply_voltage=value;
+        /* V1.4 pp6/17: 24V motor supply >=15V, UV_Value is RID 0x00.
+         * Read the actual protection setting; never lower it. Keep >=1V margin
+         * above both the manufacturer minimum and the motor's own threshold. */
+        return isfinite(value) && value>=fmaxf(m->config.supply_24v_verified?16.0f:20.0f,m->supply_uv+1.0f) && value<=28.0f;
+    case 4: m->limits.pmax=value; return isfinite(value) && value >= 3.14159f && value <= 100;
+    case 5: m->limits.vmax=value; return isfinite(value) && value > 0 && value <= 1000;
+    case 6: m->limits.tmax=value; return isfinite(value) && value >= .1f && value <= 20;
+    case 7:
         if (!isfinite(value) || value<=0 || value>.98f) return false;
         m->current_limit=fminf(value,m->config.current_fraction);
         return true;
-    case 7: case 8:
+    case 8: case 9:
         if (!isfinite(value) || fabsf(value-1.0f)>.00001f) return false;
         m->limits.vmax=value;
         return true;
-    case 9: case 10:
+    case 10: case 11:
         return isfinite(value) && fabsf(value-m->current_limit) < .00001f;
-    case 11: case 12: return bits == DM_TIMEOUT_COUNTS;
+    case 12: case 13: return bits == DM_TIMEOUT_COUNTS;
     default: return false;
     }
 }
@@ -269,19 +282,28 @@ void DM_OnFrame(DM_Controller *m, const DM_Frame *f, uint32_t now)
             DM_Emergency(m,DM_NO_FEEDBACK,now); return;
         }
     }
-    if (m->state == DM_PRECHECK && m->waiting && f->id == m->config.master_id &&
-        f->len == 8 && f->data[0] == m->config.motor_id && f->data[1] == 0 &&
-        f->data[2] == (write_step(m->step) ? 0x55 : 0x33) &&
-        f->data[3] == registers[m->step]) {
-        if (!parameter_ok(m, read_le32(&f->data[4]))) {
-            DM_Emergency(m, DM_BAD_PARAMETER, now);
-            return;
-        }
-        m->waiting = false;
-        ++m->step;
-        if (m->step == 7 || m->step == sizeof(registers)) {
-            state(m, DM_WAIT_DISABLED, now);
-            (void)send_special(m, 0xfd, now);
+    /* Parameter replies share CAN ID and length with MIT feedback. Demultiplex
+     * them before decoding: an idle mode probe must never refresh feedback or
+     * turn bytes 00 33 0A ... into a fictitious shaft position/velocity. */
+    bool parameter_reply=f->id==m->config.master_id && f->len==8 &&
+        f->data[0]==m->config.motor_id && f->data[1]==0 &&
+        (f->data[2]==0x33 || f->data[2]==0x55) && known_parameter_register(f->data[3]);
+    if (parameter_reply) {
+        if (m->state==DM_PRECHECK && m->waiting &&
+            f->data[2]==(write_step(m->step)?0x55:0x33) &&
+            f->data[3]==registers[m->step]) {
+            m->parameter_register=f->data[3];
+            m->parameter_bits=read_le32(&f->data[4]);m->parameter_at=now;
+            if (!parameter_ok(m,m->parameter_bits)) {
+                DM_Emergency(m,DM_BAD_PARAMETER,now);
+                return;
+            }
+            m->waiting=false;
+            ++m->step;
+            if (m->step==8 || m->step==sizeof(registers)) {
+                state(m,DM_WAIT_DISABLED,now);
+                (void)send_special(m,0xfd,now);
+            }
         }
         return;
     }

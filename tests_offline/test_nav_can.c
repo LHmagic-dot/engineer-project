@@ -75,5 +75,53 @@ int main(void){
  tick=1000;CanBridge_Init();check(CanBridge_Open());unsigned before=sent;
  tick=1499;check(CanBridge_SendReadRequest(2));
  tick=1501;CanBridge_Service();check(sent==before);
+ /* Bounded four-wheel volatile PID presets: no raw write access, exact wire bytes. */
+ CanBridge_Init();check(!CanBridge_SetWheelKi(10));check(CanBridge_Open());
+ check(!CanBridge_SetWheelKi(0));check(!CanBridge_SetWheelKi(11));
+ unsigned pid_before=sent;check(CanBridge_SetWheelKi(10));check(!CanBridge_SetWheelKi(20));
+ CanBridge_Service();check(sent==pid_before+12);
+ for(unsigned a=1;a<=4;a++){
+  uint8_t raw[16];unsigned used=0;
+  for(unsigned packet=0;packet<3;packet++){
+   CanFrame_t *f=&sent_frames[pid_before+(a-1)*3+packet];
+   check(f->id==((a<<8)|packet)&&f->data[0]==0x4a);
+   for(unsigned j=1;j<f->dlc;j++)raw[used++]=f->data[j];
+  }
+  const uint8_t expected[]={0xc3,0,0,0,0x46,0x50,0,0,0,10,0,0x0f,0xa0,0,0x6b};
+  check(used==sizeof expected&&memcmp(raw,expected,sizeof expected)==0);
+ }
+ CanBridge_Service();check(CanBridge_SetWheelKi(20));CanBridge_Service();CanBridge_Service();
+ check(CanBridge_Send(&speed));check(!CanBridge_SetWheelKi(10));
+ CanBridge_Service();check(!CanBridge_SetWheelKi(10));
+ for(unsigned preset=2;preset<=5;preset++){
+ CanBridge_Init();check(CanBridge_Open());check(!CanBridge_SetWheelPidPreset(6));
+ unsigned d_before=sent;check(CanBridge_SetWheelPidPreset((uint8_t)preset));CanBridge_Service();
+ check(sent==d_before+12);
+ for(unsigned a=0;a<4;a++){
+  uint8_t raw[15];unsigned used=0;
+  for(unsigned packet=0;packet<3;packet++){
+   CanFrame_t *f=&sent_frames[d_before+a*3+packet];
+   check(f->id==(((a+1)<<8)|packet));
+   for(unsigned j=1;j<f->dlc;j++)raw[used++]=f->data[j];
+  }
+  uint8_t expected[]={0xc3,0,0,0,0x46,0x50,0,0,0,20,0,0x0b,0xb8,0,0x6b};
+  if(preset==3){expected[11]=0x13;expected[12]=0x88;}
+  if(preset==4){expected[4]=0x34;expected[5]=0xbc;expected[11]=0x0f;expected[12]=0xa0;}
+  if(preset==5){expected[4]=0x57;expected[5]=0xe4;expected[11]=0x0f;expected[12]=0xa0;}
+  check(used==sizeof expected&&memcmp(raw,expected,sizeof expected)==0);
+ }
+ }
+ CanBridge_Init();check(!CanBridge_SaveWheelPidPreset5());check(CanBridge_Open());
+ check(CanBridge_Send(&speed));check(!CanBridge_SaveWheelPidPreset5());CanBridge_Service();check(!CanBridge_SaveWheelPidPreset5());
+ CanBridge_Init();check(CanBridge_Open());sent=0;check(CanBridge_SaveWheelPidPreset5());CanBridge_Service();check(sent==12);
+ for(unsigned a=0;a<4;a++){
+  uint8_t raw[15];unsigned used=0;
+  for(unsigned packet=0;packet<3;packet++){
+   CanFrame_t *f=&sent_frames[a*3+packet];check(f->id==(((a+1)<<8)|packet));
+   for(unsigned j=1;j<f->dlc;j++)raw[used++]=f->data[j];
+  }
+  const uint8_t expected[]={0xc3,1,0,0,0x57,0xe4,0,0,0,20,0,0x0f,0xa0,0,0x6b};
+  check(used==sizeof expected&&memcmp(raw,expected,sizeof expected)==0);
+ }
  puts("nav CAN: passive observer, low-priority read requests and 500ms watchdog passed");return 0;
 }

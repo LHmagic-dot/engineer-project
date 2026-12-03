@@ -2,6 +2,8 @@
 
 用假串口桥记录发出去的 CAN 帧，核对每个按键组合对应的四个电机指令。
 """
+import contextlib
+import math
 import os
 import sys
 import tempfile
@@ -45,6 +47,138 @@ class FakeBridge:
     def clear(self):
         with self.lock:
             self.frames.clear()
+
+
+class FlakyBridge(FakeBridge):
+    """Records every attempt and fails sends for selected motor IDs."""
+
+    def __init__(self, failing=()):
+        super().__init__()
+        self.failing = set(failing)
+        self.attempts = []
+        self.lock_held = []
+        self.ctrl = None
+
+    def send(self, ext_id, data):
+        mid = ext_id >> 8
+        self.attempts.append((mid, bytes(data)))
+        self.lock_held.append(bool(self.ctrl and self.ctrl._lock.locked()))
+        if mid in self.failing:
+            raise OSError(f"send failed ID{mid}")
+        super().send(ext_id, data)
+
+
+ZERO = {w: 0 for w in drive.WHEELS}
+
+
+class FakeClock:
+    """Deterministic monotonic clock for filter/freshness tests."""
+
+    def __init__(self, now=1000.0):
+        self.now = float(now)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, dt):
+        self.now += dt
+
+
+@contextlib.contextmanager
+def fake_monotonic(clock):
+    """Patch time.monotonic (shared module object) for drive.py/x42s.py."""
+    original = time.monotonic
+    time.monotonic = clock
+    try:
+        yield clock
+    finally:
+        time.monotonic = original
+
+
+@contextlib.contextmanager
+def gui_app(clock):
+    """Create an App on a hidden Tk root with an isolated temporary config."""
+    import tkinter as tk
+    import keyboard_drive as kd
+
+    directory = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(__file__)))
+    original_config = kd.CONFIG_PATH
+    kd.CONFIG_PATH = os.path.join(directory, "drive_config.json")
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        with fake_monotonic(clock):
+            app = kd.App(root)
+            try:
+                yield app
+            finally:
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
+    finally:
+        kd.CONFIG_PATH = original_config
+        for name in os.listdir(directory):
+            os.remove(os.path.join(directory, name))
+        os.rmdir(directory)
+
+
+def feed_speed(ctrl, mid, rpm=0):
+    direction = 1 if rpm < 0 else 0
+    value = abs(int(rpm))
+    ctrl._on_frame(mid << 8, bytes([0x35, direction, value >> 8, value & 0xFF, x42s.CHECK]))
+
+
+def feed_position(ctrl, mid, position=0):
+    direction = 1 if position < 0 else 0
+    value = abs(int(position))
+    ctrl._on_frame(mid << 8, bytes([0x36, direction]) + value.to_bytes(4, "big") + bytes([x42s.CHECK]))
+
+
+def feed_status(ctrl, mid, status_h=0x03, status_m=0x01):
+    ctrl._on_frame(mid << 8, bytes([0x3C, status_h, status_m, x42s.CHECK]))
+
+
+def feed_wheel(ctrl, mid, status_h=0x03, status_m=0x01, rpm=0, position=0):
+    """Inject one validated speed/position/status response for a motor."""
+    feed_speed(ctrl, mid, rpm)
+    feed_position(ctrl, mid, position)
+    feed_status(ctrl, mid, status_h, status_m)
+
+
+def feed_healthy(ctrl, wheels=None, **kwargs):
+    for mid in (ctrl.motors if wheels is None else wheels):
+        feed_wheel(ctrl, mid, **kwargs)
+
+
+def zoh_x1(target, dt, tau=0.12):
+    """Exact first filtered state after one ZOH step from zero."""
+    return target * (1.0 - math.exp(-dt / tau))
+
+
+def zoh_x2(target, dt, tau=0.12):
+    """Exact second filtered state after one ZOH step from zero."""
+    h = dt / tau
+    return target * (1.0 - math.exp(-h) * (1.0 + h))
+
+
+def zoh_x3(target, dt, tau=0.12):
+    """Exact third (output) filtered state after one ZOH step from zero.
+
+    U * (1 - exp(-t/tau) * (1 + t/tau + (t/tau)**2 / 2)).
+    """
+    h = dt / tau
+    return target * (1.0 - math.exp(-h) * (1.0 + h + h * h / 2.0))
+
+
+def zoh_reference(x1, x2, x3, target, dt, tau=0.12):
+    """The documented three-state exact ZOH update."""
+    h = dt / tau
+    e = math.exp(-h)
+    a, b, c = x1 - target, x2 - target, x3 - target
+    return (target + a * e,
+            target + (b + a * h) * e,
+            target + (c + b * h + a * h * h / 2.0) * e)
 
 
 def speeds_for(actions, speed=40, **cfg_kw):
@@ -131,6 +265,157 @@ def test_config_roundtrip_and_bad_file():
         os.rmdir(d)
 
 
+# -------------------------------------------------------- WheelTrajectory
+def test_trajectory_first_step_returns_x3_not_x1():
+    p = drive.WheelTrajectory()
+    t = 10.0
+    targets = {w: 40 for w in drive.WHEELS}
+    assert p.update(targets, t) == ZERO          # first call only establishes time
+    assert p._target == {w: 40.0 for w in drive.WHEELS}
+    out = p.update(targets, t + 0.04)
+    x1 = zoh_x1(40, 0.04)
+    x2 = zoh_x2(40, 0.04)
+    x3 = zoh_x3(40, 0.04)
+    assert 11 < x1 < 12                          # x1 would round to 11 RPM
+    assert 0.15 < x3 < 0.25                      # x3 is only ~0.19 RPM
+    assert x1 - x3 > 10                          # output is not the first state
+    assert out == ZERO                           # first 40 ms step rounds to zero
+    for w in drive.WHEELS:
+        assert abs(p._x1[w] - x1) < 1e-9
+        assert abs(p._x2[w] - x2) < 1e-9
+        assert abs(p._x3[w] - x3) < 1e-9
+
+
+def test_trajectory_larger_step_returns_rounded_third_state():
+    p = drive.WheelTrajectory()
+    t = 0.0
+    targets = {w: 120 for w in drive.WHEELS}
+    p.update(targets, t)
+    out = p.update(targets, t + 0.12)
+    assert out == {w: int(round(zoh_x3(120, 0.12))) for w in drive.WHEELS}
+    assert out[drive.WHEELS[0]] == 10             # x1 would be ~76 RPM here
+    for w in drive.WHEELS:
+        assert abs(p._x1[w] - zoh_x1(120, 0.12)) < 1e-9
+        assert abs(p._x3[w] - zoh_x3(120, 0.12)) < 1e-9
+
+
+def test_trajectory_retarget_advances_previous_target_without_step():
+    p = drive.WheelTrajectory()
+    t = 20.0
+    targets = {w: 40 for w in drive.WHEELS}
+    p.update(targets, t)
+    t += 0.1
+    x1, x2, x3 = zoh_reference(0.0, 0.0, 0.0, 40, 0.1)
+    out = p.update(targets, t)
+    assert out == {w: int(round(x3)) for w in drive.WHEELS}
+    for w in drive.WHEELS:
+        assert abs(p._x1[w] - x1) < 1e-9
+        assert abs(p._x2[w] - x2) < 1e-9
+        assert abs(p._x3[w] - x3) < 1e-9
+    # Advance the OLD target over the tick, then accept the new one.
+    t += 0.05
+    x1, x2, x3 = zoh_reference(x1, x2, x3, 40, 0.05)
+    out = p.update({w: -20 for w in drive.WHEELS}, t)
+    for w in drive.WHEELS:
+        assert abs(p._x1[w] - x1) < 1e-9
+        assert abs(p._x2[w] - x2) < 1e-9
+        assert abs(p._x3[w] - x3) < 1e-9
+    assert out == {w: int(round(x3)) for w in drive.WHEELS}
+    assert all(0 < v < 20 for v in out.values())  # x3 continues smoothly, no jump to -20
+    assert p._target == {w: -20.0 for w in drive.WHEELS}
+    # A same-time retarget changes no state and therefore no output.
+    before = p.update({w: -20 for w in drive.WHEELS}, t)
+    after = p.update({w: 5 for w in drive.WHEELS}, t)
+    assert after == before
+
+
+def test_trajectory_preserves_ratios_and_positive_bounds():
+    p = drive.WheelTrajectory()
+    t = 0.0
+    targets = {"LF": 40, "RF": 20, "LR": 10, "RR": 5}
+    p.update(targets, t)
+    t += 0.2
+    out = p.update(targets, t)
+    assert out == {w: int(round(zoh_x3(v, 0.2))) for w, v in targets.items()}
+    assert all(0 <= out[w] <= 40 for w in drive.WHEELS)
+    for a, b in (("LF", "RF"), ("LF", "LR"), ("LF", "RR"), ("RF", "LR")):
+        lhs, rhs = out[a] * targets[b], out[b] * targets[a]
+        tolerance = 0.5 * (abs(targets[a]) + abs(targets[b]))
+        assert abs(lhs - rhs) <= tolerance, (a, b, out)
+    # No overshoot: a nonnegative target sequence keeps x3 inside [0, max seen].
+    max_seen = 40
+    for target in (40, 10, 60, 5, 20):
+        t += 0.04
+        out = p.update({w: target for w in drive.WHEELS}, t)
+        assert all(0 <= out[w] <= max(max_seen, target) for w in drive.WHEELS)
+        max_seen = max(max_seen, target)
+
+    # After settling at 40, dropping to 10 decays monotonically from above.
+    settled = drive.WheelTrajectory()
+    t2 = 0.0
+    target40 = {w: 40 for w in drive.WHEELS}
+    settled.update(target40, t2)
+    for _ in range(60):                            # 2.4 s: x3 has reached 40 RPM
+        t2 += 0.04
+        out = settled.update(target40, t2)
+    assert out == target40
+    last = None
+    for _ in range(20):
+        t2 += 0.04
+        out = settled.update({w: 10 for w in drive.WHEELS}, t2)
+        assert all(10 <= v <= 40 for v in out.values())
+        if last is not None:
+            assert all(out[w] <= last[w] for w in drive.WHEELS)
+        last = out
+
+
+def test_trajectory_rejects_bad_time_and_input_and_resets():
+    p = drive.WheelTrajectory()
+    t = 5.0
+    assert p.update(ZERO, t) == ZERO
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        try:
+            p.update({w: bad for w in drive.WHEELS}, t + 0.04)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("nonfinite target accepted")
+    try:
+        p.update(ZERO, float("nan"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("nonfinite clock accepted")
+    try:
+        p.update({"LF": 1}, t + 0.04)             # missing wheels
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("incomplete target accepted")
+    try:
+        p.update(ZERO, t - 0.01)                 # backward time
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("backward time accepted")
+    p.update(ZERO, t + 0.04)
+    try:
+        p.update(ZERO, t + 0.04 + 0.251)         # stalled tick > 0.25 s
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("clock gap accepted")
+    # The failed update did not advance the timebase; 0.25 s is still allowed.
+    assert p.update(ZERO, t + 0.04 + 0.25) == ZERO
+    p.update({w: 40 for w in drive.WHEELS}, t + 0.29)
+    p.reset(9.0)
+    assert p._target == {w: 0.0 for w in drive.WHEELS}
+    assert p._x1 == {w: 0.0 for w in drive.WHEELS}
+    assert p._x2 == {w: 0.0 for w in drive.WHEELS}
+    assert p._x3 == {w: 0.0 for w in drive.WHEELS}
+    assert p.update({w: 40 for w in drive.WHEELS}, 9.0) == ZERO
+
+
 # --------------------------------------------------------- MotorController
 def make_ctrl(loop=False):
     br = FakeBridge()
@@ -158,6 +443,7 @@ def test_wheel_feedback_rejects_invalid_frames():
         ctrl._on_frame(tx_id, frame)
         assert motor.last_seen == 0.0 and not motor.online, frame
         assert (motor.rpm, motor.position, motor.status_h, motor.status_m) == (None,) * 4
+        assert (motor.speed_at, motor.position_at, motor.status_at) == (None,) * 3
     assert motor.last_ack == (0xF6, 2)
 
 
@@ -170,9 +456,12 @@ def test_wheel_feedback_keeps_last_valid_measurements():
     ctrl._on_frame(tx_id, bytes([0x3C, 3, 0x81, x42s.CHECK]))
     assert (motor.rpm, motor.position, motor.status_h, motor.status_m) == (-18, -65536, 3, 0x81)
     assert motor.online
+    assert motor.speed_at is not None and motor.position_at is not None and motor.status_at is not None
     last_seen = motor.last_seen
+    position_at = motor.position_at
     ctrl._on_frame(tx_id, bytes([0x36, 2, 0, 0, 0, 0, x42s.CHECK]))
     assert motor.position == -65536 and motor.last_seen == last_seen
+    assert motor.position_at == position_at        # invalid frame cannot freshen the field
 
 
 def test_set_targets_sends_immediately_only_changes():
@@ -217,6 +506,114 @@ def test_no_feed_means_deadman_off():
         ctrl._thread.join(timeout=1)
 
 
+# ------------------------------------------------------ measurement freshness
+def test_drive_issue_requires_every_field_fresh():
+    clock = FakeClock(100.0)
+    with fake_monotonic(clock):
+        br, ctrl = make_ctrl()
+        feed_healthy(ctrl)
+        br.clear()
+        assert ctrl.drive_issue() is None
+        assert br.frames == []                     # observation only: no writes
+
+        # Status only is stale while speed/position are new.
+        clock.now += 1.6
+        for mid in ctrl.motors:
+            feed_speed(ctrl, mid)
+            feed_position(ctrl, mid)
+        issue = ctrl.drive_issue()
+        assert issue is not None and "状态" in issue, issue
+
+        # Restore status; speed only is stale while position/status are new.
+        for mid in ctrl.motors:
+            feed_status(ctrl, mid)
+        assert ctrl.drive_issue() is None
+        clock.now += 0.61
+        for mid in ctrl.motors:
+            feed_position(ctrl, mid)
+            feed_status(ctrl, mid)
+        issue = ctrl.drive_issue()
+        assert issue is not None and "转速" in issue, issue
+        speed_at = {mid: m.speed_at for mid, m in ctrl.motors.items()}
+        for mid in ctrl.motors:                     # ACK cannot freshen any field
+            ctrl._on_frame(mid << 8, bytes([0xF6, 0x02, x42s.CHECK]))
+        assert {mid: m.speed_at for mid, m in ctrl.motors.items()} == speed_at
+        issue = ctrl.drive_issue()
+        assert issue is not None and "转速" in issue, issue
+        for mid in ctrl.motors:
+            feed_speed(ctrl, mid)
+        assert ctrl.drive_issue() is None
+
+        # Position only is stale while speed/status are new.
+        clock.now += 0.61
+        for mid in ctrl.motors:
+            feed_speed(ctrl, mid)
+            feed_status(ctrl, mid)
+        issue = ctrl.drive_issue()
+        assert issue is not None and "位置" in issue, issue
+        for mid in ctrl.motors:
+            feed_position(ctrl, mid)
+        assert ctrl.drive_issue() is None
+
+
+def test_drive_issue_status_health_enable_stall_and_power_marker():
+    clock = FakeClock(200.0)
+    with fake_monotonic(clock):
+        _, ctrl = make_ctrl()
+        feed_healthy(ctrl, status_h=0x83, status_m=0x01)   # power marker bit7 ignored
+        assert ctrl.drive_issue() is None
+        feed_healthy(ctrl, status_h=0x01, status_m=0x01)   # calibration not ready
+        assert "未就绪" in ctrl.drive_issue()
+        feed_healthy(ctrl, status_h=0x13, status_m=0x01)   # overheat protection
+        assert "未就绪" in ctrl.drive_issue()
+        feed_healthy(ctrl, status_h=0x03, status_m=0x00)   # not enabled
+        assert "未使能" in ctrl.drive_issue()
+        feed_healthy(ctrl, status_h=0x03, status_m=0x0D)   # enabled + stall bits
+        assert "堵转" in ctrl.drive_issue()
+        feed_healthy(ctrl, status_h=0x03, status_m=0x01)
+        assert ctrl.drive_issue() is None
+        # One wheel without fresh feedback blocks the whole drive.
+        feed_healthy(ctrl, wheels=[mid for mid in ctrl.motors if mid != 4])
+        clock.now += 0.7
+        for mid in (3, 2, 1):
+            feed_healthy(ctrl, wheels=[mid])
+        issue = ctrl.drive_issue()
+        assert issue is not None and "ID4" in issue, issue
+
+
+# ---------------------------------------------------------- stop/close safety
+def test_stop_all_attempts_every_wheel_under_lock_and_raises_first():
+    br = FlakyBridge(failing={2, 4})
+    ctrl = x42s.MotorController(br, [3, 2, 4, 1], heartbeat_ms=0, log=lambda m: None)
+    ctrl._running = False
+    ctrl._thread.join(timeout=1)
+    br.ctrl = ctrl
+    br.attempts.clear()
+    br.lock_held.clear()
+    try:
+        ctrl.stop_all()
+    except OSError as exc:
+        assert "ID2" in str(exc)                   # first failure, not a later one
+    else:
+        raise AssertionError("stop_all must re-raise the first send error")
+    assert [mid for mid, _ in br.attempts] == [3, 2, 4, 1]
+    assert all(data == x42s.FRAME_STOP for _, data in br.attempts)
+    assert all(br.lock_held)                       # all FE writes serialized under lock
+    assert all(m.target_rpm == 0 for m in ctrl.motors.values())
+
+
+def test_motor_controller_close_stops_thread_after_stop_error():
+    br = FlakyBridge(failing={1, 2, 3, 4})
+    ctrl = x42s.MotorController(br, [3, 2, 4, 1], heartbeat_ms=0, log=lambda m: None)
+    br.ctrl = ctrl
+    try:
+        ctrl.close()
+    except OSError:
+        pass
+    assert not ctrl._running
+    assert not ctrl._thread.is_alive()
+
+
 # --------------------------------------------------------------- GUI smoke
 def test_gui_drives_motors():
     import tkinter as tk
@@ -225,58 +622,81 @@ def test_gui_drives_motors():
     d = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(__file__)))
     kd.CONFIG_PATH = os.path.join(d, "drive_config.json")   # 不碰真实配置
     root = tk.Tk()
+    clock = FakeClock(400.0)
     try:
-        app = kd.App(root)
-        held = set()
-        app.keys.actions = lambda: set(held)
-        app.keys.focused = lambda: True
-        br, ctrl = make_ctrl()
-        app.bridge, app.ctrl = br, ctrl
+        with fake_monotonic(clock):
+            app = kd.App(root)
+            held = set()
+            app.keys.actions = lambda: set(held)
+            app.keys.focused = lambda: True
+            br, ctrl = make_ctrl()
+            app.bridge, app.ctrl = br, ctrl
+            feed_healthy(ctrl)                     # fresh valid Emm feedback
+            assert isinstance(app.planner, drive.WheelTrajectory)
 
-        app._drive()                                  # 锁定状态：按键不起作用
-        held.add("forward")
-        app.active = app.keys.actions()
-        app._drive()
-        assert br.speed_frames() == [], br.speed_frames()
+            app._drive()                           # 锁定状态：按键不起作用
+            held.add("forward")
+            app.active = app.keys.actions()
+            app._drive()
+            assert br.speed_frames() == [], br.speed_frames()
 
-        app.toggle_arm()                              # 解锁（会补发使能）
-        assert app.armed
-        br.clear()
-        app.tick()                                    # 按住 W
-        got = dict(br.speed_frames())
-        assert got == {2: 40, 3: -40, 1: 40, 4: -40}, got
+            app.toggle_arm()                       # 解锁
+            assert app.armed
+            br.clear()
+            app.tick()                             # 首拍只建立时间基准，输出 0
+            assert app.speeds == ZERO
+            assert br.speed_frames() == []
+            for _ in range(50):                    # 40 ms 节拍平滑到稳态
+                feed_healthy(ctrl)                 # real firmware keeps reporting
+                clock.advance(0.04)
+                app.tick()
+            assert app.requested_speeds == {w: 40 for w in drive.WHEELS}
+            assert app.speeds == {w: 40 for w in drive.WHEELS}
+            assert dict(br.speed_frames()) == {2: 40, 3: -40, 1: 40, 4: -40}
 
-        br.clear()
-        held.clear()                                  # 松手 -> 四个都发 0
-        app.tick()
-        assert dict(br.speed_frames()) == {3: 0, 2: 0, 4: 0, 1: 0}
+            br.clear()
+            held.clear()                           # 松手 -> 请求清零，立即发 0
+            clock.advance(0.04)
+            app.tick()
+            assert app.requested_speeds == ZERO and app.speeds == ZERO
+            assert dict(br.speed_frames()) == {3: 0, 2: 0, 4: 0, 1: 0}
 
-        held.add("left")
-        app.set_gear(2)                               # 3 档 80 RPM
-        br.clear()
-        app.tick()
-        assert dict(br.speed_frames()) == {2: -80, 3: -80, 1: 80, 4: 80}
+            held.add("left")
+            app.set_gear(2)                        # 3 档 80 RPM
+            br.clear()
+            clock.advance(0.04)
+            app.tick()                             # 刚复位：从零开始
+            for _ in range(50):
+                feed_healthy(ctrl)
+                clock.advance(0.04)
+                app.tick()
+            assert app.speeds == {"LF": -80, "RF": 80, "LR": 80, "RR": -80}
+            assert dict(br.speed_frames()) == {2: -80, 3: -80, 1: 80, 4: 80}
 
-        br.clear()
-        app.emergency_stop()                          # 空格：FE 立即停止 + 锁定
-        assert not app.armed
-        assert sorted(m for m, d in br.frames if d[:2] == b"\xfe\x98") == [1, 2, 3, 4]
+            br.clear()
+            app.emergency_stop()                   # 空格：FE 立即停止 + 锁定
+            assert not app.armed
+            assert app.speeds == ZERO and app.requested_speeds == ZERO
+            assert sorted(m for m, d in br.frames if d[:2] == b"\xfe\x98") == [1, 2, 3, 4]
 
-        br.clear()
-        held.clear()
-        app.test_one("LF")                            # 单轮测试只转左前
-        app.tick()
-        assert br.speed_frames() == [(2, app.cfg.gears[0])]
-        app.test_wheel = ("LF", 0)                    # 时间到 -> 停
-        br.clear()
-        app.tick()
-        assert dict(br.speed_frames()) == {2: 0}
+            br.clear()
+            held.clear()
+            feed_healthy(ctrl)                    # 长时间形后刷新反馈
+            app.test_one("LF")                     # 单轮测试保持直接输出
+            assert app.test_wheel is not None
+            clock.advance(0.04)
+            app.tick()
+            assert br.speed_frames() == [(2, app.cfg.gears[0])]
+            app.test_wheel = ("LF", 0)             # 时间到 -> 停
+            br.clear()
+            app.tick()
+            assert dict(br.speed_frames()) == {2: 0}
 
-        app.var_rev["LF"].set(True)                   # 勾“反向”立即生效
-        assert app.cfg.reverse["LF"]
-        app.save_config()
-        assert os.path.exists(kd.CONFIG_PATH)
-        app.on_close()
+            app.var_rev["LF"].set(True)            # 勾“反向”立即生效
+            assert app.cfg.reverse["LF"]
+            app.save_config()
+            assert os.path.exists(kd.CONFIG_PATH)
+            app.on_close()
     finally:
         try:
             root.destroy()
@@ -296,43 +716,381 @@ def test_embedded_imu_updates_while_driving():
     root=tk.Tk()
     root.withdraw()
     ctrl=None
+    clock=FakeClock(700.0)
     try:
-        app=kd.App(root)
-        bridge,ctrl=make_ctrl()
-        bridge.sensor_supported=True
-        bridge.telemetry=TelemetryStore()
-        bridge.telemetry.accept(PACKET+' fe=0')
-        app.bridge,app.ctrl=bridge,ctrl
-        app.keys.actions=lambda:{'forward'}
-        app.keys.focused=lambda:True
-        app.toggle_arm()
-        bridge.clear()
-        app.tick()
-        assert dict(bridge.speed_frames())=={2:40,3:-40,1:40,4:-40}
-        assert '-0.045' in app.imu_panel.labels['accel'].cget('text')
-        assert '未启用' in app.imu_panel.labels['flow_mode'].cget('text')
-        assert '不可判断' in app.imu_panel.labels['slip'].cget('text')
-        assert app.imu_panel.frame.winfo_toplevel() is root
-        before=list(bridge.frames)
-        app.imu_panel.refresh(bridge)
-        assert bridge.frames==before  # Readout never writes to the bridge.
-        root.update_idletasks()
-        assert root.winfo_reqwidth()<=1280
-        assert root.winfo_reqheight()<=740
-        bridge.telemetry.accept(PACKET.replace('iv=1','iv=0')+' fe=0')
-        bridge.clear()
-        app.tick()
-        assert app.imu_panel.labels['accel'].cget('text')=='--'
-        assert bridge.speed_frames()==[]  # Sensor invalidity does not change remote targets.
-        app.emergency_stop()
-        assert not app.armed
-        assert sorted(mid for mid,d in bridge.frames if d[:2]==b'\xfe\x98')==[1,2,3,4]
+        with fake_monotonic(clock):
+            app=kd.App(root)
+            bridge,ctrl=make_ctrl()
+            bridge.sensor_supported=True
+            bridge.telemetry=TelemetryStore()
+            bridge.telemetry.accept(PACKET+' fe=0')
+            app.bridge,app.ctrl=bridge,ctrl
+            feed_healthy(ctrl)
+            app.keys.actions=lambda:{'forward'}
+            app.keys.focused=lambda:True
+            app.toggle_arm()
+            assert app.armed
+            bridge.clear()
+            app.tick()                           # first planner tick establishes time
+            for _ in range(3):
+                clock.advance(0.04)
+                app.tick()
+            moving=dict(bridge.speed_frames())
+            assert moving and all(abs(v)>0 for v in moving.values()), moving
+            assert '-0.045' in app.imu_panel.labels['accel'].cget('text')
+            assert '未启用' in app.imu_panel.labels['flow_mode'].cget('text')
+            assert '不可判断' in app.imu_panel.labels['slip'].cget('text')
+            assert app.imu_panel.frame.winfo_toplevel() is root
+            before=list(bridge.frames)
+            app.imu_panel.refresh(bridge)
+            assert bridge.frames==before  # Readout never writes to the bridge.
+            root.update_idletasks()
+            assert root.winfo_reqwidth()<=1280
+            assert root.winfo_reqheight()<=740
+            bridge.telemetry.accept(PACKET.replace('iv=1','iv=0')+' fe=0')
+            bridge.clear()
+            requested=dict(app.requested_speeds)
+            clock.advance(0.04)
+            app.tick()
+            assert app.imu_panel.labels['accel'].cget('text')=='--'
+            assert app.armed
+            assert app.requested_speeds==requested   # Sensor invalidity changes no target.
+            assert not any(d[:2]==b'\xfe\x98' for _,d in bridge.frames)
+            app.emergency_stop()
+            assert not app.armed
+            assert sorted(mid for mid,d in bridge.frames if d[:2]==b'\xfe\x98')==[1,2,3,4]
     finally:
         if ctrl is not None:
             ctrl._running=False
             thread=getattr(ctrl,'_thread',None)
             if thread is not None:thread.join(timeout=1)
         root.destroy()
+
+
+# ------------------------------------------------- trajectory GUI integration
+def test_gui_trajectory_preserves_ratios_and_zero_reset():
+    clock = FakeClock(300.0)
+    with gui_app(clock) as app:
+        held = set()
+        app.keys.actions = lambda: set(held)
+        app.keys.focused = lambda: True
+        br, ctrl = make_ctrl()
+        app.bridge, app.ctrl = br, ctrl
+        feed_healthy(ctrl)
+        app.toggle_arm()
+        assert app.armed
+        held.update({"forward", "ccw"})            # requests LF/LR 10, RF/RR 40
+        app.active = app.keys.actions()
+        br.clear()
+        app.tick()                                 # establish time, output zero
+        assert app.speeds == ZERO
+        clock.advance(0.2)
+        app.tick()
+        assert app.requested_speeds == {"LF": 10, "RF": 40, "LR": 10, "RR": 40}
+        # x3 is a three-stage filter, so 0.2 s is still early in the rise.
+        assert app.speeds == {"LF": 2, "RF": 9, "LR": 2, "RR": 9}, app.speeds
+        for _ in range(4):                         # ~1 s total: both settle near target
+            feed_healthy(ctrl)
+            clock.advance(0.2)
+            app.tick()
+        assert app.speeds == {"LF": 10, "RF": 40, "LR": 10, "RR": 40}  # ratio intact
+
+        held.clear()                               # zero requested: reset + immediate 0
+        app.active = app.keys.actions()
+        br.clear()
+        clock.advance(0.04)
+        app.tick()
+        assert app.requested_speeds == ZERO and app.speeds == ZERO
+        assert dict(br.speed_frames()) == {2: 0, 3: 0, 1: 0, 4: 0}
+        assert not any(data[:2] == b"\xfe\x98" for _, data in br.frames)
+
+        held.add("forward")                        # reset planner: no stale state resumes
+        app.active = app.keys.actions()
+        br.clear()
+        clock.advance(0.04)
+        app.tick()
+        assert app.speeds == ZERO and br.speed_frames() == []
+        clock.advance(0.04)
+        app.tick()
+        assert app.speeds["LF"] == 0               # x3 still below 1 RPM
+        clock.advance(0.04)
+        app.tick()
+        assert app.speeds["LF"] > 0
+        assert all(0 <= v <= 40 for v in app.speeds.values())
+
+
+def test_gui_arming_requires_fresh_feedback_and_locks_on_loss():
+    clock = FakeClock(500.0)
+    with gui_app(clock) as app:
+        br, ctrl = make_ctrl()
+        app.bridge, app.ctrl = br, ctrl
+
+        app.toggle_arm()                           # no feedback: enable sent, not armed
+        assert not app.armed
+        assert any(data == x42s.frame_enable(True) for _, data in br.frames)
+
+        feed_healthy(ctrl, status_m=0x00)          # feedback but disabled
+        br.clear()
+        app.toggle_arm()
+        assert not app.armed
+        assert any(data == x42s.frame_enable(True) for _, data in br.frames)
+
+        feed_healthy(ctrl, status_m=0x01)          # valid feedback after enabling
+        app.toggle_arm()
+        assert app.armed
+
+        held = set()
+        app.keys.actions = lambda: set(held)
+        app.keys.focused = lambda: True
+        held.add("forward")
+        app.active = app.keys.actions()
+        br.clear()
+        app.tick()                                 # establish planner timebase
+        for _ in range(3):                         # x3 needs >1 tick to clear 1 RPM
+            clock.advance(0.04)
+            app.tick()
+        assert any(abs(v) > 0 for _, v in br.speed_frames()), br.speed_frames()
+
+        clock.advance(0.7)                         # speed/position feedback lost
+        br.clear()
+        app.tick()
+        assert not app.armed
+        assert app.speeds == ZERO and app.requested_speeds == ZERO
+        assert sorted(mid for mid, data in br.frames if data[:2] == b"\xfe\x98") == [1, 2, 3, 4]
+
+
+def test_gui_test_mode_uses_direct_speed_and_stops_on_loss():
+    clock = FakeClock(600.0)
+    with gui_app(clock) as app:
+        br, ctrl = make_ctrl()
+        app.bridge, app.ctrl = br, ctrl
+        feed_healthy(ctrl)
+        br.clear()
+        app.test_one("LF")
+        assert app.test_wheel is not None
+        clock.advance(0.04)
+        app.tick()
+        assert br.speed_frames() == [(2, app.cfg.gears[0])]   # direct, not shaped
+        assert app.speeds == {"LF": app.cfg.gears[0], "RF": 0, "LR": 0, "RR": 0}
+
+        clock.advance(0.7)                         # feedback lost during test
+        br.clear()
+        app.tick()
+        assert app.test_wheel is None
+        assert not app.armed
+        assert app.speeds == ZERO and app.requested_speeds == ZERO
+        assert sorted(mid for mid, data in br.frames if data[:2] == b"\xfe\x98") == [1, 2, 3, 4]
+
+
+def test_gui_stalled_tick_emergency_stops():
+    clock = FakeClock(800.0)
+    with gui_app(clock) as app:
+        held = set()
+        app.keys.actions = lambda: set(held)
+        app.keys.focused = lambda: True
+        br, ctrl = make_ctrl()
+        app.bridge, app.ctrl = br, ctrl
+        feed_healthy(ctrl)
+        app.toggle_arm()
+        assert app.armed
+        held.add("forward")
+        app.active = app.keys.actions()
+        app.tick()
+        for _ in range(3):                         # x3 needs >1 tick to clear 1 RPM
+            clock.advance(0.04)
+            app.tick()
+        assert app.speeds["LF"] > 0
+
+        br.clear()
+        logs = []
+        original_log = app.log
+        app.log = lambda message: (logs.append(message), original_log(message))
+        clock.advance(0.3)                         # stalled UI tick > 0.25 s
+        app.tick()
+        assert not app.armed
+        assert app.speeds == ZERO and app.requested_speeds == ZERO
+        assert br.speed_frames() == []
+        assert sorted(mid for mid, data in br.frames if data[:2] == b"\xfe\x98") == [1, 2, 3, 4]
+        assert any("时间" in message for message in logs)
+
+
+def test_gui_calibration_change_stops_and_locks_before_remapping():
+    clock = FakeClock(1000.0)
+    with gui_app(clock) as app:
+        held = set()
+        app.keys.actions = lambda: set(held)
+        app.keys.focused = lambda: True
+        br, ctrl = make_ctrl()
+        app.bridge, app.ctrl = br, ctrl
+        feed_healthy(ctrl)
+        app.toggle_arm()
+        assert app.armed
+        held.add("forward")
+        app.active = app.keys.actions()
+        app.tick()                                 # establish planner timebase
+        for _ in range(4):
+            feed_healthy(ctrl)
+            clock.advance(0.04)
+            app.tick()
+        assert app.requested_speeds == {w: app.cfg.gears[app.gear] for w in drive.WHEELS}
+        assert any(app.speeds.values()) and any(app.sent.values())
+
+        br.clear()
+        app.var_rev["LF"].set(True)                # calibration change while running
+        assert not app.armed
+        assert app.test_wheel is None
+        assert app.speeds == ZERO and app.requested_speeds == ZERO
+        assert all(v == 0 for v in app.sent.values())
+        assert app.cfg.reverse["LF"] is True       # new mapping applied only after stop
+        assert sorted(mid for mid, data in br.frames if data[:2] == b"\xfe\x98") == [1, 2, 3, 4]
+        assert br.speed_frames() == []             # remap never emitted a speed frame
+
+        feed_healthy(ctrl)
+        app.test_one("LF")                         # test mode is calibration-sensitive too
+        assert app.test_wheel is not None
+        clock.advance(0.04)
+        app.tick()
+        expected_motor = -app.cfg.gears[0] if app.cfg.reverse["LF"] else app.cfg.gears[0]
+        assert br.speed_frames() == [(2, expected_motor)]
+        assert app.speeds["LF"] == app.cfg.gears[0]
+
+        br.clear()
+        app.var_swap.set(not app.cfg.strafe_swap)  # second calibration change while testing
+        assert not app.armed and app.test_wheel is None
+        assert app.speeds == ZERO and app.requested_speeds == ZERO
+        assert app.cfg.strafe_swap is True
+        assert sorted(mid for mid, data in br.frames if data[:2] == b"\xfe\x98") == [1, 2, 3, 4]
+        assert br.speed_frames() == []
+
+
+def test_gui_emergency_stop_write_error_logs_and_disconnects():
+    clock = FakeClock(900.0)
+    with gui_app(clock) as app:
+        br, ctrl = make_ctrl()
+        app.bridge, app.ctrl = br, ctrl
+
+        def fail_stop():
+            raise OSError("FE write failed")
+
+        ctrl.stop_all = fail_stop
+        app.emergency_stop()                       # must not raise or recurse
+        assert not app.armed
+        assert app.ctrl is None and app.bridge is None
+        assert not br.alive                        # bridge cleanup still ran
+        assert any("写入失败" in message for message in app._log_queue)
+
+
+# ----------------------------------------------------------- RelativeTurn
+RT_GEOM = dict(wheel_radius_m=0.1, wheelbase_m=0.5, track_m=0.4, gear_ratio=1.0)
+
+
+def turn_counts(degrees, start=None):
+    """Encoder counts for a pure body turn from the given start pose."""
+    start = ZERO if start is None else start
+    half_span = (RT_GEOM["wheelbase_m"] + RT_GEOM["track_m"]) / 2.0
+    wheel_angle = half_span * math.radians(degrees) / RT_GEOM["wheel_radius_m"]
+    amount = wheel_angle * 65536.0 / (2.0 * math.pi) / RT_GEOM["gear_ratio"]
+    return {"LF": start["LF"] - amount, "RF": start["RF"] + amount,
+            "LR": start["LR"] - amount, "RR": start["RR"] + amount}
+
+
+def assert_value_error(fn):
+    try:
+        fn()
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError")
+
+
+def test_relative_turn_analytic_90_degree_endpoint():
+    start = {"LF": 1000, "RF": -250, "LR": 300, "RR": 40}
+    t = drive.RelativeTurn(start, 90.0, 10.0, **RT_GEOM)
+    assert not t.done and t.angle_degrees == 0.0 and t.remaining_degrees == 90.0
+    out = t.update(start, 10.1)
+    assert out == {"LF": -12, "RF": 12, "LR": -12, "RR": 12}   # capped at 12 RPM
+    assert not t.done
+    out = t.update(turn_counts(90, start), 10.2)              # exactly at target
+    assert out == ZERO and t.done
+    assert abs(t.angle_degrees - 90.0) < 1e-9
+    assert abs(t.remaining_degrees) < 1e-9
+    assert turn_counts(90) == {"LF": -73728.0, "RF": 73728.0, "LR": -73728.0, "RR": 73728.0}
+
+
+def test_relative_turn_half_turn_progress():
+    t = drive.RelativeTurn(ZERO, 180.0, 0.0, **RT_GEOM)
+    out = t.update(turn_counts(90), 0.5)
+    assert abs(t.angle_degrees - 90.0) < 1e-9
+    assert abs(t.remaining_degrees - 90.0) < 1e-9
+    assert not t.done
+    assert out == {"LF": -12, "RF": 12, "LR": -12, "RR": 12}
+
+
+def test_relative_turn_pure_cw_signs():
+    t = drive.RelativeTurn(ZERO, -90.0, 0.0, **RT_GEOM)
+    out = t.update(turn_counts(-45), 0.5)
+    assert abs(t.angle_degrees + 45.0) < 1e-9
+    assert out == {"LF": 12, "RF": -12, "LR": 12, "RR": -12}
+
+
+def test_relative_turn_timeout():
+    t = drive.RelativeTurn(ZERO, 90.0, 100.0, timeout_s=2.0, **RT_GEOM)
+    t.update(turn_counts(1), 101.0)                            # still inside timeout
+    try:
+        t.update(turn_counts(2), 102.0)                        # 2 s elapsed, not converged
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("timeout was not raised")
+
+
+def test_relative_turn_rejects_bad_input_and_clock():
+    for key, value in (
+        ("wheel_radius_m", 0.0), ("wheelbase_m", -1.0), ("track_m", float("nan")),
+        ("gear_ratio", 0.0), ("max_rpm", 0.0), ("max_rpm", 0.5), ("tolerance_degrees", -0.5),
+        ("timeout_s", 0.0), ("counts_per_rev", 0.0),
+    ):
+        kw = dict(RT_GEOM)
+        kw[key] = value
+        assert_value_error(lambda kw=kw: drive.RelativeTurn(ZERO, 90.0, 0.0, **kw))
+    assert_value_error(lambda: drive.RelativeTurn(ZERO, float("nan"), 0.0, **RT_GEOM))
+    assert_value_error(lambda: drive.RelativeTurn(ZERO, 90.0, float("inf"), **RT_GEOM))
+    assert_value_error(lambda: drive.RelativeTurn({"LF": 0, "RF": 0}, 90.0, 0.0, **RT_GEOM))
+    assert_value_error(lambda: drive.RelativeTurn(
+        {"LF": 0, "RF": 0, "LR": 0, "RR": float("nan")}, 90.0, 0.0, **RT_GEOM))
+
+    t = drive.RelativeTurn(ZERO, 90.0, 10.0, **RT_GEOM)
+    assert_value_error(lambda: t.update({"LF": 0, "RF": 0, "LR": 0}, 10.1))
+    assert_value_error(lambda: t.update({"LF": 0, "RF": 0, "LR": 0, "RR": float("inf")}, 10.1))
+    assert_value_error(lambda: t.update(None, 10.1))
+    assert_value_error(lambda: t.update(ZERO, float("nan")))
+    assert_value_error(lambda: t.update(ZERO, 9.9))            # clock went backwards
+    assert t.update(ZERO, 10.1) == {"LF": -12, "RF": 12, "LR": -12, "RR": 12}
+
+
+def test_relative_turn_zero_target_is_done_immediately():
+    t = drive.RelativeTurn(ZERO, 0.0, 5.0, **RT_GEOM)
+    assert t.done and t.angle_degrees == 0.0 and t.remaining_degrees == 0.0
+    assert t.update(turn_counts(30), 5.1) == ZERO
+    assert t.update(turn_counts(90), 5.2) == ZERO and t.done
+    inside = drive.RelativeTurn(ZERO, 0.4, 5.0, **RT_GEOM)     # within 0.5 deg
+    assert inside.done
+
+
+def test_relative_turn_done_latches_and_never_restarts():
+    t = drive.RelativeTurn(ZERO, 90.0, 0.0, **RT_GEOM)
+    assert t.update(turn_counts(89.7), 0.5) == ZERO            # within tolerance
+    assert t.done
+    assert t.update(turn_counts(120), 1.0) == ZERO             # even past target
+    assert t.update(turn_counts(-30), 2.0) == ZERO             # even behind start
+    assert t.done
+
+
+def test_relative_turn_tiny_error_requests_minimum_one_rpm():
+    t = drive.RelativeTurn(ZERO, 0.6, 0.0, **RT_GEOM)           # outside 0.5 deg
+    assert not t.done
+    assert t.update(ZERO, 0.1) == {"LF": -1, "RF": 1, "LR": -1, "RR": 1}
+    limited = drive.RelativeTurn(ZERO, 90.0, 0.0, max_rpm=3, **RT_GEOM)
+    assert limited.update(ZERO, 0.1) == {"LF": -3, "RF": 3, "LR": -3, "RR": 3}
 
 
 if __name__ == "__main__":

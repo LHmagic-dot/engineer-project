@@ -26,6 +26,8 @@
 #define RC_AXIS_ACCEL_RPM_S 50
 /* Stop retains stepper enable; a vertical axis needs a physical anti-drop measure. */
 #define RC_YAW_24V_WIRING_AND_ENVELOPE_VERIFIED 0
+/* User confirmed nameplate 24V variant on 2026-12-03; travel gates remain separate. */
+#define RC_YAW_24V_VARIANT_CONFIRMED 1
 #define RC_YAW_CAN_ID 1
 #define RC_YAW_MASTER_ID 0
 /* Proposed PWM mapping only: TIM4 CH1/2/3 PD12/13/14. Never opened by default. */

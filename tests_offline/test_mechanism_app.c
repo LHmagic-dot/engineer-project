@@ -7,7 +7,10 @@
 #include "mechanism_port.h"
 static uint32_t clock_ms;static uint8_t ready=0x3f,negative,positive;static bool busy,faulted,still=true;
 static int output_effort;static unsigned output_calls;static char reply[200];
-static unsigned wheel_stops;
+static unsigned wheel_stops,pid_calls,last_ki;static bool pid_submit=true;
+bool CanBridge_SetWheelKi(uint8_t ki){pid_calls++;last_ki=ki;return pid_submit;}
+bool CanBridge_SetWheelPidPreset(uint8_t preset){pid_calls++;last_ki=preset;return pid_submit;}
+bool CanBridge_SaveWheelPidPreset5(void){pid_calls++;last_ki=0x85;return pid_submit;}
 bool CanBridge_PriorityStopWheels(void){wheel_stops++;return true;}
 uint32_t HAL_GetTick(void){return clock_ms;}
 void Uart1_Puts(const char *s){snprintf(reply,sizeof reply,"%s",s);}
@@ -21,18 +24,91 @@ bool MP_ChassisStoppedSince(uint32_t t,uint32_t since){return still&&(uint32_t)(
 bool MP_Busy(void){return busy;} bool MP_Fault(void){return faulted;}
 bool MP_Reset(void){return !busy&&!faulted;}
 void MP_StopAll(void){}
+static unsigned diagnostics_calls;
+void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t t){
+ (void)t;diagnostics_calls++;memset(d,0,sizeof(*d));
+ d->port_fault=faulted?1u:0u;
+ d->speed_valid=1u;d->speed_rpm10[0]=-37;d->speed_at[0]=1234u;
+ d->pos_valid=2u;d->pos_mag[1]=9876543u;d->pos_negative[1]=1u;d->pos_at[1]=4321u;
+ d->yaw_state=7u;d->yaw_fault=2u;d->yaw_have_feedback=1u;
+ d->yaw_position_mrad=-1234;d->yaw_velocity_mrad_s=567;d->yaw_torque_mnm=-89;
+ d->yaw_last_rx=777u;
+}
 static unsigned enabled_axis;
 bool MP_EnableAxis(unsigned a,uint32_t t){(void)t;enabled_axis=a;return !busy&&!faulted;}
 #include "../Core/Src/mechanism_app.c"
 static void command(const char *s){assert(Mechanism_Command(s,(unsigned)strlen(s)));}
+/* X42S volatile communication timeout: 68 38 00 00 00 01 F4 6B (500 ms, save flag 0). */
+static CanFrame_t heartbeat(unsigned addr){
+ CanFrame_t f={.id=addr<<8,.ext=1,.dlc=8,.data={0x68,0x38,0x00,0x00,0x00,0x01,0xF4,0x6B}};
+ return f;
+}
 int main(void){
  Mechanism_Init();assert(output_calls==0);
+ /* Heartbeat-only timeout configuration is accepted read-like on all four wheels while idle. */
+ for(unsigned addr=1;addr<=4;addr++){CanFrame_t h=heartbeat(addr);assert(Mechanism_AllowRaw(&h));}
+ {CanFrame_t h=heartbeat(1);h.dlc=7;assert(!Mechanism_AllowRaw(&h));} /* wrong size */
+ {CanFrame_t h=heartbeat(1);h.data[7]=0x6A;assert(!Mechanism_AllowRaw(&h));} /* bad checksum */
+ {CanFrame_t h=heartbeat(1);h.data[2]=1;assert(!Mechanism_AllowRaw(&h));} /* save to flash */
+ {CanFrame_t h=heartbeat(1);h.data[5]=0;h.data[6]=0;assert(!Mechanism_AllowRaw(&h));} /* disable (0 ms) */
+ {CanFrame_t h=heartbeat(1);h.data[6]=0xF5;assert(!Mechanism_AllowRaw(&h));} /* 501 ms */
+ {CanFrame_t h=heartbeat(1);h.data[3]=1;assert(!Mechanism_AllowRaw(&h));} /* other timeout bytes */
+ {CanFrame_t h=heartbeat(1);h.data[0]=0x69;assert(!Mechanism_AllowRaw(&h));} /* other command */
+ {CanFrame_t h=heartbeat(1);h.id=0x500;assert(!Mechanism_AllowRaw(&h));} /* other address */
+ {CanFrame_t h=heartbeat(1);h.id=0x000;assert(!Mechanism_AllowRaw(&h));}
+ {CanFrame_t h=heartbeat(1);h.id=0x101;assert(!Mechanism_AllowRaw(&h));}
+ {CanFrame_t h=heartbeat(1);h.rtr=1;assert(!Mechanism_AllowRaw(&h));} /* remote frame */
+ {CanFrame_t h=heartbeat(1);h.ext=0;assert(!Mechanism_AllowRaw(&h));} /* standard frame */
+ assert(output_calls==0&&wheel_stops==0); /* read-like: never initiates motion */
+ /* Manual V1.0.5 p67/68/83/84 read-only queries: 1F version, 21 Emm PID, 24 bus voltage. */
+ {
+  static const uint8_t opcodes[]={0x1F,0x21,0x24}; /* 3 codes */
+  for(unsigned i=0;i<sizeof opcodes/sizeof opcodes[0];i++)for(unsigned addr=1;addr<=4;addr++){ /* x 4 wheels */
+   CanFrame_t q={.id=addr<<8,.ext=1,.dlc=2,.data={opcodes[i],0x6B}};
+   assert(Mechanism_AllowRaw(&q));
+   {CanFrame_t b=q;b.data[1]=0x6A;assert(!Mechanism_AllowRaw(&b));} /* malformed checksum */
+   {CanFrame_t b=q;b.dlc=1;assert(!Mechanism_AllowRaw(&b));}      /* dlc too short */
+   {CanFrame_t b=q;b.dlc=3;assert(!Mechanism_AllowRaw(&b));}      /* dlc too long */
+   {CanFrame_t b=q;b.id=0x500;assert(!Mechanism_AllowRaw(&b));}   /* address gate */
+   {CanFrame_t b=q;b.rtr=1;assert(!Mechanism_AllowRaw(&b));}      /* remote frame */
+   {CanFrame_t b=q;b.ext=0;assert(!Mechanism_AllowRaw(&b));}      /* standard frame */
+  }
+ }
+ assert(output_calls==0&&wheel_stops==0); /* queries stay read-like */
  command("U?");assert(strstr(reply,"ready=3F"));
+ /* UT is a distinct diagnostics view; the U? schema and state machine stay unchanged. */
+ command("UT");assert(strncmp(reply,"UT,",3)==0);
+ assert(strstr(reply,"pf=0")&&strstr(reply,"cf=0")&&strstr(reply,"sv=01")&&strstr(reply,"s0=-37"));
+ assert(strstr(reply,"ys=7")&&strstr(reply,"yp=-1234")&&strstr(reply,"yrx=777"));
+ assert(diagnostics_calls==1&&output_calls==0&&wheel_stops==0&&!state.armed);
+ command("U?");assert(strncmp(reply,"U,",2)==0&&strstr(reply,"ready=3F"));
+ /* Restricted volatile Ki experiment: exact commands, idle gates and submission result. */
+ command("UK10");assert(pid_calls==1&&last_ki==10&&strstr(reply,"ok=1"));
+ command("UK20");assert(pid_calls==2&&last_ki==20);
+ command("UK11");command("UK100");assert(pid_calls==2&&strstr(reply,"ok=0"));
+ still=false;command("UK10");assert(pid_calls==2);still=true;
+ busy=true;command("UK10");assert(pid_calls==2);busy=false;
+ faulted=true;command("UK10");assert(pid_calls==2);faulted=false;
+ pid_submit=false;command("UK10");assert(pid_calls==3&&strstr(reply,"ok=0"));pid_submit=true;
+ command("UP2");assert(pid_calls==4&&last_ki==2&&strstr(reply,"ok=1"));
+ command("UP3");assert(pid_calls==5&&last_ki==3);
+ command("UP4");assert(pid_calls==6&&last_ki==4);
+ command("UP5");assert(pid_calls==7&&last_ki==5);
+ command("UP6");assert(pid_calls==7&&strstr(reply,"ok=0"));
+ command("UP5S");assert(pid_calls==8&&last_ki==0x85);
+ command("UP4S");command("UP5SS");assert(pid_calls==8&&strstr(reply,"ok=0"));
+ still=false;command("UP5S");assert(pid_calls==8);still=true;
+ busy=true;command("UP5S");assert(pid_calls==8);busy=false;
+ faulted=true;command("UP5S");assert(pid_calls==8);faulted=false;
  command("UE1");assert(enabled_axis==1&&!state.armed);
  still=false;command("UE2");assert(enabled_axis==1);still=true;
  ready=0;command("UA");assert(!state.armed);ready=0x3f;
  still=false;command("UA");assert(!state.armed);still=true;
  command("UA");assert(state.armed&&token==1);
+ {unsigned calls=pid_calls;assert(state.armed);command("UP5S");assert(pid_calls==calls&&!state.armed);state.armed=true;command("UK10");assert(pid_calls==calls&&!state.armed);state.armed=true;}
+ /* Diagnostics are read-only and must not disturb an armed session. */
+ {unsigned outs=output_calls;command("UT");assert(strncmp(reply,"UT,",3)==0);
+  assert(diagnostics_calls==2&&state.armed&&output_calls==outs&&wheel_stops==0);}
  command("UJ0000000100011+00FA");assert(output_effort==250);
  CanFrame_t f={.id=0x100,.ext=1,.dlc=7,.data={0xf6,0,0,20,5,0,0x6b}};
  assert(!Mechanism_AllowRaw(&f));f.id=0x500;assert(!Mechanism_AllowRaw(&f));
@@ -51,6 +127,13 @@ int main(void){
  assert(!Mechanism_Command("E",1));
  clock_ms=650;command("UR");command("UA");assert(state.armed);
  command("UE2");assert(enabled_axis==1&&!state.armed); /* Preparation cannot run during an armed session. */
+ /* Timeout configuration stays read-like during armed and faulted states. */
+ command("UA");assert(state.armed);{CanFrame_t h=heartbeat(1);assert(Mechanism_AllowRaw(&h));}
+ assert(!Mechanism_AllowRaw(&f)); /* existing nonzero-speed interlock unchanged */
+ {char jog[32];(void)snprintf(jog,sizeof jog,"UJ%08lX00012-00FA",(unsigned long)token);command(jog);}
+ negative=1u<<MR_EXTEND;Mechanism_Service();assert(state.fault&&!state.armed);
+ {CanFrame_t h=heartbeat(4);assert(Mechanism_AllowRaw(&h));}
+ negative=0;
  puts("PASS real mechanism protocol: ready gates, tokens, replay, limits, wheel interlock, timeout");
  return 0;
 }

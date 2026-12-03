@@ -224,6 +224,9 @@ class MotorState:
         self.position = None        # accumulated counts, signed
         self.status_h = None        # 0x3C byte 1: encoder/calibration/protection flags
         self.status_m = None        # 0x3C byte 2: enable/in-position/stall flags
+        self.speed_at = None        # monotonic time of the last validated 0x35
+        self.position_at = None     # monotonic time of the last validated 0x36
+        self.status_at = None       # monotonic time of the last validated 0x3C
         self.last_ack = None        # (command, status byte)
         self.last_seen = 0.0
 
@@ -319,18 +322,58 @@ class MotorController:
         self.bridge.send(addr << 8, FRAME_STOP)
 
     def stop_all(self):
+        """Hold the lock through every FE write, attempt all wheels, then re-raise.
+
+        The periodic speed loop and set_targets() also write under this lock, so
+        once this method starts no older speed frame can be sent after it. If one
+        wheel's send fails the remaining wheels are still stopped.
+        """
+        first_error = None
         with self._lock:
             for m in self.motors.values():
                 m.target_rpm = 0
                 m.zero_resends = 0
-        for a in self.motors:
-            self.bridge.send(a << 8, FRAME_STOP)
+            for a in self.motors:
+                try:
+                    self.bridge.send(a << 8, FRAME_STOP)
+                except Exception as exc:  # noqa: BLE001 - stop every remaining wheel
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def enable(self, addr, on):
         if not on:
             self.stop(addr)
             time.sleep(0.02)
         self.bridge.send(addr << 8, frame_enable(on))
+
+    def drive_issue(self, now=None):
+        """Return a short Chinese reason the drive is unsafe, or None.
+
+        Read-only observation: this never sends a motor command. Each field is
+        fresh only from its own validated response type: status <= 1.5 s,
+        speed and position <= 0.6 s. ACKs and other response types never
+        refresh a measurement. status_h lower 6 bits must read 3
+        (calibrated/healthy); bit 7 is a power/marker flag and is ignored.
+        status_m bit 0 must be enabled and the stall bits 0x0C must be clear.
+        """
+        if now is None:
+            now = time.monotonic()
+        for addr, m in self.motors.items():
+            if m.status_at is None or now - m.status_at > 1.5:
+                return f"ID{addr} 状态反馈过期"
+            if m.speed_at is None or now - m.speed_at > 0.6:
+                return f"ID{addr} 转速反馈过期"
+            if m.position_at is None or now - m.position_at > 0.6:
+                return f"ID{addr} 位置反馈过期"
+            if (m.status_h & 0x3F) != 0x03:
+                return f"ID{addr} 状态未就绪"
+            if not (m.status_m & 0x01):
+                return f"ID{addr} 未使能"
+            if m.status_m & 0x0C:
+                return f"ID{addr} 堵转"
+        return None
 
     # -------------------------------------------------------------- internals
     def _on_frame(self, ext_id, data):
@@ -345,11 +388,14 @@ class MotorController:
         if code == READ_SPEED and len(data) == 5 and checksum_ok and data[1] in (0, 1):
             v = (data[2] << 8) | data[3]
             m.rpm = -v if data[1] else v
+            m.speed_at = time.monotonic()
         elif code == READ_POSITION and len(data) == 7 and checksum_ok and data[1] in (0, 1):
             p = int.from_bytes(data[2:6], "big")
             m.position = -p if data[1] else p
+            m.position_at = time.monotonic()
         elif code == READ_STATUS and len(data) == 4 and checksum_ok:
             m.status_h, m.status_m = data[1], data[2]
+            m.status_at = time.monotonic()
         else:
             # 三字节回显是命令 ACK，只说明命令到了电机，不能证明电机还在回数据。
             if len(data) == 3 and data[2] == CHECK:
@@ -405,10 +451,15 @@ class MotorController:
             time.sleep(max(0.0, self.PERIOD - (time.time() - t0)))
 
     def close(self):
+        """Stop the loop even when stopping/normal cleanup raises."""
+        error = None
         try:
             self.stop_all()
             time.sleep(0.1)
-        except (serial.SerialException, OSError):
-            pass
-        self._running = False
-        self._thread.join(timeout=0.5)
+        except Exception as exc:  # noqa: BLE001 - thread shutdown must always run
+            error = exc
+        finally:
+            self._running = False
+            self._thread.join(timeout=0.5)
+        if error is not None:
+            raise error

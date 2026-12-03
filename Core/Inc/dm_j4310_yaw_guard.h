@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     uint16_t motor_id, master_id;
     float velocity, kp, kd, current_fraction;
+    bool supply_24v_verified; /* Hardware variant, not inferred from UV_Value. */
 } DM_Config;
 typedef enum {
     DM_IDLE, DM_PRECHECK, DM_WAIT_DISABLED, DM_WAIT_PRIMED, DM_WAIT_ENABLED, DM_RUNNING,
@@ -50,6 +51,9 @@ typedef struct {
     uint32_t run_at, stable_at, target_at;
     float command_velocity, stop_velocity, previous_position, travel, current_limit;
     float target_position;
+    float supply_uv,supply_voltage;
+    uint8_t parameter_register;
+    uint32_t parameter_bits,parameter_at;
     bool manual;
     float manual_velocity;
     uint32_t manual_ms;

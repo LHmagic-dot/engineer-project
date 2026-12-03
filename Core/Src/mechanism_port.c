@@ -4,6 +4,7 @@
 #include "actuator_frames.h"
 #include "dm_j4310_yaw_guard.h"
 #include <string.h>
+#include <math.h>
 /* Sole CAN2 owner: standard DM frames and extended ZDT X frames share hardware. */
 static CAN_HandleTypeDef mechanism_can2;
 static DM_Controller yaw;
@@ -22,8 +23,15 @@ static uint8_t servo_stopping;static uint32_t servo_stop_at[3];
 static bool yaw_probe_seen;static uint32_t yaw_probe_at,yaw_probe_tx;
 static bool yaw_probe_waiting;
 static bool status_waiting[2],speed_waiting[2],status_sent[2],speed_sent[2];
-static uint32_t status_request[2],speed_request[2];
-static unsigned query_slot;
+static bool pos_waiting[2],pos_sent[2];
+static uint32_t status_request[2],speed_request[2],pos_request[2];
+static uint8_t diag_speed_valid,diag_pos_valid;
+static int16_t diag_speed_rpm10[2];
+static uint32_t diag_speed_at[2],diag_pos_at[2],diag_pos_mag[2];
+static uint8_t diag_pos_negative[2];
+static unsigned query_slot,diag_query_slot;
+static uint32_t diag_query_at;
+static bool have_diag_query;
 static bool have_service;static uint32_t last_service;
 static const uint16_t neg_pin[6]={RC_YAW_NEG_PIN,RC_LIFT_NEG_PIN,RC_EXTEND_NEG_PIN,RC_GRIPPER_NEG_PIN,RC_TRIM_NEG_PIN,RC_CAROUSEL_NEG_PIN};
 static const uint16_t pos_pin[6]={RC_YAW_POS_PIN,RC_LIFT_POS_PIN,RC_EXTEND_POS_PIN,RC_GRIPPER_POS_PIN,RC_TRIM_POS_PIN,RC_CAROUSEL_POS_PIN};
@@ -51,6 +59,18 @@ static bool step_configured(unsigned i){
  (step_sign[i]==1||step_sign[i]==-1) && RC_AXIS_SPEED_LIMIT_RPM10>0 && RC_AXIS_SPEED_LIMIT_RPM10<=100;
 }
 static bool yaw_configured(void){return (RC_YAW_24V_WIRING_AND_ENVELOPE_VERIFIED && limits_valid(MR_YAW))||manual_without_external_limits(MR_YAW);}
+static void diag_invalidate(void){
+ diag_speed_valid=diag_pos_valid=0;
+ memset(diag_speed_rpm10,0,sizeof diag_speed_rpm10);
+ memset(diag_speed_at,0,sizeof diag_speed_at);
+ memset(diag_pos_at,0,sizeof diag_pos_at);
+ memset(diag_pos_mag,0,sizeof diag_pos_mag);
+ memset(diag_pos_negative,0,sizeof diag_pos_negative);
+}
+static void diag_reset_tracking(void){
+ diag_invalidate();
+ diag_query_slot=0;diag_query_at=0;have_diag_query=false;
+}
 static void collect_tx_completions(void){
  uint32_t snapshot=mechanism_can2.Instance->TSR,clear=0;
  for(unsigned i=0;i<3;i++){
@@ -62,6 +82,7 @@ static void collect_tx_completions(void){
    else for(unsigned a=0;a<2;a++)if(pending_owner[i]==step_id[a]){
     if(pending_command[i]==0x3c)status_sent[a]=true;
     if(pending_command[i]==0x35)speed_sent[a]=true;
+    if(pending_command[i]==0x36)pos_sent[a]=true;
    }
   }
  }
@@ -75,6 +96,7 @@ static void abort_owner(uint8_t owner){
   for(unsigned a=0;a<2;a++)if(pending_owner[i]==step_id[a]){
    if(pending_command[i]==0x3c){status_waiting[a]=false;status_sent[a]=false;}
    if(pending_command[i]==0x35){speed_waiting[a]=false;speed_sent[a]=false;}
+   if(pending_command[i]==0x36){pos_waiting[a]=false;pos_sent[a]=false;}
   }
  }
  if(mask){
@@ -112,12 +134,14 @@ static bool step_stop(unsigned i){
 static bool step_query(unsigned i,uint8_t command,uint32_t now){
  /* Leave one hardware mailbox available for motion/stop commands. */
  if(!can2_ready||HAL_CAN_GetTxMailboxesFreeLevel(&mechanism_can2)<=1u)return false;
- bool *waiting=command==0x3c?&status_waiting[i]:&speed_waiting[i];
- uint32_t *requested=command==0x3c?&status_request[i]:&speed_request[i];
+ bool *waiting;uint32_t *requested;
+ if(command==0x3c){waiting=&status_waiting[i];requested=&status_request[i];}
+ else if(command==0x36){waiting=&pos_waiting[i];requested=&pos_request[i];}
+ else {waiting=&speed_waiting[i];requested=&speed_request[i];}
  if(*waiting&&(uint32_t)(now-*requested)<100u)return false;
  CanFrame_t f={.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=2,.data={command,0x6b}};
  if(!can2_send(&f,step_id[i],false))return false;
- if(command==0x3c)status_sent[i]=false;else speed_sent[i]=false;
+ if(command==0x3c)status_sent[i]=false;else if(command==0x36)pos_sent[i]=false;else speed_sent[i]=false;
  *waiting=true;*requested=now;return true;
 }
 static bool init_can2(void){
@@ -128,6 +152,7 @@ static bool init_can2(void){
  mechanism_can2.Instance=CAN2;mechanism_can2.Init.Prescaler=RC_CAN2_COMMON_BITRATE==500000u?6u:3u;mechanism_can2.Init.Mode=CAN_MODE_NORMAL;
  mechanism_can2.Init.SyncJumpWidth=CAN_SJW_1TQ;mechanism_can2.Init.TimeSeg1=CAN_BS1_11TQ;mechanism_can2.Init.TimeSeg2=CAN_BS2_2TQ;
  mechanism_can2.Init.ReceiveFifoLocked=ENABLE;mechanism_can2.Init.TransmitFifoPriority=ENABLE;
+ mechanism_can2.Init.AutoRetransmission=ENABLE; /* NART=0; CAN1 does the same. */
  if(HAL_CAN_Init(&mechanism_can2)!=HAL_OK)return false;
  CAN_FilterTypeDef f={0};f.FilterBank=14;f.SlaveStartFilterBank=14;f.FilterMode=CAN_FILTERMODE_IDMASK;f.FilterScale=CAN_FILTERSCALE_32BIT;
  f.FilterIdHigh=RC_YAW_MASTER_ID<<5;f.FilterMaskIdHigh=0xffe0;f.FilterMaskIdLow=6;f.FilterFIFOAssignment=CAN_FILTER_FIFO0;f.FilterActivation=ENABLE;
@@ -159,7 +184,10 @@ static bool init_pwm(void){
  return true;
 }
 void MP_Init(void){
- DM_Config c={RC_YAW_CAN_ID,RC_YAW_MASTER_ID,0.1f,10.0f,0.5f,0.10f};DM_Init(&yaw,c,yaw_send,0);
+ /* Boot must never expose a previous session's cached feedback as live. */
+ diag_reset_tracking();
+ memset(pos_waiting,0,sizeof pos_waiting);memset(pos_sent,0,sizeof pos_sent);memset(pos_request,0,sizeof pos_request);
+ DM_Config c={RC_YAW_CAN_ID,RC_YAW_MASTER_ID,0.1f,10.0f,0.5f,0.10f,RC_YAW_24V_VARIANT_CONFIRMED!=0};DM_Init(&yaw,c,yaw_send,0);
  uint16_t pins=0;for(unsigned a=0;a<6;a++)if(limits_valid(a))pins|=neg_pin[a]|pos_pin[a];
  if(pins){__HAL_RCC_GPIOE_CLK_ENABLE();GPIO_InitTypeDef g={0};g.Pin=pins;g.Mode=GPIO_MODE_INPUT;g.Pull=GPIO_PULLUP;HAL_GPIO_Init(RC_LIMIT_GPIO,&g);}
  can2_ready=init_can2();
@@ -243,12 +271,24 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
    status_waiting[i]=false;step_seen|=(uint8_t)(1u<<i);step_at[i]=now;step_health[i]=f->data[1];step_status[i]=f->data[2];
    if(!AF_ZdtHealthy(step_health[i],step_status[i]))step_prepared&=(uint8_t)~(1u<<i);
   }
+  /* 0x36 position: sign 0/1, 32-bit big-endian magnitude in 0.1 deg, 6B checksum, length 7.
+   * Unsolicited, stale, wrong-sign, wrong-length and bad-checksum frames never update the cache. */
+  if(f->dlc==7&&f->data[0]==0x36&&f->data[1]<=1&&pos_waiting[i]&&pos_sent[i]&&(uint32_t)(now-pos_request[i])<100u){
+   pos_waiting[i]=false;
+   diag_pos_mag[i]=((uint32_t)f->data[2]<<24)|((uint32_t)f->data[3]<<16)|((uint32_t)f->data[4]<<8)|(uint32_t)f->data[5];
+   diag_pos_negative[i]=f->data[1];diag_pos_at[i]=now;diag_pos_valid|=(uint8_t)(1u<<i);
+  }
   int16_t rpm10;
-  if(!(step_stopping&(1u<<i))||!speed_waiting[i]||!speed_sent[i]||(uint32_t)(now-speed_request[i])>=100u||!AF_ZdtXReadSpeed(f->data,f->dlc,&rpm10))continue;
-  speed_waiting[i]=false;
-  if(rpm10)zero_samples[i]=0;
-  else if((uint32_t)(now-stop_started[i])>=100u && (uint32_t)(now-stop_started[i])<0x80000000u && (!zero_samples[i]||(uint32_t)(now-zero_at[i])>=40u)){
-   zero_at[i]=now;if(++zero_samples[i]>=2)step_stopping&=(uint8_t)~(1u<<i);
+  if(speed_waiting[i]&&speed_sent[i]&&(uint32_t)(now-speed_request[i])<100u&&AF_ZdtXReadSpeed(f->data,f->dlc,&rpm10)){
+   speed_waiting[i]=false;
+   /* Live speed diagnostics update outside stopping; they are not stop proof. */
+   diag_speed_rpm10[i]=rpm10;diag_speed_at[i]=now;diag_speed_valid|=(uint8_t)(1u<<i);
+   if(step_stopping&(1u<<i)){
+    if(rpm10)zero_samples[i]=0;
+    else if((uint32_t)(now-stop_started[i])>=100u && (uint32_t)(now-stop_started[i])<0x80000000u && (!zero_samples[i]||(uint32_t)(now-zero_at[i])>=40u)){
+     zero_at[i]=now;if(++zero_samples[i]>=2)step_stopping&=(uint8_t)~(1u<<i);
+    }
+   }
   }
  }
 }
@@ -260,11 +300,17 @@ bool MP_Reset(void){
  if(can2_fault||(can2_ready&&(mechanism_can2.Instance->ESR&(CAN_ESR_BOFF|CAN_ESR_EPVF)))){
   if(can2_ready){abort_owner(0);(void)HAL_CAN_Stop(&mechanism_can2);}
   yaw_probe_seen=false;yaw_probe_waiting=false;step_seen=0;
-  memset(status_waiting,0,sizeof status_waiting);memset(speed_waiting,0,sizeof speed_waiting);memset(zero_samples,0,sizeof zero_samples);
+  memset(status_waiting,0,sizeof status_waiting);memset(speed_waiting,0,sizeof speed_waiting);
+  memset(pos_waiting,0,sizeof pos_waiting);memset(pos_sent,0,sizeof pos_sent);memset(zero_samples,0,sizeof zero_samples);
+  diag_reset_tracking();
   can2_ready=init_can2();if(!can2_ready){can2_fault=true;return false;}
   can2_fault=false;
  }
  if(step_stopping)return false; /* Recovered bus must still prove the pending axes stopped. */
+ for(unsigned i=0;i<2;i++)abort_owner(step_id[i]);
+ memset(speed_waiting,0,sizeof speed_waiting);memset(speed_sent,0,sizeof speed_sent);
+ memset(pos_waiting,0,sizeof pos_waiting);memset(pos_sent,0,sizeof pos_sent);
+ diag_reset_tracking(); /* A successful reset invalidates all cached feedback. */
  port_fault=false;
  if(yaw.state==DM_FAULT||yaw.state==DM_DONE)return DM_Reset(&yaw);
  return true;
@@ -300,6 +346,8 @@ void MP_Service(uint32_t now){
  if(delayed){
   step_seen=0;yaw_probe_seen=false;yaw_probe_waiting=false;
   memset(status_waiting,0,sizeof status_waiting);memset(speed_waiting,0,sizeof speed_waiting);
+  memset(pos_waiting,0,sizeof pos_waiting);memset(pos_sent,0,sizeof pos_sent);
+  diag_invalidate(); /* Pre-gap feedback must never look live. */
   if(step_moving||step_enabling||DM_Active(&yaw))can2_fault=true;
  }
  if((mechanism_can2.Instance->ESR&(CAN_ESR_BOFF|CAN_ESR_EPVF))||__HAL_CAN_GET_FLAG(&mechanism_can2,CAN_FLAG_FOV0))can2_fault=true;
@@ -357,5 +405,42 @@ void MP_Service(uint32_t now){
  if(!can2_fault&&yaw_configured()&&!DM_Active(&yaw)&&yaw.state!=DM_FAULT&&(uint32_t)(now-yaw_probe_tx)>=200u&&HAL_CAN_GetTxMailboxesFreeLevel(&mechanism_can2)>1u){
   DM_Frame read={.id=0x7ff,.len=4,.data={RC_YAW_CAN_ID,0,0x33,0x0a}};
   if(yaw_send(0,&read)){yaw_probe_tx=now;yaw_probe_waiting=true;}
+ }
+}
+static int32_t milli(float v){return (int32_t)(v*1000.0f);}
+void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
+ if(!d)return;
+ memset(d,0,sizeof(*d));
+ d->port_fault=port_fault?1u:0u;
+ d->can2_fault=can2_fault?1u:0u;
+ d->step_stopping=step_stopping;
+ d->zero_samples[0]=zero_samples[0];d->zero_samples[1]=zero_samples[1];
+ d->speed_valid=diag_speed_valid;d->pos_valid=diag_pos_valid;
+ for(unsigned i=0;i<2;i++){
+  d->speed_rpm10[i]=diag_speed_rpm10[i];
+  d->speed_at[i]=diag_speed_at[i];
+  d->pos_mag[i]=diag_pos_mag[i];
+  d->pos_negative[i]=diag_pos_negative[i];
+  d->pos_at[i]=diag_pos_at[i];
+ }
+ d->yaw_state=(uint8_t)yaw.state;d->yaw_fault=(uint8_t)yaw.fault;
+ d->yaw_have_feedback=yaw.have_feedback?1u:0u;
+ if(yaw.have_feedback){
+  d->yaw_position_mrad=milli(yaw.feedback.position);
+  d->yaw_velocity_mrad_s=milli(yaw.feedback.velocity);
+  d->yaw_torque_mnm=milli(yaw.feedback.torque);
+ }
+ d->yaw_last_rx=yaw.last_rx;
+ d->yaw_supply_uv_mv=isfinite(yaw.supply_uv)&&yaw.supply_uv>0&&yaw.supply_uv<1000?milli(yaw.supply_uv):-1;
+ d->yaw_supply_mv=isfinite(yaw.supply_voltage)&&yaw.supply_voltage>0&&yaw.supply_voltage<1000?milli(yaw.supply_voltage):-1;
+ d->yaw_parameter_register=yaw.parameter_register;
+ d->yaw_parameter_bits=yaw.parameter_bits;d->yaw_parameter_at=yaw.parameter_at;
+ /* One extra read-only query per call, rotating 0x35/0x36 per axis at >=25 ms.
+  * Boot emits none; every query still leaves one mailbox free for motion/stop. */
+ if(can2_ready&&!can2_fault&&(!have_diag_query||(uint32_t)(now-diag_query_at)>=25u)){
+  unsigned slot=diag_query_slot++%4u;
+  unsigned axis=slot>>1u;uint8_t command=(slot&1u)?0x36:0x35;
+  if(step_addressed(axis))(void)step_query(axis,command,now);
+  diag_query_at=now;have_diag_query=true;
  }
 }

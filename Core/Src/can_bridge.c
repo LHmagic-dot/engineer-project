@@ -182,6 +182,49 @@ void CanBridge_Close(void)
 
 bool CanBridge_IsOpen(void) { return can_open; }
 
+static bool set_wheel_pid_preset(uint8_t preset, bool save)
+{
+  /* Reserve the entire 12-frame transaction before enqueueing any fragment.
+   * No ISR writes ctx_q. Flash save is confined to validated preset 5. */
+  if (!can_open || preset > 5u || (save && preset != 5u) || motion_any() ||
+      ctx_head != ctx_tail || HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) != 3u) return false;
+  for (unsigned i=0;i<3u;i++) if (mb_busy[i]) return false;
+  static const uint32_t parameters[6][3]={
+    {18000u,20u,1024000u},{18000u,10u,1024000u},{18000u,20u,768000u},
+    {18000u,20u,1280000u},{13500u,20u,1024000u},{22500u,20u,1024000u}
+  };
+  uint8_t payload[15]={0xc3u,save?1u:0u};
+  for(unsigned parameter=0;parameter<3u;parameter++)
+    for(unsigned byte=0;byte<4u;byte++)
+      payload[2u+parameter*4u+byte]=(uint8_t)(parameters[preset][parameter]>>(24u-byte*8u));
+  payload[14]=0x6bu;
+  for (unsigned address=1;address<=4u;address++) {
+    for (unsigned packet=0;packet<3u;packet++) {
+      CanFrame_t f={.id=(address<<8)|packet,.ext=1u,.dlc=1u,.data={0x4au}};
+      for(unsigned j=packet*7u;j<sizeof payload && j<(packet+1u)*7u;j++)
+        f.data[f.dlc++]=payload[j];
+      (void)ctx_push(&f); /* Empty 31-slot queue has room for all 12 fragments. */
+    }
+  }
+  return true;
+}
+
+bool CanBridge_SetWheelPidPreset(uint8_t preset)
+{
+  return set_wheel_pid_preset(preset,false);
+}
+
+bool CanBridge_SaveWheelPidPreset5(void)
+{
+  return set_wheel_pid_preset(5u,true);
+}
+
+bool CanBridge_SetWheelKi(uint8_t ki)
+{
+  if(ki!=10u&&ki!=20u)return false;
+  return CanBridge_SetWheelPidPreset(ki==10u?1u:0u);
+}
+
 bool CanBridge_Send(const CanFrame_t *f)
 {
   if (!can_open) return false;

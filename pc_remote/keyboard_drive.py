@@ -7,7 +7,8 @@
     Enter       解锁 / 锁定（解锁后按键才会让车动）
     空格 / Esc   急停并锁定
 
-按住才走，松手就停；窗口不在前台、界面卡住、串口断开都会自动停车。
+按住才走；松开按键由驱动加速度缓停，空格 / Esc 立即 FE 停车并锁定。
+窗口不在前台、界面卡住、串口断开都会自动停车。
 第一次使用先把车架空，在右侧逐个“测试”轮子校准方向。
 用法：python keyboard_drive.py
       python keyboard_drive.py --smooth    平滑试验模式：只有 1 档，单轮不超过 40 RPM，
@@ -105,7 +106,7 @@ class App:
     def __init__(self, root):
         self.root = root
         self.cfg = drive.DriveConfig.load(CONFIG_PATH)
-        self.planner = None
+        self.planner = drive.WheelTrajectory()
         self.tick_ms = TICK_MS
         self.bridge = None
         self.ctrl = None
@@ -155,7 +156,7 @@ class App:
         self.lbl_conn = ttk.Label(top, text='未连接', foreground='gray')
         self.lbl_conn.pack(side='left', padx=8)
         ttk.Button(top, text='机械臂 / 物料转盘', takefocus=False, command=lambda: self.mechanisms.open()).pack(side='left', padx=4)
-        ttk.Label(top, text='WASD 平移  QE 转向  1/2/3 换挡  Enter 解锁  空格急停', foreground='#555').pack(side='right')
+        ttk.Label(top, text='WASD 平移  QE 转向  1/2/3 换挡  Enter 解锁  松手缓停  空格/Esc 立即停', foreground='#555').pack(side='right')
 
     def _build_body(self):
         body = ttk.Frame(self.root, padding=8)
@@ -352,11 +353,21 @@ class App:
         try:
             gears = [v.get() for v in self.var_gear]
             max_rpm, acc, rot = (self.var_max.get(), self.var_acc.get(), self.var_rot.get())
+            reverses = {w: self.var_rev[w].get() for w in drive.WHEELS}
+            strafe_swap = self.var_swap.get()
         except (tk.TclError, ValueError):
             return
+        calibration_changed = (
+            strafe_swap != self.cfg.strafe_swap
+            or any(reverses[w] != self.cfg.reverse[w] for w in drive.WHEELS)
+        )
+        if calibration_changed and (self.armed or self.test_wheel):
+            # 方向映射在 _send() 里直接翻电机符号；先 FE 停车并锁定，再换映射，
+            # 避免运行中的整形器输出被新的反向/左右对调立即改写。
+            self.emergency_stop(reason='方向校准设置变更')
         for w in drive.WHEELS:
-            self.cfg.reverse[w] = self.var_rev[w].get()
-        self.cfg.strafe_swap = self.var_swap.get()
+            self.cfg.reverse[w] = bool(reverses[w])
+        self.cfg.strafe_swap = bool(strafe_swap)
         self.cfg.gears, self.cfg.max_rpm, self.cfg.acc, self.cfg.rot_ratio = (gears, max_rpm, acc, rot)
         self.cfg.clamp()
         if self.ctrl:
@@ -406,10 +417,9 @@ class App:
                 continue
             try:
                 resource.close()
-            except (serial.SerialException, OSError) as exc:
-                raise
+            except Exception as exc:  # noqa: BLE001 - continue closing later resources
                 self._record_event('lifecycle', {'event': 'disconnect_error', 'error': str(exc)})
-                self.log(f'关闭连接时串口报错：{exc}')
+                self.log(f'关闭连接时报错：{exc}')
         self._stop_recording('disconnect')
         self.ctrl = self.bridge = None
         self.btn_conn.configure(text='连接')
@@ -442,11 +452,26 @@ class App:
 
     def _set_armed(self, on):
         self.armed = on
+        self._reset_planner()
         self._record_event('operator_action', {'action': 'arm' if on else 'lock'})
         if on:
             self.btn_arm.configure(text='锁定（Enter）', bg='#ef6c00')
         else:
             self.btn_arm.configure(text='解锁驾驶（Enter）', bg='#2e7d32')
+
+    def _reset_planner(self, now=None):
+        """Drop all shaping state so a lock/unlock gap never resumes old motion."""
+        self.planner.reset(time.monotonic() if now is None else now)
+
+    def _enforce_drive_feedback(self, now):
+        """Lock and FE-stop if any wheel's own fresh feedback is missing."""
+        issue = self.ctrl.drive_issue(now) if self.ctrl else None
+        if issue is None:
+            return True
+        self.requested_speeds = {w: 0 for w in drive.WHEELS}
+        self.speeds = {w: 0 for w in drive.WHEELS}
+        self.emergency_stop(reason=f'驱动反馈异常：{issue}')
+        return False
 
     def _gear_rpm(self, i):
         """这一档实际生效的转速；受当前配置的转速上限限制。"""
@@ -464,17 +489,20 @@ class App:
             self.log('先连接串口')
             return
         self.test_wheel = None
+        self._reset_planner()
         off = [mid for mid, m in self.ctrl.motors.items() if m.enabled is not True]
         for mid in off:
             self.ctrl.enable(mid, True)
         if off:
-            self.log('已使能电机 ID ' + '、'.join(map(str, off)))
-        offline = [mid for mid, m in self.ctrl.motors.items() if not m.online]
-        if offline:
-            self.log('注意：ID ' + '、'.join(map(str, offline)) + ' 没有回复，对应的轮子不会转')
+            self.log('已给电机 ID ' + '、'.join(map(str, off)) + ' 发使能；等待有效反馈后再次按 Enter 解锁。')
+            return
+        issue = self.ctrl.drive_issue()
+        if issue:
+            self.log(f'无法解锁：{issue}。不会输出非零转速，请检查供电、CAN 和反馈。')
+            return
         self._set_armed(True)
         self.canvas.focus_set()
-        self.log(f'已解锁：按住 WASD / QE 开车，松手就停，空格急停。现在 {self.gear + 1} 档')
+        self.log(f'已解锁：按住 WASD / QE 开车，松手由驱动缓停，空格 / Esc 立即停。现在 {self.gear + 1} 档')
 
     def emergency_stop(self, reason=None):
         if hasattr(self, 'mechanisms'):
@@ -490,12 +518,12 @@ class App:
         was_moving = any(self.speeds.values())
         self._set_armed(False)
         self.test_wheel = None
+        self.requested_speeds = {w: 0 for w in drive.WHEELS}
         self.speeds = {w: 0 for w in drive.WHEELS}
         if self.ctrl:
             try:
                 self.ctrl.stop_all()
-            except (serial.SerialException, OSError) as exc:
-                raise
+            except Exception as exc:  # noqa: BLE001 - log, disconnect, never recurse
                 self._record_event('operator_action', {'action': 'stop_write_failed', 'error': str(exc)})
                 self.log(f'停车指令写入失败：{exc}。遥控已锁定，请现场确认停车，必要时切断电机电源。')
                 self.disconnect()
@@ -526,7 +554,13 @@ class App:
         mid = drive.WHEEL_ID[wheel]
         if self.ctrl.motors[mid].enabled is not True:
             self.ctrl.enable(mid, True)
-        self.test_wheel = (wheel, time.time() + TEST_SECONDS)
+            self.log(f'已给 ID{mid} 发使能；等待有效反馈后再次点“测试”。')
+            return
+        issue = self.ctrl.drive_issue()
+        if issue:
+            self.log(f'不能测试：{issue}。不会输出非零转速。')
+            return
+        self.test_wheel = (wheel, time.monotonic() + TEST_SECONDS)
         self.log(f'测试{drive.WHEEL_NAME[wheel]}（ID{mid}）{TEST_SECONDS:g} 秒：轮子顶部应当往车头方向转，往车尾转就勾上它的“反向”再测一次。')
 
     def tick(self):
@@ -550,20 +584,43 @@ class App:
             self.root.after(self.tick_ms, self.tick)
 
     def _drive(self):
-        if self.test_wheel and time.time() >= self.test_wheel[1]:
+        now = time.monotonic()
+        zero = {w: 0 for w in drive.WHEELS}
+        if self.test_wheel and now >= self.test_wheel[1]:
             self.test_wheel = None
         if self.test_wheel:
+            if not self._enforce_drive_feedback(now):
+                return
+            self._reset_planner(now)
             w = self.test_wheel[0]
             speeds = {k: self.cfg.gears[0] if k == w else 0 for k in drive.WHEELS}
+            self.requested_speeds = speeds
+            self.speeds = speeds
         elif self.armed and self.ctrl:
+            if not self._enforce_drive_feedback(now):
+                return
             vx, vy, wz = drive.axes_from_actions(self.active)
-            speeds = drive.wheel_speeds(vx, vy, wz, self.cfg.gears[self.gear], self.cfg)
+            requested = drive.wheel_speeds(vx, vy, wz, self.cfg.gears[self.gear], self.cfg)
+            self.requested_speeds = requested
+            if not any(requested.values()):
+                # 松手/零请求：清整形状态并立即下发 0，仍由驱动内部加速度缓停。
+                self._reset_planner(now)
+                self.speeds = zero
+            else:
+                try:
+                    self.speeds = self.planner.update(requested, now)
+                except ValueError as exc:
+                    self.requested_speeds = zero
+                    self.speeds = zero
+                    self.emergency_stop(reason=f'平滑器时间异常：{exc}')
+                    return
         else:
-            speeds = {w: 0 for w in drive.WHEELS}
-        self.speeds = speeds
+            self._reset_planner(now)
+            self.requested_speeds = zero
+            self.speeds = zero
         if not self.ctrl:
             return
-        self._send(speeds)
+        self._send(self.speeds)
 
     def _send(self, speeds):
         self.ctrl.feed()
@@ -579,12 +636,12 @@ class App:
         if self.test_wheel:
             return (f'单轮测试：{drive.WHEEL_NAME[self.test_wheel[0]]}', '#ffb300')
         if not self.armed:
-            return ('已锁定：按 Enter 解锁', '#ffb300')
+            return ('已锁定：按 Enter 解锁（需新鲜反馈）', '#ffb300')
         if not self.keys.focused():
             return ('窗口不在前台：已停车', '#ffb300')
         if typing_focus(self.root):
             return ('正在改参数：点一下这里回到驾驶', '#ffb300')
-        return ('驾驶中：按住走，松手停，空格急停', '#66bb6a')
+        return ('驾驶中：按住走，松手缓停，空格/Esc 立即停', '#66bb6a')
 
     def _redraw(self):
         c = self.canvas
