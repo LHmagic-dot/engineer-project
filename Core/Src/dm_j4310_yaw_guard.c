@@ -319,12 +319,13 @@ void DM_OnFrame(DM_Controller *m, const DM_Frame *f, uint32_t now)
     if (fabsf(fb.velocity) > .8f) { DM_Emergency(m, DM_TOO_FAST, now); return; }
     if (m->state == DM_WAIT_DISABLED) {
         if (fb.status == 0 && fabsf(fb.velocity) < .05f) {
+            if(m->manual_cancel){m->armed=false;state(m,DM_DONE,now);return;}
             /* Worst-case profile travel is |v|*(ramp+hold); it must not cross +/-PMAX. */
-            float span = fabsf(m->config.velocity) * (float)(DM_RAMP_MS+DM_HOLD_MS) / 1000.0f;
+            float span = m->manual ? 0.0f : fabsf(m->config.velocity) * (float)(DM_RAMP_MS+DM_HOLD_MS) / 1000.0f;
             if (m->step < sizeof(registers)) {
                 /* Never change mapping/current/timeout on an enabled motor. */
                 state(m, DM_PRECHECK, now);
-            } else if (fabsf(fb.position)+span+DM_PMAX_MARGIN_RAD > m->limits.pmax) {
+            } else if (fabsf(fb.position)+span+(m->manual?.1f:DM_PMAX_MARGIN_RAD) > m->limits.pmax) {
                 DM_Emergency(m, DM_BAD_PARAMETER, now);
             } else {
                 state(m, DM_WAIT_PRIMED, now);
@@ -352,7 +353,7 @@ void DM_OnFrame(DM_Controller *m, const DM_Frame *f, uint32_t now)
         return;
     }
     if (m->state == DM_WAIT_OFF) {
-        if (fb.status == 0) { m->armed = false; state(m, DM_DONE, now); }
+        if (fb.status == 0 && (!m->manual_cancel || fabsf(fb.velocity)<.05f)) { m->armed = false; state(m, DM_DONE, now); }
         return;
     }
     if (fb.status != 1) { DM_Emergency(m, DM_MOTOR_ERROR, now); return; }
@@ -363,7 +364,7 @@ void DM_OnFrame(DM_Controller *m, const DM_Frame *f, uint32_t now)
         if (delta < -pi) delta += 2*pi;
         if (fabsf(delta) > .25f) { DM_Emergency(m, DM_SENSOR_JUMP, now); return; }
         m->travel += fabsf(delta);
-        if (m->travel > 2.0f) { DM_Emergency(m, DM_TOO_FAR, now); return; }
+        if (!m->manual && m->travel > 2.0f) { DM_Emergency(m, DM_TOO_FAR, now); return; }
     }
     m->previous_position = fb.position;
     m->have_position = true;
@@ -393,7 +394,7 @@ void DM_Stop(DM_Controller *m, uint32_t now)
 void DM_Poll(DM_Controller *m, uint32_t now)
 {
     m->now = now;
-    if (m->manual && (uint32_t)(now-m->manual_ms)>=150u &&
+    if (m->manual && !m->manual_cancel && (uint32_t)(now-m->manual_ms)>=150u &&
         m->state>=DM_PRECHECK && m->state<=DM_RUNNING) DM_Stop(m,now);
     if (m->state == DM_IDLE || m->state == DM_DONE) { m->last_poll = now; return; }
     if (m->state == DM_FAULT) {
@@ -436,6 +437,16 @@ void DM_Poll(DM_Controller *m, uint32_t now)
         break;
     case DM_RUNNING:
         if(m->manual){
+            /* Brake before the protocol position range. The 0.5 rad margin
+             * exceeds tracking error plus the 100 ms stop distance at 0.2 rad/s.
+             * Permit a fresh inward command to leave the margin after stopping. */
+            float bound=m->limits.pmax-DM_PMAX_MARGIN_RAD;
+            if ((m->manual_velocity>0 && fmaxf(m->target_position,m->feedback.position)>=bound) ||
+                (m->manual_velocity<0 && fminf(m->target_position,m->feedback.position)<=-bound)) {
+                DM_Stop(m,now);
+                (void)send_track(m,m->command_velocity,now);
+                break;
+            }
             float delta=m->manual_velocity-m->command_velocity;
             float step=0.4f*(float)(uint32_t)(now-m->target_at)*0.001f;
             float next=m->command_velocity+fmaxf(-step,fminf(step,delta));
@@ -474,15 +485,32 @@ bool DM_Reset(DM_Controller *m)
     DM_Init(m, c, cb, user);
     return true;
 }
+/* Normal cancellation before any nonzero MIT target was emitted. Finish only
+ * the parameter reads needed to decode a fresh disabled/zero-speed response.
+ * Never continue into enable or parameter writes after cancellation. */
+bool DM_CancelManual(DM_Controller *m,uint32_t now)
+{
+ if(!m||!m->manual)return false;
+ if(m->state==DM_RUNNING){DM_Stop(m,now);return true;}
+ if(m->state<DM_PRECHECK||m->state>DM_WAIT_ENABLED)return false;
+ m->manual_cancel=true;m->manual_velocity=0;
+ if(m->step>=8){state(m,DM_WAIT_OFF,now);return send_special(m,0xfd,now);}
+ /* step<8: parameter/loop deadlines still apply, but no enable is permitted. */
+ return true;
+}
 bool DM_ManualJog(DM_Controller *m,float velocity,uint32_t now)
 {
     if(!m||!isfinite(velocity)||fabsf(velocity)>0.2f)return false;
+    if(m->manual_cancel && DM_Active(m))return false;
     if(velocity==0){DM_Stop(m,now);return true;}
     if(m->manual && (uint32_t)(now-m->manual_ms)>=150u && DM_Active(m)){
         DM_Stop(m,now);return false;
     }
     if(m->state==DM_IDLE||m->state==DM_DONE){
-        m->config.velocity=velocity;
+        /* The standalone test profile needs a >=0.01 rad/s configuration.
+         * Manual reference ramps may start far below it: this value is only
+         * for preflight validity; manual_velocity below remains the true target. */
+        m->config.velocity=copysignf(fmaxf(.01f,fabsf(velocity)),velocity);
         if(!DM_Arm(m)||!DM_Start(m,now))return false;
         m->manual=true;
     }

@@ -1,0 +1,67 @@
+#include "mechanism_parallel.h"
+#include <math.h>
+#include <string.h>
+/* Exact zero-order-hold solution of three cascaded equal time constants.
+ * No numerical overshoot for a constant target, and no acceleration reset on release. */
+float PV_FilterStep(PV_Filter *f,float target,float dt,float tau){
+ float q=dt/tau,e=expf(-q),a=f->x1-target,b=f->x2-target,c=f->x3-target;
+ f->x1=target+a*e;f->x2=target+(b+a*q)*e;f->x3=target+(c+b*q+.5f*a*q*q)*e;
+ return f->x3;
+}
+void PV_Init(PV_State *s,MR_Output out,void *ctx){memset(s,0,sizeof *s);s->output=out;s->context=ctx;}
+static void retry(PV_State *s){
+ for(unsigned a=0;a<3;a++)if(s->pending_stop&(1u<<a))
+  if(s->output(s->context,a,0))s->pending_stop&=(uint8_t)~(1u<<a);
+}
+void PV_Stop(PV_State *s,uint32_t now){
+ (void)now;s->pending_stop|=s->active;s->armed=false;s->active=0;
+ memset(s->target,0,sizeof s->target);memset(s->phase,0,sizeof s->phase);memset(s->filter,0,sizeof s->filter);
+ if(s->output)retry(s);
+}
+static void fault(PV_State *s,uint32_t now){s->fault=true;PV_Stop(s,now);}
+bool PV_Reset(PV_State *s){if(s->armed||s->active||s->pending_stop)return false;s->fault=false;return true;}
+bool PV_Arm(PV_State *s,uint32_t now,uint8_t ready){
+ if(!s->output||s->armed||s->fault||s->pending_stop||(ready&7)!=7)return false;
+ s->armed=true;s->have_sequence=false;s->last_command=s->last_poll=now;s->last_dispatch=now-13u;s->blocked=false;return true;
+}
+bool PV_Command(PV_State *s,uint16_t seq,const int16_t value[3],uint32_t now){
+ if(!s->armed||s->fault)return false;
+ if((uint32_t)(now-s->last_command)>=150u){fault(s,now);return false;}
+ uint16_t delta=(uint16_t)(seq-s->sequence);
+ if(s->have_sequence&&(!delta||delta>=0x8000u))return false;
+ for(unsigned a=0;a<3;a++)if(value[a]<-250||value[a]>250)return false;
+ memcpy(s->target,value,sizeof s->target);s->sequence=seq;s->have_sequence=true;s->last_command=now;return true;
+}
+void PV_Poll(PV_State *s,uint32_t now,uint8_t ready,uint8_t stopped){
+ if(s->pending_stop)retry(s);
+ if(!s->armed)return;
+ uint32_t dt=now-s->last_poll;s->last_poll=now;
+ if(dt>30u||(uint32_t)(now-s->last_command)>=150u){fault(s,now);return;}
+ for(unsigned a=0;a<3;a++){
+  if(s->phase[a]==2){if(stopped&(1u<<a)){s->phase[a]=0;s->active&=(uint8_t)~(1u<<a);}else continue;}
+  if(!s->phase[a]&&s->target[a]){
+   if(!(ready&(1u<<a))){fault(s,now);return;}
+   s->direction[a]=s->target[a]>0?1:-1;s->phase[a]=1;s->active|=(uint8_t)(1u<<a);
+  }
+  if(s->phase[a]!=1)continue;
+  if(!(ready&(1u<<a))){fault(s,now);return;}
+  float goal=s->target[a];if(goal*s->direction[a]<0)goal=0;
+  (void)PV_FilterStep(&s->filter[a],goal,(float)dt*.001f,a==2?.12f:.16f);
+ }
+ if((uint32_t)(now-s->last_dispatch)<13u)return;
+ unsigned a=s->cursor;
+ if(s->phase[a]==1){
+  float goal=s->target[a];if(goal*s->direction[a]<0)goal=0;
+  bool stopping=goal==0&&fabsf(s->filter[a].x1)<.5f&&fabsf(s->filter[a].x2)<.5f&&fabsf(s->filter[a].x3)<.5f;
+  int16_t effort=stopping?0:(int16_t)lroundf(s->filter[a].x3);
+  /* Do not send zero (which initiates stop proof) during the first tiny ramp samples. */
+  if(!stopping&&!effort){s->last_dispatch=now;s->cursor=(uint8_t)((a+1)%3);return;}
+  if(!s->output(s->context,a,effort)){
+   if(!s->blocked){s->blocked=true;s->blocked_at=now;}
+   else if((uint32_t)(now-s->blocked_at)>=50u)fault(s,now);
+   return;
+  }
+  if(stopping){s->phase[a]=2;memset(&s->filter[a],0,sizeof s->filter[a]);}
+ }
+ s->blocked=false;s->last_dispatch=now;s->cursor=(uint8_t)((a+1)%3);
+}

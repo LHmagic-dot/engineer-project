@@ -9,6 +9,13 @@ def parse_status(line):
         raw=dict(pairs)
         keys=('ok','ready','armed','fault','axis','token','seq','neg','pos','busy')
         result={k:int(raw[k],16 if k in ('ready','token','seq','neg','pos') else 10) for k in keys}
+        result['hold']=int(raw.get('hold','0'),16)
+        if not 0<=result['hold']<=7:return None
+        for key in ('vec','vs','vm'):
+            result[key]=int(raw.get(key,'0'),16)
+        result['va']=int(raw.get('va','0'),10)
+        if not 0<=result['vec']<=7 or not 0<=result['vm']<=7 or not 0<=result['vs']<=65535 or result['va'] not in (0,1):
+            return None
         if any(result[k] not in (0,1) for k in ('ok','armed','fault','busy')):
             return None
         if any(not 0<=result[k]<=63 for k in ('ready','neg','pos')):
@@ -31,12 +38,15 @@ class ManualClient:
         self.token=0
         self.sequence=0
         self.in_flight=False
+        self.continuous=False
     def receive(self,line,now):
         status=parse_status(line)
         if status is None:
             return
         self.status=status
         self.status_at=now
+        if (self.intent is not None and self.continuous and not status['hold']&(1<<self.intent[0])) or (self.phase=='jogging' and status['token']!=self.token):
+            self.release()
         if not status['ok'] or status['fault']:
             self.release()
         elif self.intent is not None and self.phase=='arming' and status['armed'] and status['token']!=self.token:
@@ -57,12 +67,13 @@ class ManualClient:
         if not isinstance(effort,int) or not 1<=effort<=1000:
             return False
         s=self.status
-        if s is None or now-self.status_at>=.5 or s['fault'] or s['busy'] or not s['ready']&(1<<axis):
+        if s is None or now-self.status_at>=.5 or s['fault'] or s['busy'] or s['va'] or not s['ready']&(1<<axis):
             return False
         if s['neg' if direction<0 else 'pos']&(1<<axis):
             return False
         self.write('US\r')
         self.token=s['token']
+        self.continuous=bool(s['hold']&(1<<axis))
         self.intent=(axis,direction*effort)
         self.phase='settling'
         self.started_at=now
@@ -88,7 +99,7 @@ class ManualClient:
         if self.in_flight and now-self.last_send>=.12:
             self.release();return
         self.last_tick=now
-        if now-self.started_at>=2.0:
+        if not self.continuous and now-self.started_at>=2.0:
             self.release();return
         if self.phase=='settling' and now-self.started_at>=.4:
             self.phase='arming';self.arm_at=now;self.write('UA\r')
@@ -97,6 +108,6 @@ class ManualClient:
         elif self.phase=='jogging' and not self.in_flight and now-self.last_send>=.04:
             self.sequence=(self.sequence+1)&0xffff
             axis,value=self.intent
-            self.write(f'UJ{self.token:08X}{self.sequence:04X}{axis:X}{"-" if value<0 else "+"}{abs(value):04X}\r')
+            self.write(f'U{"H" if self.continuous else "J"}{self.token:08X}{self.sequence:04X}{axis:X}{"-" if value<0 else "+"}{abs(value):04X}\r')
             self.last_send=now
             self.in_flight=True

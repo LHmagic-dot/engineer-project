@@ -7,6 +7,20 @@ static unsigned writes; static int effort; static bool fail;
 static bool output(void *ctx,unsigned axis,int16_t value){(void)ctx;(void)axis;writes++;effort=value;return !fail;}
 static MR_State init(uint32_t now){MR_State s;MR_Config c={0x3f,150,2000,output,0};MR_Init(&s,c);assert(!s.armed && writes==0);assert(MR_Arm(&s,now));return s;}
 int main(void){
+ /* A fresh continuous lease may outlive the legacy jog, but never its watchdog. */
+ for(unsigned a=0;a<3;a++){
+  MR_State h;MR_Config cfg={0x3f,150,2000,output,0};MR_Init(&h,cfg);assert(MR_Arm(&h,0));
+  for(unsigned t=0;t<=10000;t+=40)assert(MR_Hold(&h,(uint16_t)(t/40+1),a,250,t));
+  assert(h.armed&&!h.fault);MR_Poll(&h,10149,0,0);assert(h.armed);
+  MR_Poll(&h,10150,0,0);assert(h.fault&&!h.armed&&effort==0);
+ }
+ {MR_State h;MR_Config cfg={0x3f,150,2000,output,0};MR_Init(&h,cfg);assert(MR_Arm(&h,0));
+  assert(!MR_Hold(&h,1,MR_GRIPPER,250,0));assert(MR_Hold(&h,1,MR_LIFT,250,0));
+  assert(!MR_Hold(&h,2,MR_LIFT,-250,40));assert(!h.armed&&effort==0);
+  assert(MR_Arm(&h,50));assert(MR_Hold(&h,1,MR_LIFT,250,50));
+  assert(!MR_Jog(&h,2,MR_LIFT,250,90));assert(!h.armed&&effort==0);
+ }
+ writes=0;
  MR_State s=init(0);
  assert(MR_Jog(&s,1,MR_LIFT,100,1));assert(effort==100);
  assert(!MR_Jog(&s,1,MR_LIFT,100,2));assert(!MR_Jog(&s,0,MR_LIFT,100,2));

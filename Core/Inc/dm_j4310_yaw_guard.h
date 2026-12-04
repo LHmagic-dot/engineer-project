@@ -54,7 +54,7 @@ typedef struct {
     float supply_uv,supply_voltage;
     uint8_t parameter_register;
     uint32_t parameter_bits,parameter_at;
-    bool manual;
+    bool manual,manual_cancel;
     float manual_velocity;
     uint32_t manual_ms;
 } DM_Controller;
@@ -73,6 +73,7 @@ void DM_Emergency(DM_Controller *m, DM_Fault fault, uint32_t now);
 void DM_OnFrame(DM_Controller *m, const DM_Frame *frame, uint32_t now);
 void DM_Poll(DM_Controller *m, uint32_t now);
 bool DM_Reset(DM_Controller *m);
+bool DM_CancelManual(DM_Controller *,uint32_t);
 bool DM_ManualJog(DM_Controller *m,float velocity,uint32_t now);
 bool DM_Active(const DM_Controller *m);
 const char *DM_StateName(DM_State state);

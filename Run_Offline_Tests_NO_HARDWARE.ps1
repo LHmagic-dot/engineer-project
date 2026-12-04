@@ -9,8 +9,9 @@ $env:PYTHONIOENCODING='utf-8';$env:PYTHONDONTWRITEBYTECODE='1';$env:TMP=$out;$en
 Push-Location $root
 try{
  $cases=@(
+ @{name='mechanism_parallel';sources=@('tests_offline/test_mechanism_parallel.c','Core/Src/mechanism_parallel.c')},
  @{name='mechanism';sources=@('tests_offline/test_mechanism_remote.c','Core/Src/mechanism_remote.c','Core/Src/actuator_frames.c')},
-  @{name='mechanism_protocol';sources=@('tests_offline/test_mechanism_app.c','Core/Src/mechanism_remote.c')},
+  @{name='mechanism_protocol';sources=@('tests_offline/test_mechanism_app.c','Core/Src/mechanism_remote.c','Core/Src/mechanism_parallel.c')},
   @{name='mechanism_port';sources=@('tests_offline/test_mechanism_port.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/actuator_frames.c')},
   @{name='deployed_1m_manual_jog';sources=@('-DTEST_DEPLOYED_CONFIG','tests_offline/test_mechanism_port.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/actuator_frames.c')},
   @{name='mechanism_port_500k';sources=@('-DRC_CAN2_COMMON_BITRATE=500000u','tests_offline/test_mechanism_port.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/actuator_frames.c')},
@@ -29,7 +30,7 @@ try{
   & $exe
   if($LASTEXITCODE -ne 0){throw "Test failed: $($case.name)"}
  }
- foreach($test in @('test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
+ foreach($test in @('test_parallel_client.py','test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
   & $Python -B (Join-Path 'tests_offline' $test)
   if($LASTEXITCODE -ne 0){throw "Python test failed: $test"}
  }

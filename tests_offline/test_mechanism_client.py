@@ -50,4 +50,34 @@ class ClientTest(unittest.TestCase):
         self.c.tick(.49)
         self.assertEqual(sum(x.startswith('UJ') for x in self.sent),2)
 
+    def test_continuous_lease_and_lost_capability(self):
+        self.c.receive('U,ok=1,ready=07,armed=0,fault=0,axis=255,token=00000000,seq=0000,neg=00,pos=00,busy=0,hold=07',0)
+        self.assertTrue(self.c.press(1,1,0));self.c.tick(.4)
+        self.c.receive('U,ok=1,ready=07,armed=1,fault=0,axis=255,token=00000001,seq=0000,neg=00,pos=00,busy=0,hold=07',.41)
+        for i in range(250):
+            t=.42+i*.05;self.c.tick(t)
+            self.c.receive(f'U,ok=1,ready=07,armed=1,fault=0,axis=1,token=00000001,seq={self.c.sequence:04X},neg=00,pos=00,busy=0,hold=07',t+.001)
+        self.assertIsNotNone(self.c.intent)
+        self.assertTrue(any(x.startswith('UH') for x in self.sent))
+        self.c.receive(f'U,ok=1,ready=07,armed=1,fault=0,axis=1,token=00000001,seq={self.c.sequence:04X},neg=00,pos=00,busy=0',13)
+        self.assertIsNone(self.c.intent)
+    def test_bad_hold_mask_rejected(self):
+        line='U,ok=1,ready=07,armed=0,fault=0,axis=255,token=00000000,seq=0000,neg=00,pos=00,busy=0'
+        self.assertIsNone(parse_status(line+',hold=08'))
+        self.assertEqual(parse_status(line)['hold'],0)
+
+    def test_continuous_ack_timeout_and_token_change(self):
+        for scenario in ('ack','token'):
+            self.setUp()
+            self.c.receive('U,ok=1,ready=07,armed=0,fault=0,axis=255,token=00000000,seq=0000,neg=00,pos=00,busy=0,hold=07',0)
+            self.c.press(0,1,0);self.c.tick(.4)
+            self.c.receive('U,ok=1,ready=07,armed=1,fault=0,axis=255,token=00000001,seq=0000,neg=00,pos=00,busy=0,hold=07',.41)
+            self.c.tick(.42)
+            if scenario=='ack':
+                self.c.tick(.48);self.c.tick(.55)
+            else:
+                self.c.receive('U,ok=1,ready=07,armed=1,fault=0,axis=0,token=00000002,seq=0001,neg=00,pos=00,busy=0,hold=07',.43)
+            self.assertIsNone(self.c.intent)
+            self.assertEqual(self.sent[-1],'US\r')
+
 if __name__=='__main__':unittest.main()

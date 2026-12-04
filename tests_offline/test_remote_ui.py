@@ -73,6 +73,17 @@ try:
     focus.focused=None;app.mechanisms.check_focus();assert fake.writes[-1]=='US\r'
     focus.focused=root;app.mechanisms.enable_axis(2)
     app.mechanisms.check_focus();assert fake.writes[-1]=='US\r'
+    # Lost Release events must not leave a continuously renewed intent.
+    app.mechanisms.held_button=object()
+    app.mechanisms.client.intent=(1,250)
+    app.mechanisms.mouse_down=lambda:False
+    app.mechanisms.check_hold()
+    assert app.mechanisms.client.intent is None and fake.writes[-1]=='US\r'
+    app.mechanisms.held_button=object();app.mechanisms.client.intent=(1,250)
+    app.mechanisms.mouse_down=lambda:True
+    focus.focused=None;app.mechanisms.check_hold()
+    assert app.mechanisms.client.intent is None
+    assert app.mechanisms.held_button is None
     def broken_write(text):raise OSError('simulated link loss')
     fake._write=broken_write
     app.mechanisms.close();assert focus.destroyed and app.mechanisms.window is None

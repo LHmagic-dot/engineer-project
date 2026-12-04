@@ -14,6 +14,8 @@ static uint8_t wheel_seen,step_seen,step_health[2],step_status[2];
 static uint32_t wheel_at[4],step_at[2],last_query;
 static uint16_t wheel_rpm[4];
 static uint8_t step_moving,step_stopping,servo_started;
+static uint32_t step_run_at[2];
+static bool parallel_monitor;
 static uint8_t step_enabling,step_enable_sent;
 static uint8_t step_prepared; /* Confirmed by this MCU session, never inferred from enabled status. */
 static uint32_t enable_started[2],enable_written[2];
@@ -203,11 +205,11 @@ void MP_Limits(uint8_t *neg,uint8_t *pos){
  }
 }
 uint8_t MP_ReadyMask(uint32_t now){
- if(port_fault||can2_fault||step_stopping||step_enabling)return 0;
+ if(port_fault||can2_fault)return 0;
  bool bus_ok=can2_ready && !(mechanism_can2.Instance->ESR&(CAN_ESR_BOFF|CAN_ESR_EPVF));
  uint8_t mask=bus_ok && yaw_configured() && yaw.state!=DM_FAULT &&
   (DM_Active(&yaw)||(yaw_probe_seen&&(uint32_t)(now-yaw_probe_at)<500u)) ? 1u:0u;
- for(unsigned i=0;i<2;i++)if(bus_ok&&step_configured(i)&&(step_prepared&(1u<<i))&&(step_seen&(1u<<i))&&(uint32_t)(now-step_at[i])<300u &&
+ for(unsigned i=0;i<2;i++)if(bus_ok&&!(step_stopping&(1u<<i))&&!(step_enabling&(1u<<i))&&step_configured(i)&&(step_prepared&(1u<<i))&&(step_seen&(1u<<i))&&(uint32_t)(now-step_at[i])<300u &&
    AF_ZdtHealthy(step_health[i],step_status[i]))mask|=(uint8_t)(1u<<(i+1));
  for(unsigned i=0;i<3;i++)if(pwm_ready&&servo_kind[i]==1&&neutral[i]>=1000&&neutral[i]<=2000&&limits_valid(i+3))mask|=(uint8_t)(1u<<(i+3));
  return mask;
@@ -228,6 +230,8 @@ bool MP_Output(void *context,unsigned axis,int16_t effort){
  if(effort && (!(MP_ReadyMask(now)&(1u<<axis)) || (effort<0 && (neg&(1u<<axis))) || (effort>0 && (pos&(1u<<axis)))))return false;
  if(axis==MR_YAW){
   if(!can2_ready||!yaw_configured())return effort==0;
+  if(!effort&&parallel_monitor&&yaw.manual&&yaw.state>=DM_PRECHECK&&yaw.state<=DM_WAIT_ENABLED)
+   return DM_CancelManual(&yaw,now);
   return DM_ManualJog(&yaw,(float)effort*0.0001f,now);
  }
  if(axis==MR_LIFT||axis==MR_EXTEND){
@@ -241,7 +245,7 @@ bool MP_Output(void *context,unsigned axis,int16_t effort){
   if(!rpm10)rpm10=effort<0?-1:1;
   CanFrame_t f={.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=8};
   if(!AF_ZdtXSpeed((int16_t)(rpm10*step_sign[i]),RC_AXIS_ACCEL_RPM_S,f.data))return false;
-  bool sent=can2_send(&f,step_id[i],false);if(sent)step_moving|=(uint8_t)(1u<<i);return sent;
+  bool sent=can2_send(&f,step_id[i],false);if(sent){if(!(step_moving&(1u<<i)))step_run_at[i]=now;step_moving|=(uint8_t)(1u<<i);}return sent;
  }
  unsigned i=axis-3;uint16_t pulse;
  if(!pwm_ready||servo_kind[i]!=1)return effort==0;
@@ -291,6 +295,13 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
    }
   }
  }
+}
+void MP_SetParallelMonitor(bool enabled){parallel_monitor=enabled;}
+uint8_t MP_StoppedMask(uint32_t now){
+ uint8_t result=(yaw.state==DM_IDLE||yaw.state==DM_DONE)?1u:0u;
+ for(unsigned i=0;i<2;i++)if((step_prepared&(1u<<i))&&!((step_moving|step_stopping|step_enabling)&(1u<<i)) &&
+  (step_seen&(1u<<i))&&(uint32_t)(now-step_at[i])<300u)result|=(uint8_t)(1u<<(i+1));
+ return result;
 }
 bool MP_Busy(void){return DM_Active(&yaw)||step_stopping!=0||step_enabling!=0||servo_stopping!=0;}
 bool MP_Fault(void){return port_fault||can2_fault||yaw.state==DM_FAULT;}
@@ -375,8 +386,18 @@ void MP_Service(uint32_t now){
   }
  }
  __HAL_CAN_CLEAR_FLAG(&mechanism_can2,CAN_FLAG_FOV0);
+ if(parallel_monitor){
+  for(unsigned i=0;i<2;i++)if((step_moving&(1u<<i))&&(uint32_t)(now-step_run_at[i])>=400u &&
+   (!(diag_speed_valid&(1u<<i))||!(diag_pos_valid&(1u<<i))||
+    (uint32_t)(now-diag_speed_at[i])>=300u||(uint32_t)(now-diag_pos_at[i])>=300u))port_fault=true;
+ }
  if(port_fault){step_prepared=0;MP_StopAll();}
  DM_Poll(&yaw,now);
+ if(parallel_monitor&&!can2_fault&&(!have_diag_query||(uint32_t)(now-diag_query_at)>=25u)){
+  unsigned slot=diag_query_slot++%4u;
+  (void)step_query(slot>>1u,(slot&1u)?0x36:0x35,now);
+  diag_query_at=now;have_diag_query=true;
+ }
  for(unsigned i=0;i<2;i++)if(step_stopping&(1u<<i)){
   if((uint32_t)(now-stop_started[i])>=500u)port_fault=true;
   if((uint32_t)(now-stop_retry[i])>=50u){

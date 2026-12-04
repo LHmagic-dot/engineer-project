@@ -377,6 +377,51 @@ static void test_parameter_reply_is_not_motion_feedback(void)
     }
 
 }
+static void test_continuous_manual_bounds(void)
+{
+    DM_Controller m;Mock b;setup(&m,&b);
+    CHECK(DM_ManualJog(&m,.2f,100));
+    for(uint32_t t=100;t<13500&&m.state!=DM_FAULT;t+=10){
+        if(t%40==20)CHECK(DM_ManualJog(&m,.2f,t));
+        DM_Poll(&m,t);pump(&m,&b,t);b.head=b.tail=0;
+    }
+    CHECK(m.state==DM_RUNNING&&m.travel>2.0f);
+    for(unsigned side=0;side<2;side++){
+        setup(&m,&b);b.position=side?-11.95f:11.95f;float v=side?-.1f:.1f;
+        CHECK(DM_ManualJog(&m,v,100));
+        for(uint32_t t=100;t<4000&&m.state!=DM_FAULT&&m.state!=DM_DONE;t+=10){
+            if(t%40==20&&m.state<=DM_RUNNING)CHECK(DM_ManualJog(&m,v,t));
+            DM_Poll(&m,t);pump(&m,&b,t);b.head=b.tail=0;
+            CHECK(fabsf(m.target_position)<m.limits.pmax || m.state<DM_RUNNING);
+        }
+        CHECK(m.state==DM_DONE&&fabsf(b.position)<12.1f);
+        /* From the margin, an explicit new inward command can retreat. */
+        CHECK(DM_ManualJog(&m,-v,4100));
+        for(uint32_t t=4100;t<5000&&m.state!=DM_FAULT;t+=10){
+            if(t%40==20)CHECK(DM_ManualJog(&m,-v,t));
+            DM_Poll(&m,t);pump(&m,&b,t);b.head=b.tail=0;
+        }
+        CHECK(m.state==DM_RUNNING);
+    }
+}
+static void test_cancel_slow_precheck(void)
+{
+ for(unsigned when=0;when<2;when++){
+  DM_Controller m;Mock b;setup(&m,&b);CHECK(DM_ManualJog(&m,.001f,100));
+  bool cancelled=false;
+  for(uint32_t t=100;t<3000&&m.state!=DM_DONE&&m.state!=DM_FAULT;t+=10){
+   if(!cancelled&&((when==0&&t>=500)||(when==1&&m.step>=10))){
+    CHECK(DM_CancelManual(&m,t));cancelled=true;
+   }
+   if(!cancelled&&t%40==20)CHECK(DM_ManualJog(&m,.001f,t));
+   DM_Poll(&m,t);
+   if((t-100)%140==0)pump(&m,&b,t);
+  }
+  CHECK(cancelled&&m.state==DM_DONE&&m.fault==DM_OK&&!b.enabled&&b.enables==0);
+  CHECK(m.manual_cancel);unsigned enables=b.enables;
+  DM_Poll(&m,3100);CHECK(b.enables==enables);
+ }
+}
 int main(void)
 {
     DM_Controller manual;Mock bus;setup(&manual,&bus);
@@ -387,6 +432,16 @@ int main(void)
     setup(&manual,&bus);
     CHECK(!DM_ManualJog(&manual,NAN,100));
     CHECK(!DM_ManualJog(&manual,0.3f,100));
+    /* Parallel smoothing starts below the standalone profile's 0.01 rad/s minimum. */
+    setup(&manual,&bus);CHECK(DM_ManualJog(&manual,.0001f,100));
+    for(uint32_t t=100;t<600&&manual.state!=DM_FAULT;t+=10){
+        if(t%40==20)CHECK(DM_ManualJog(&manual,.0001f,t));
+        DM_Poll(&manual,t);pump(&manual,&bus,t);
+        CHECK(fabsf(manual.command_velocity)<=.000101f);
+    }
+    CHECK(manual.state==DM_RUNNING);
+    test_cancel_slow_precheck();
+    test_continuous_manual_bounds();
     test_supply_against_motor_protection();
     test_parameter_reply_is_not_motion_feedback();
     test_pack();

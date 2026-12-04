@@ -27,6 +27,8 @@ void MP_Limits(uint8_t *negative,uint8_t *positive);
 bool MP_Output(void *context,unsigned axis,int16_t effort);
 bool MP_ChassisStill(uint32_t now);
 bool MP_ChassisStoppedSince(uint32_t now,uint32_t since);
+void MP_SetParallelMonitor(bool enabled);
+uint8_t MP_StoppedMask(uint32_t now);
 bool MP_Busy(void);
 bool MP_Fault(void);
 bool MP_Reset(void);

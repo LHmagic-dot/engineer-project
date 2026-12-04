@@ -21,6 +21,8 @@ void MP_Limits(uint8_t *n,uint8_t *p){*n=negative;*p=positive;}
 bool MP_Output(void *p,unsigned a,int16_t e){(void)p;(void)a;output_effort=e;output_calls++;return true;}
 bool MP_ChassisStill(uint32_t t){(void)t;return still;}
 bool MP_ChassisStoppedSince(uint32_t t,uint32_t since){return still&&(uint32_t)(t-since)>=100u;}
+void MP_SetParallelMonitor(bool enabled){(void)enabled;}
+uint8_t MP_StoppedMask(uint32_t now){(void)now;return 7;}
 bool MP_Busy(void){return busy;} bool MP_Fault(void){return faulted;}
 bool MP_Reset(void){return !busy&&!faulted;}
 void MP_StopAll(void){}
@@ -134,6 +136,33 @@ int main(void){
  negative=1u<<MR_EXTEND;Mechanism_Service();assert(state.fault&&!state.armed);
  {CanFrame_t h=heartbeat(4);assert(Mechanism_AllowRaw(&h));}
  negative=0;
+ /* Continuous capability and wire command share all existing interlocks. */
+ clock_ms+=1000;negative=positive=0;command("UR");command("U?");assert(strstr(reply,"hold=07"));
+ for(unsigned axis=0;axis<3;axis++){
+  command("UA");assert(state.armed);
+  for(unsigned i=0;i<=250;i++){
+   char h[32];snprintf(h,sizeof h,"UH%08lX%04X%X+00FA",(unsigned long)token,i+1,axis);
+   command(h);assert(state.armed&&output_effort==250);clock_ms+=40;
+  }
+  command("US");assert(!state.armed&&output_effort==0);
+ }
+ command("UA");{char h[32];snprintf(h,sizeof h,"UH%08lX00013+00FA",(unsigned long)token);command(h);assert(!state.armed);}
+ command("UA");{char h[32];snprintf(h,sizeof h,"UH%08lX00011+00FA",(unsigned long)token);command(h);assert(state.armed);
+ snprintf(h,sizeof h,"UH%08lX00021-00FA",(unsigned long)token);command(h);assert(!state.armed&&output_effort==0);}
+ /* UB/UV owns a separate simultaneous session; legacy commands cannot take over. */
+ clock_ms+=1000;command("US");command("UR");command("UB");assert(parallel.armed&&!state.armed);
+ for(unsigned i=0;i<250;i++){
+  char v[40];snprintf(v,sizeof v,"UV%08lX%04X+00FA+00FA-00FA",(unsigned long)token,i+1);
+  command(v);assert(parallel.armed&&!parallel.fault);
+  for(unsigned tick=0;tick<4;tick++){clock_ms+=10;Mechanism_Service();}
+ }
+ assert(parallel.active==7);command("U?");assert(strstr(reply,"vec=07")&&strstr(reply,"va=1"));
+ {char v[40];snprintf(v,sizeof v,"UV%08lX%04X+00FA+0000-00FA",(unsigned long)token,251);command(v);}
+ assert(parallel.target[0]==250&&parallel.target[1]==0&&parallel.target[2]==-250);
+ {char v[40];snprintf(v,sizeof v,"UV%08lX%04X+00FA+0000-00FA",(unsigned long)token,251);command(v);}
+ assert(!parallel.armed); /* replay disarms every parallel axis */
+ clock_ms+=1000;command("UB");assert(parallel.armed);command("UA");assert(!parallel.armed&&!state.armed);
+ command("UB");assert(parallel.armed);still=false;Mechanism_Service();assert(!parallel.armed&&state.fault);still=true;
  puts("PASS real mechanism protocol: ready gates, tokens, replay, limits, wheel interlock, timeout");
  return 0;
 }

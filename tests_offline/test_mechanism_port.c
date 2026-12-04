@@ -272,6 +272,8 @@ int main(void){
  DM_Frame read={.id=0x7ff,.len=4,.data={1,0,0x33,0x0a}};assert(yaw_send(0,&read));
  assert(MP_Output(0,MR_LIFT,0));assert(MP_Busy());
  assert(abort_mask==1u);assert(last_frame.ext&&last_frame.id==0x500&&last_frame.data[0]==0xfe);
+ assert(MP_ReadyMask(now)&(1u<<MR_EXTEND)); /* lift stopping cannot mask extension */
+ assert(!(MP_StoppedMask(now)&(1u<<MR_LIFT)));
  uint32_t stopped_at=now;
  poll_at(stopped_at+50);stopped_reply(5);poll_at(stopped_at+60);assert(MP_Busy());
  poll_at(stopped_at+100);stopped_reply(5);poll_at(stopped_at+110);assert(MP_Busy());
