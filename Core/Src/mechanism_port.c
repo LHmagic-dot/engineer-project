@@ -5,10 +5,12 @@
 #include "dm_j4310_yaw_guard.h"
 #include <string.h>
 #include <math.h>
+#include <stdlib.h>
 /* Sole CAN2 owner: standard DM frames and extended ZDT X frames share hardware. */
 static CAN_HandleTypeDef mechanism_can2;
 static DM_Controller yaw;
 static bool can2_ready,pwm_ready,port_fault,can2_fault;
+static uint8_t can_fault_code,can_fault_owner,can_fault_command,step_stop_sent;static uint32_t can_fault_tick,can_fault_esr,can_fault_tsr,can_fault_age,last_priority_tx;static bool have_priority_tx;
 static bool pending[3];static uint32_t pending_at[3];static uint8_t pending_owner[3],pending_command[3];
 static uint8_t wheel_seen,step_seen,step_health[2],step_status[2];
 static uint32_t wheel_at[4],step_at[2],last_query;
@@ -16,6 +18,16 @@ static uint16_t wheel_rpm[4];
 static uint8_t step_moving,step_stopping,servo_started;
 static uint32_t step_run_at[2];
 static bool parallel_monitor;
+static uint8_t fault_reason,fault_axis;static int16_t fault_speed,fault_command;
+static int16_t step_command_rpm10[2];
+static uint8_t step_reference_active;static int64_t step_reference_origin[2];
+static float step_reference_deg[2],step_reference_error[2];static int16_t step_reference_velocity[2];static uint32_t step_reference_at[2];
+static uint8_t stationary_samples[2],pid_write_tx;static uint32_t stationary_at[2];
+static uint8_t pid_axis,pid_next,pid_size;static bool pid_waiting,pid_sent,pid_valid;
+static uint8_t pid_reject;static uint32_t pid_proof_until;
+static bool pid_unverified;static uint8_t pid_expected_ki;static uint32_t pid_expected_vkp;
+static bool pid_write_waiting,pid_write_ack;static uint32_t pid_write_at;
+static uint32_t pid_requested,pid_at,pid_values[4];static uint8_t pid_bytes[35],pid_opcode;static bool config_valid;static uint8_t config_axis,config_bytes[35];static uint32_t config_at;
 static uint8_t step_enabling,step_enable_sent;
 static uint8_t step_prepared; /* Confirmed by this MCU session, never inferred from enabled status. */
 static uint32_t enable_started[2],enable_written[2];
@@ -73,6 +85,10 @@ static void diag_reset_tracking(void){
  diag_invalidate();
  diag_query_slot=0;diag_query_at=0;have_diag_query=false;
 }
+static void can_fault(unsigned code){
+ if(!can2_fault){can_fault_code=(uint8_t)code;can_fault_tick=HAL_GetTick();can_fault_esr=mechanism_can2.Instance->ESR;can_fault_tsr=mechanism_can2.Instance->TSR;}
+ can2_fault=true;
+}
 static void collect_tx_completions(void){
  uint32_t snapshot=mechanism_can2.Instance->TSR,clear=0;
  for(unsigned i=0;i<3;i++){
@@ -80,11 +96,13 @@ static void collect_tx_completions(void){
   if(!(snapshot&done))continue;
   clear|=done;
   if(pending[i]){
-   pending[i]=false;if(!(snapshot&ok))can2_fault=true;
+   pending[i]=false;if(!(snapshot&ok))can_fault(5);
    else for(unsigned a=0;a<2;a++)if(pending_owner[i]==step_id[a]){
     if(pending_command[i]==0x3c)status_sent[a]=true;
     if(pending_command[i]==0x35)speed_sent[a]=true;
     if(pending_command[i]==0x36)pos_sent[a]=true;
+    if((pending_command[i]==0x21||pending_command[i]==0x42)&&pid_axis==a+1u)pid_sent=true;
+    if(pending_command[i]==0x4a&&pid_write_waiting&&a==1u&&pid_write_tx<3)pid_write_tx++;
    }
   }
  }
@@ -118,6 +136,7 @@ static bool can2_send(const CanFrame_t *f,uint8_t owner,bool stop){
  CAN_TxHeaderTypeDef h={0};h.StdId=f->id;h.ExtId=f->id;h.IDE=f->ext?CAN_ID_EXT:CAN_ID_STD;h.RTR=CAN_RTR_DATA;h.DLC=f->dlc;
  uint32_t box;
  if(HAL_CAN_AddTxMessage(&mechanism_can2,&h,f->data,&box)!=HAL_OK)return false;
+ if(stop){last_priority_tx=HAL_GetTick();have_priority_tx=true;}
  for(unsigned i=0;i<3;i++)if(box==(1u<<i)){pending[i]=true;pending_owner[i]=owner;pending_command[i]=f->data[0];pending_at[i]=HAL_GetTick();}
  return true;
 }
@@ -131,7 +150,7 @@ static bool yaw_send(void *context,const DM_Frame *f){
 }
 static bool step_stop(unsigned i){
  CanFrame_t f={.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=4,.data={0xfe,0x98,0,0x6b}};
- return can2_send(&f,step_id[i],true);
+ bool sent=can2_send(&f,step_id[i],true);if(sent)step_stop_sent|=(uint8_t)(1u<<i);return sent;
 }
 static bool step_query(unsigned i,uint8_t command,uint32_t now){
  /* Leave one hardware mailbox available for motion/stop commands. */
@@ -162,7 +181,7 @@ static bool init_can2(void){
  for(unsigned i=0;i<2;i++){
   uint32_t bits=((uint32_t)step_id[i]<<11)|4u; /* (extended ID << 3) | IDE */
   f.FilterBank=15u+i;f.FilterIdHigh=bits>>16;f.FilterIdLow=bits&0xffffu;
-  f.FilterMaskIdHigh=0xffffu;f.FilterMaskIdLow=0xfffeu; /* exact ID, IDE, RTR */
+  f.FilterMaskIdHigh=0xffffu;f.FilterMaskIdLow=0xf806u; /* exact motor address, any fragment; IDE/RTR checked */
   if(HAL_CAN_ConfigFilter(&mechanism_can2,&f)!=HAL_OK)return false;
  }
  return HAL_CAN_Start(&mechanism_can2)==HAL_OK;
@@ -189,7 +208,7 @@ void MP_Init(void){
  /* Boot must never expose a previous session's cached feedback as live. */
  diag_reset_tracking();
  memset(pos_waiting,0,sizeof pos_waiting);memset(pos_sent,0,sizeof pos_sent);memset(pos_request,0,sizeof pos_request);
- DM_Config c={RC_YAW_CAN_ID,RC_YAW_MASTER_ID,0.1f,10.0f,0.5f,0.10f,RC_YAW_24V_VARIANT_CONFIRMED!=0};DM_Init(&yaw,c,yaw_send,0);
+ DM_Config c={RC_YAW_CAN_ID,RC_YAW_MASTER_ID,0.1f,10.0f,2.0f,0.10f,RC_YAW_24V_VARIANT_CONFIRMED!=0};DM_Init(&yaw,c,yaw_send,0);
  uint16_t pins=0;for(unsigned a=0;a<6;a++)if(limits_valid(a))pins|=neg_pin[a]|pos_pin[a];
  if(pins){__HAL_RCC_GPIOE_CLK_ENABLE();GPIO_InitTypeDef g={0};g.Pin=pins;g.Mode=GPIO_MODE_INPUT;g.Pull=GPIO_PULLUP;HAL_GPIO_Init(RC_LIMIT_GPIO,&g);}
  can2_ready=init_can2();
@@ -205,7 +224,7 @@ void MP_Limits(uint8_t *neg,uint8_t *pos){
  }
 }
 uint8_t MP_ReadyMask(uint32_t now){
- if(port_fault||can2_fault)return 0;
+ if(port_fault||can2_fault||pid_write_waiting||pid_unverified)return 0;
  bool bus_ok=can2_ready && !(mechanism_can2.Instance->ESR&(CAN_ESR_BOFF|CAN_ESR_EPVF));
  uint8_t mask=bus_ok && yaw_configured() && yaw.state!=DM_FAULT &&
   (DM_Active(&yaw)||(yaw_probe_seen&&(uint32_t)(now-yaw_probe_at)<500u)) ? 1u:0u;
@@ -224,6 +243,36 @@ bool MP_ChassisStoppedSince(uint32_t now,uint32_t since){
  for(unsigned i=0;i<4;i++)if((uint32_t)(wheel_at[i]-since)>=0x80000000u)return false;
  return true;
 }
+/* Encoder position outer correction around the existing X velocity loop.
+ * Only the extension uses it in parallel mode; no driver PID is overwritten. */
+static bool step_reference(unsigned i,int *rpm10,uint32_t now){
+ if(!parallel_monitor||i!=1)return true;
+ if(!(diag_pos_valid&(1u<<i))||(uint32_t)(now-diag_pos_at[i])>=300u){
+  if(step_reference_active&(1u<<i)){fault_reason=3;fault_axis=(uint8_t)(i+1);port_fault=true;return false;}
+  return true;
+ }
+ int64_t position=diag_pos_negative[i]?-(int64_t)diag_pos_mag[i]:(int64_t)diag_pos_mag[i];
+ if(!(step_reference_active&(1u<<i))){
+  step_reference_active|=(uint8_t)(1u<<i);step_reference_origin[i]=position;step_reference_deg[i]=0;step_reference_at[i]=now;step_reference_velocity[i]=0;
+ }
+ step_reference_deg[i]+=(float)step_reference_velocity[i]*.0006f*(float)(uint32_t)(now-step_reference_at[i]);
+ step_reference_at[i]=now;step_reference_velocity[i]=(int16_t)*rpm10;
+ float measured=(float)(position-step_reference_origin[i])*.1f*(float)step_sign[i];
+ if((diag_speed_valid&(1u<<i))&&(uint32_t)(now-diag_speed_at[i])<300u)
+  measured+=(float)diag_speed_rpm10[i]*(float)step_sign[i]*.0006f*(float)(uint32_t)(now-diag_pos_at[i]);
+ float error=step_reference_deg[i]-measured;step_reference_error[i]=error;
+ if(fabsf(error)>6.0f){fault_reason=2;fault_axis=(uint8_t)(i+1);fault_speed=diag_speed_rpm10[i];fault_command=(int16_t)*rpm10;port_fault=true;return false;}
+ int correction=(int)lroundf(fmaxf(-7,fminf(7,error*2)));
+ int adjusted=*rpm10+correction;
+ if(*rpm10>0&&adjusted<1)adjusted=1;
+ if(*rpm10<0&&adjusted>-1)adjusted=-1;
+ if(adjusted>(int)RC_AXIS_SPEED_LIMIT_RPM10)adjusted=RC_AXIS_SPEED_LIMIT_RPM10;
+ if(adjusted<-(int)RC_AXIS_SPEED_LIMIT_RPM10)adjusted=-(int)RC_AXIS_SPEED_LIMIT_RPM10;
+ *rpm10=adjusted;
+ /* Rebase long jogs to keep the floating reference near zero. */
+ if(fabsf(step_reference_deg[i])>360){step_reference_deg[i]-=(float)(position-step_reference_origin[i])*.1f*(float)step_sign[i];step_reference_origin[i]=position;}
+ return true;
+}
 bool MP_Output(void *context,unsigned axis,int16_t effort){
  (void)context;if(axis>=6)return false;
  uint32_t now=HAL_GetTick();uint8_t neg,pos;MP_Limits(&neg,&pos);
@@ -237,15 +286,18 @@ bool MP_Output(void *context,unsigned axis,int16_t effort){
  if(axis==MR_LIFT||axis==MR_EXTEND){
   unsigned i=axis-1;if(!step_configured(i))return effort==0;
   if(!effort){
-   if(!(step_stopping&(1u<<i))){stop_started[i]=now;zero_samples[i]=0;speed_waiting[i]=false;step_stopping|=(uint8_t)(1u<<i);}
-   step_moving&=(uint8_t)~(1u<<i);stop_retry[i]=now;
-   return step_stop(i);
+   step_reference_active&=(uint8_t)~(1u<<i);
+   if(!(step_stopping&(1u<<i))){step_stop_sent&=(uint8_t)~(1u<<i);stop_started[i]=now;zero_samples[i]=0;speed_waiting[i]=false;step_stopping|=(uint8_t)(1u<<i);}
+   step_moving&=(uint8_t)~(1u<<i);
+   if((step_stop_sent&(1u<<i))&&(uint32_t)(now-stop_retry[i])<50u)return true;
+   stop_retry[i]=now;return step_stop(i);
   }
   int rpm10=(int)effort*RC_AXIS_SPEED_LIMIT_RPM10/1000;
   if(!rpm10)rpm10=effort<0?-1:1;
+  if(!step_reference(i,&rpm10,now))return false;
   CanFrame_t f={.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=8};
   if(!AF_ZdtXSpeed((int16_t)(rpm10*step_sign[i]),RC_AXIS_ACCEL_RPM_S,f.data))return false;
-  bool sent=can2_send(&f,step_id[i],false);if(sent){if(!(step_moving&(1u<<i)))step_run_at[i]=now;step_moving|=(uint8_t)(1u<<i);}return sent;
+  bool sent=can2_send(&f,step_id[i],false);if(sent){if(!(step_moving&(1u<<i)))step_run_at[i]=now;step_moving|=(uint8_t)(1u<<i);step_command_rpm10[i]=(int16_t)rpm10;}return sent;
  }
  unsigned i=axis-3;uint16_t pulse;
  if(!pwm_ready||servo_kind[i]!=1)return effort==0;
@@ -263,6 +315,76 @@ void MP_OnCan(const CanFrame_t *f,uint32_t now){
  if(!f->ext||f->rtr||(f->id&255u)||f->id>0xffffu||!f->dlc||f->dlc>8||f->data[f->dlc-1]!=0x6b)return;
  unsigned id=f->id>>8;
  if(id>=1&&id<=4&&f->dlc==5&&f->data[0]==0x35&&f->data[1]<=1){unsigned i=id-1;wheel_seen|=(uint8_t)(1u<<i);wheel_at[i]=now;wheel_rpm[i]=(uint16_t)((f->data[2]<<8)|f->data[3]);}
+}
+bool MP_VerifyYawStopped(uint32_t now){
+ if(pid_write_waiting||DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault()||!MP_ChassisStill(now))return false;
+ if(!DM_ManualJog(&yaw,.0001f,now))return false;
+ return DM_CancelManual(&yaw,now);
+}
+bool MP_SetExtendKi(uint8_t preset,uint32_t now){
+ uint8_t ki=preset==126?36:preset;uint32_t vkp=preset==126?12600:9600;
+ pid_reject=1;
+ if((ki!=18&&ki!=36)||pid_write_waiting||!pid_valid||pid_axis!=2||
+  pid_values[0]!=126640||pid_values[1]!=126640||(pid_values[2]!=9600&&pid_values[2]!=12600)||
+  (pid_values[3]!=18&&pid_values[3]!=36))return false;
+ pid_reject=2;if(DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault())return false;
+ pid_reject=3;if(!MP_ChassisStill(now))return false;
+ pid_reject=4;if(stationary_samples[0]<2||stationary_samples[1]<2)return false;
+ pid_reject=5;if(!yaw.have_feedback||yaw.feedback.status!=0||fabsf(yaw.feedback.velocity)>=.05f||(uint32_t)(now-yaw.last_rx)>=300u)return false;
+ pid_reject=6;if(!(diag_speed_valid&1u)||diag_speed_rpm10[0]!=0||(uint32_t)(now-diag_speed_at[0])>=300u)return false;
+ pid_reject=7;if(!(diag_speed_valid&2u)||diag_speed_rpm10[1]!=0||(uint32_t)(now-diag_speed_at[1])>=300u)return false;
+ pid_reject=8;collect_tx_completions();if(HAL_CAN_GetTxMailboxesFreeLevel(&mechanism_can2)!=3u)return false;
+ pid_reject=0;
+ uint8_t bytes[19]={0xc3,0};
+ for(unsigned i=0;i<4;i++){
+  uint32_t value=i==3?ki:(i==2?vkp:pid_values[i]);
+  for(unsigned j=0;j<4;j++)bytes[2+4*i+j]=(uint8_t)(value>>(24-8*j));
+ }
+ bytes[18]=0x6b;pid_write_tx=0;pid_write_ack=false;pid_write_at=now;pid_write_waiting=true;pid_valid=false;pid_unverified=true;pid_expected_ki=ki;pid_expected_vkp=vkp;
+ for(unsigned packet=0;packet<3;packet++){
+  CanFrame_t f={.id=((uint32_t)step_id[1]<<8)|packet,.ext=1,.dlc=packet<2?8:6,.data={0x4a}};
+  memcpy(f.data+1,bytes+7*packet,f.dlc-1);
+  if(!can2_send(&f,step_id[1],false)){pid_write_waiting=false;port_fault=true;return false;}
+ }
+ pid_valid=false;return true;
+}
+unsigned MP_GetPidReject(void){return pid_reject;}
+bool MP_GetPidWriteAck(void){return pid_write_ack;}
+static bool query_settings(unsigned axis,uint32_t now,uint8_t opcode){
+ if(axis<1||axis>2||pid_write_waiting||DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault()||!MP_ChassisStill(now))return false;
+ if(pid_waiting&&(uint32_t)(now-pid_requested)<500u)return false;
+ CanFrame_t f={.id=(uint32_t)step_id[axis-1]<<8,.ext=1,.dlc=opcode==0x42?3:2,.data={opcode,0x6b,0x6b}};
+ if(opcode==0x42)f.data[1]=0x6c;
+ if(!can2_send(&f,step_id[axis-1],false))return false;
+ pid_opcode=opcode;if(opcode==0x42)config_valid=false;
+ pid_axis=(uint8_t)axis;pid_waiting=true;pid_sent=pid_valid=false;pid_next=pid_size=0;pid_requested=now;pid_proof_until=now+2000u;return true;
+}
+bool MP_QueryPid(unsigned axis,uint32_t now){return query_settings(axis,now,0x21);}
+bool MP_QueryConfig(unsigned axis,uint32_t now){return query_settings(axis,now,0x42);}
+bool MP_GetConfig(unsigned *axis,uint8_t bytes[35],uint32_t *at){*axis=config_axis;*at=config_at;memcpy(bytes,config_bytes,35);return config_valid;}
+bool MP_GetPid(unsigned *axis,uint32_t values[4],uint32_t *at){
+ *axis=pid_axis;*at=pid_at;memcpy(values,pid_values,sizeof pid_values);return pid_valid;
+}
+static void pid_receive(const CanFrame_t *f,uint32_t now){
+ if(pid_write_waiting&&pid_write_tx==3&&f->ext&&!f->rtr&&f->id==((uint32_t)step_id[1]<<8)&&f->dlc==3&&f->data[0]==0x4a&&f->data[2]==0x6b&&(uint32_t)(now-pid_write_at)<300u){
+  pid_write_waiting=false;pid_write_ack=f->data[1]==2;if(!pid_write_ack)port_fault=true;
+ }
+ if(!pid_waiting||!pid_sent||(uint32_t)(now-pid_requested)>=500u||!f->ext||f->rtr||
+    f->id>>8!=step_id[pid_axis-1]||!f->dlc||f->data[0]!=pid_opcode)return;
+ unsigned packet=f->id&255u;
+ unsigned packets=pid_opcode==0x42?5:3;
+ if(packet>=packets||packet!=pid_next||f->dlc!=(pid_opcode==0x42?8:(packet<2?8:4))){pid_waiting=false;return;}
+ memcpy(pid_bytes+pid_size,f->data+1,f->dlc-1);pid_size+=(uint8_t)(f->dlc-1);pid_next++;
+ if(pid_next==packets){
+  pid_waiting=false;
+  if(pid_opcode==0x42){
+   if(pid_size==35&&pid_bytes[0]==37&&pid_bytes[1]==24&&pid_bytes[34]==0x6b){memcpy(config_bytes,pid_bytes,35);config_axis=pid_axis;config_at=now;config_valid=true;}
+   return;
+  }if(pid_size!=17||pid_bytes[16]!=0x6b)return;
+  for(unsigned i=0;i<4;i++)pid_values[i]=((uint32_t)pid_bytes[4*i]<<24)|((uint32_t)pid_bytes[4*i+1]<<16)|((uint32_t)pid_bytes[4*i+2]<<8)|pid_bytes[4*i+3];
+  pid_at=now;pid_valid=true;
+  if(pid_unverified&&pid_axis==2&&pid_values[0]==126640&&pid_values[1]==126640&&pid_values[2]==pid_expected_vkp&&pid_values[3]==pid_expected_ki)pid_unverified=false;
+ }
 }
 static void step_receive(const CanFrame_t *f,uint32_t now){
  if(!f->ext||f->rtr||(f->id&255u)||!f->dlc||f->dlc>8||f->data[f->dlc-1]!=0x6b)return;
@@ -286,7 +408,13 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
   if(speed_waiting[i]&&speed_sent[i]&&(uint32_t)(now-speed_request[i])<100u&&AF_ZdtXReadSpeed(f->data,f->dlc,&rpm10)){
    speed_waiting[i]=false;
    /* Live speed diagnostics update outside stopping; they are not stop proof. */
+   if(rpm10)stationary_samples[i]=0;
+   else if(stationary_samples[i]<2&&(!stationary_samples[i]||(uint32_t)(now-stationary_at[i])>=40u)){stationary_samples[i]++;stationary_at[i]=now;}
    diag_speed_rpm10[i]=rpm10;diag_speed_at[i]=now;diag_speed_valid|=(uint8_t)(1u<<i);
+   if(parallel_monitor&&(step_moving&(1u<<i))){
+    int limit=3*abs(step_command_rpm10[i])+10;if(limit<40)limit=40;if(limit>100)limit=100;
+    if(abs(rpm10)>limit){if(!port_fault){fault_reason=1;fault_axis=(uint8_t)(i+1);fault_speed=rpm10;fault_command=step_command_rpm10[i];}port_fault=true;(void)MP_Output(0,i+1,0);}
+   }
    if(step_stopping&(1u<<i)){
     if(rpm10)zero_samples[i]=0;
     else if((uint32_t)(now-stop_started[i])>=100u && (uint32_t)(now-stop_started[i])<0x80000000u && (!zero_samples[i]||(uint32_t)(now-zero_at[i])>=40u)){
@@ -296,16 +424,19 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
   }
  }
 }
-void MP_SetParallelMonitor(bool enabled){parallel_monitor=enabled;}
+void MP_SetParallelMonitor(bool enabled){parallel_monitor=enabled;if(!enabled)step_reference_active=0;}
 uint8_t MP_StoppedMask(uint32_t now){
  uint8_t result=(yaw.state==DM_IDLE||yaw.state==DM_DONE)?1u:0u;
  for(unsigned i=0;i<2;i++)if((step_prepared&(1u<<i))&&!((step_moving|step_stopping|step_enabling)&(1u<<i)) &&
   (step_seen&(1u<<i))&&(uint32_t)(now-step_at[i])<300u)result|=(uint8_t)(1u<<(i+1));
  return result;
 }
-bool MP_Busy(void){return DM_Active(&yaw)||step_stopping!=0||step_enabling!=0||servo_stopping!=0;}
+bool MP_Busy(void){return pid_unverified||pid_write_waiting||DM_Active(&yaw)||step_stopping!=0||step_enabling!=0||servo_stopping!=0;}
 bool MP_Fault(void){return port_fault||can2_fault||yaw.state==DM_FAULT;}
 bool MP_Reset(void){
+ if(pid_write_waiting)return false;
+ pid_waiting=pid_sent=pid_valid=pid_write_ack=config_valid=false;
+ stationary_samples[0]=stationary_samples[1]=0;step_reference_active=0;
  step_prepared=0;
  if(step_moving||step_enabling||servo_stopping||DM_Active(&yaw))return false;
  if(can2_fault||(can2_ready&&(mechanism_can2.Instance->ESR&(CAN_ESR_BOFF|CAN_ESR_EPVF)))){
@@ -315,14 +446,14 @@ bool MP_Reset(void){
   memset(pos_waiting,0,sizeof pos_waiting);memset(pos_sent,0,sizeof pos_sent);memset(zero_samples,0,sizeof zero_samples);
   diag_reset_tracking();
   can2_ready=init_can2();if(!can2_ready){can2_fault=true;return false;}
-  can2_fault=false;
+  can2_fault=false;can_fault_code=can_fault_owner=can_fault_command=0;can_fault_age=can_fault_tick=can_fault_esr=can_fault_tsr=0;
  }
  if(step_stopping)return false; /* Recovered bus must still prove the pending axes stopped. */
  for(unsigned i=0;i<2;i++)abort_owner(step_id[i]);
  memset(speed_waiting,0,sizeof speed_waiting);memset(speed_sent,0,sizeof speed_sent);
  memset(pos_waiting,0,sizeof pos_waiting);memset(pos_sent,0,sizeof pos_sent);
  diag_reset_tracking(); /* A successful reset invalidates all cached feedback. */
- port_fault=false;
+ port_fault=false;fault_reason=fault_axis=0;fault_speed=fault_command=0;
  if(yaw.state==DM_FAULT||yaw.state==DM_DONE)return DM_Reset(&yaw);
  return true;
 }
@@ -352,6 +483,7 @@ void MP_Service(uint32_t now){
   servo_stopping&=(uint8_t)~(1u<<i);servo_started&=(uint8_t)~(1u<<i);
  }
  if(!can2_ready)return;
+ if(pid_write_waiting&&(uint32_t)(now-pid_write_at)>=300u){pid_write_waiting=false;port_fault=true;}
  bool delayed=have_service&&(uint32_t)(now-last_service)>30u;
  have_service=true;last_service=now;
  if(delayed){
@@ -359,13 +491,14 @@ void MP_Service(uint32_t now){
   memset(status_waiting,0,sizeof status_waiting);memset(speed_waiting,0,sizeof speed_waiting);
   memset(pos_waiting,0,sizeof pos_waiting);memset(pos_sent,0,sizeof pos_sent);
   diag_invalidate(); /* Pre-gap feedback must never look live. */
-  if(step_moving||step_enabling||DM_Active(&yaw))can2_fault=true;
+  if(step_moving||step_enabling||DM_Active(&yaw))can_fault(1);
  }
- if((mechanism_can2.Instance->ESR&(CAN_ESR_BOFF|CAN_ESR_EPVF))||__HAL_CAN_GET_FLAG(&mechanism_can2,CAN_FLAG_FOV0))can2_fault=true;
+ if(mechanism_can2.Instance->ESR&(CAN_ESR_BOFF|CAN_ESR_EPVF))can_fault(2);
+ if(__HAL_CAN_GET_FLAG(&mechanism_can2,CAN_FLAG_FOV0))can_fault(3);
  /* Snapshot completion bits before clearing W1C flags, including multiple completions. */
  collect_tx_completions();
  for(unsigned i=0;i<3;i++)if(pending[i]){
-  if((uint32_t)(now-pending_at[i])>=20u){abort_owner(pending_owner[i]);can2_fault=true;}
+  if((uint32_t)(now-pending_at[i])>=20u){if(!can2_fault){can_fault_age=now-pending_at[i];can_fault_owner=pending_owner[i];can_fault_command=pending_command[i];}can_fault(4);abort_owner(pending_owner[i]);}
  }
  uint8_t negative,positive;MP_Limits(&negative,&positive);
  if(DM_Active(&yaw)&&((yaw.command_velocity<0&&(negative&1u))||(yaw.command_velocity>0&&(positive&1u))))DM_Emergency(&yaw,DM_EMERGENCY,now);
@@ -376,13 +509,14 @@ void MP_Service(uint32_t now){
  }
  /* Dispatch before emitting new queries, so old queued frames cannot answer a new request. */
  for(unsigned i=0;i<8&&HAL_CAN_GetRxFifoFillLevel(&mechanism_can2,CAN_RX_FIFO0);i++){
-  CAN_RxHeaderTypeDef h;CanFrame_t f={0};if(HAL_CAN_GetRxMessage(&mechanism_can2,CAN_RX_FIFO0,&h,f.data)!=HAL_OK){can2_fault=true;break;}
+  CAN_RxHeaderTypeDef h;CanFrame_t f={0};if(HAL_CAN_GetRxMessage(&mechanism_can2,CAN_RX_FIFO0,&h,f.data)!=HAL_OK){can_fault(6);break;}
   if(can2_fault||delayed||h.RTR!=CAN_RTR_DATA||h.DLC>8)continue;
   f.id=h.IDE==CAN_ID_EXT?h.ExtId:h.StdId;f.ext=h.IDE==CAN_ID_EXT;f.dlc=(uint8_t)h.DLC;
-  if(f.ext){step_receive(&f,now);}
+  if(f.ext){pid_receive(&f,now);step_receive(&f,now);}
   else if(yaw_configured()&&f.id==RC_YAW_MASTER_ID&&f.dlc==8){
    if(yaw_probe_waiting&&(uint32_t)(now-yaw_probe_tx)<100u&&f.data[0]==RC_YAW_CAN_ID&&f.data[1]==0&&f.data[2]==0x33&&f.data[3]==0x0a&&f.data[4]==1&&f.data[5]==0&&f.data[6]==0&&f.data[7]==0){yaw_probe_seen=true;yaw_probe_at=now;yaw_probe_waiting=false;}
    DM_Frame dm={.id=(uint16_t)f.id,.len=8};memcpy(dm.data,f.data,8);DM_OnFrame(&yaw,&dm,now);
+   if(yaw.state==DM_DONE&&yaw.have_feedback&&yaw.last_rx==now&&yaw.feedback.status==0&&fabsf(yaw.feedback.velocity)<.05f){yaw_probe_seen=true;yaw_probe_at=now;}
   }
  }
  __HAL_CAN_CLEAR_FLAG(&mechanism_can2,CAN_FLAG_FOV0);
@@ -393,16 +527,11 @@ void MP_Service(uint32_t now){
  }
  if(port_fault){step_prepared=0;MP_StopAll();}
  DM_Poll(&yaw,now);
- if(parallel_monitor&&!can2_fault&&(!have_diag_query||(uint32_t)(now-diag_query_at)>=25u)){
-  unsigned slot=diag_query_slot++%4u;
-  (void)step_query(slot>>1u,(slot&1u)?0x36:0x35,now);
-  diag_query_at=now;have_diag_query=true;
- }
  for(unsigned i=0;i<2;i++)if(step_stopping&(1u<<i)){
   if((uint32_t)(now-stop_started[i])>=500u)port_fault=true;
   if((uint32_t)(now-stop_retry[i])>=50u){
    stop_retry[i]=now;(void)step_stop(i);
-   (void)step_query(i,0x35,now);
+   /* Fresh zero-speed reads use the same staggered scheduler below. */
   }
  }
  for(unsigned i=0;i<2;i++)if(step_enabling&(1u<<i)){
@@ -419,32 +548,49 @@ void MP_Service(uint32_t now){
    step_enabling&=(uint8_t)~(1u<<i);step_enable_sent&=(uint8_t)~(1u<<i);
   }
  }
- if(!can2_fault&&(uint32_t)(now-last_query)>=25u){
-  unsigned i=(query_slot++)%2;last_query=now;
-  if(step_addressed(i))(void)step_query(i,0x3c,now);
+ /* One reply-producing optional request per slot. PID fragments are isolated. */
+ if(pid_waiting&&(uint32_t)(now-pid_requested)>=500u){pid_waiting=pid_sent=pid_valid=false;}
+ bool monitor=parallel_monitor||step_prepared||step_stopping||step_enabling||(int32_t)(pid_proof_until-now)>0;
+ if(!can2_fault&&!pid_waiting&&!pid_write_waiting&&
+    (!have_priority_tx||(uint32_t)(now-last_priority_tx)>=2u)&&
+    (uint32_t)(now-last_query)>=(monitor?10u:25u)){
+  last_query=now;
+  if(yaw_configured()&&!DM_Active(&yaw)&&yaw.state!=DM_FAULT&&(uint32_t)(now-yaw_probe_tx)>=200u&&HAL_CAN_GetTxMailboxesFreeLevel(&mechanism_can2)>1u){
+   DM_Frame read={.id=0x7ff,.len=4,.data={RC_YAW_CAN_ID,0,0x33,0x0a}};
+   if(yaw.state==DM_DONE&&yaw.have_feedback){
+    DM_Frame stopped={.id=RC_YAW_CAN_ID,.len=8,.data={255,255,255,255,255,255,255,253}};
+    if(yaw_send(0,&stopped))yaw_probe_tx=now;
+   }else if(yaw_send(0,&read)){yaw_probe_tx=now;yaw_probe_waiting=true;}
+  }else{
+   unsigned slot=(query_slot++)%(monitor?6u:2u);
+   unsigned axis=slot<2?slot:(slot-2)/2;
+   uint8_t code=slot<2?0x3c:((slot&1u)?0x36:0x35);
+   if(step_addressed(axis))(void)step_query(axis,code,now);
+  }
  }
- if(!can2_fault&&yaw_configured()&&!DM_Active(&yaw)&&yaw.state!=DM_FAULT&&(uint32_t)(now-yaw_probe_tx)>=200u&&HAL_CAN_GetTxMailboxesFreeLevel(&mechanism_can2)>1u){
-  DM_Frame read={.id=0x7ff,.len=4,.data={RC_YAW_CAN_ID,0,0x33,0x0a}};
-  if(yaw_send(0,&read)){yaw_probe_tx=now;yaw_probe_waiting=true;}
- }
+
 }
 static int32_t milli(float v){return (int32_t)(v*1000.0f);}
 void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
  if(!d)return;
  memset(d,0,sizeof(*d));
  d->port_fault=port_fault?1u:0u;
+ d->position_loop_mask=step_reference_active;
+ d->fault_reason=fault_reason;d->fault_axis=fault_axis;d->fault_speed=fault_speed;d->fault_command=fault_command;
  d->can2_fault=can2_fault?1u:0u;
+ d->can_fault_code=can_fault_code;d->can_fault_owner=can_fault_owner;d->can_fault_command=can_fault_command;d->can_fault_tick=can_fault_tick;d->can_fault_age=can_fault_age;d->can_fault_esr=can_fault_esr;d->can_fault_tsr=can_fault_tsr;
  d->step_stopping=step_stopping;
  d->zero_samples[0]=zero_samples[0];d->zero_samples[1]=zero_samples[1];
  d->speed_valid=diag_speed_valid;d->pos_valid=diag_pos_valid;
  for(unsigned i=0;i<2;i++){
+  d->command_rpm10[i]=step_command_rpm10[i];d->position_error_mdeg[i]=(int32_t)(step_reference_error[i]*1000);
   d->speed_rpm10[i]=diag_speed_rpm10[i];
   d->speed_at[i]=diag_speed_at[i];
   d->pos_mag[i]=diag_pos_mag[i];
   d->pos_negative[i]=diag_pos_negative[i];
   d->pos_at[i]=diag_pos_at[i];
  }
- d->yaw_state=(uint8_t)yaw.state;d->yaw_fault=(uint8_t)yaw.fault;
+ d->yaw_state=(uint8_t)yaw.state;d->yaw_fault=(uint8_t)yaw.fault;d->yaw_fault_velocity_mrad_s=milli(yaw.fault_velocity);
  d->yaw_have_feedback=yaw.have_feedback?1u:0u;
  if(yaw.have_feedback){
   d->yaw_position_mrad=milli(yaw.feedback.position);
@@ -458,7 +604,7 @@ void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
  d->yaw_parameter_bits=yaw.parameter_bits;d->yaw_parameter_at=yaw.parameter_at;
  /* One extra read-only query per call, rotating 0x35/0x36 per axis at >=25 ms.
   * Boot emits none; every query still leaves one mailbox free for motion/stop. */
- if(can2_ready&&!can2_fault&&(!have_diag_query||(uint32_t)(now-diag_query_at)>=25u)){
+ if(can2_ready&&!can2_fault&&!parallel_monitor&&!step_prepared&&!step_stopping&&!step_enabling&&!pid_waiting&&!pid_write_waiting&&(int32_t)(pid_proof_until-now)<=0&&(!have_diag_query||(uint32_t)(now-diag_query_at)>=25u)){
   unsigned slot=diag_query_slot++%4u;
   unsigned axis=slot>>1u;uint8_t command=(slot&1u)?0x36:0x35;
   if(step_addressed(axis))(void)step_query(axis,command,now);

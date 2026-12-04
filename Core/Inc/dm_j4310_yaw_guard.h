@@ -50,7 +50,7 @@ typedef struct {
     uint32_t now, state_at, last_poll, last_tx, last_rx, request_at;
     uint32_t run_at, stable_at, target_at;
     float command_velocity, stop_velocity, previous_position, travel, current_limit;
-    float target_position;
+    float target_position,fault_velocity;
     float supply_uv,supply_voltage;
     uint8_t parameter_register;
     uint32_t parameter_bits,parameter_at;

@@ -153,13 +153,15 @@ static void pump(DM_Controller *m,Mock *b,uint32_t now)
                 float pdes=(float)praw*2*b->pmax/65535-b->pmax;
                 float vdes=(float)vraw*2*b->vmax/4095-b->vmax;
                 float kp=(float)kpraw*500/4095, kd=(float)kdraw*5/4095;
+                unsigned traw=((f.data[6]&15U)<<8)|f.data[7];float tff=(float)traw*2*b->tmax/4095-b->tmax;
+                CHECK(fabsf(tff)<.083f);
                 /* Before enable, a Kp command may only hold the current shaft angle. */
                 CHECK(b->enabled || kpraw==0 || fabsf(pdes-b->position)<.01f);
                 CHECK(fabsf(vdes)<=.21f);
                 if(fabsf(vdes)>b->max_v) b->max_v=fabsf(vdes);
                 if(b->enabled) {
                     /* Coulomb friction: the shaft sticks until MIT torque exceeds it. */
-                    float tau=kp*(pdes-b->position)+kd*vdes;
+                    float tau=kp*(pdes-b->position)+kd*vdes+tff;
                     if(fabsf(tau)>b->friction)
                         velocity=(tau-copysignf(b->friction,tau))/(kp*.01f+kd);
                     b->position+=velocity*.01f;
@@ -440,6 +442,19 @@ int main(void)
         CHECK(fabsf(manual.command_velocity)<=.000101f);
     }
     CHECK(manual.state==DM_RUNNING);
+    setup(&manual,&bus);CHECK(DM_ManualJog(&manual,.025f,100));
+    uint32_t guard_now=100;
+    for(;guard_now<600&&manual.state!=DM_RUNNING;guard_now+=10){
+        if(guard_now%40==20)CHECK(DM_ManualJog(&manual,.025f,guard_now));
+        DM_Poll(&manual,guard_now);pump(&manual,&bus,guard_now);
+    }
+    DM_Frame fast_manual=feedback(&manual,manual.feedback.position,.213f,1,30);
+    DM_OnFrame(&manual,&fast_manual,guard_now);CHECK(manual.state==DM_FAULT&&manual.fault==DM_TOO_FAST);
+    setup(&manual,&bus);manual.config.kd=2;
+    uint32_t budget_now=run_to_running(&manual,&bus);
+    manual.manual=true;manual.manual_ms=budget_now;manual.manual_velocity=manual.command_velocity=.2f;
+    manual.feedback.velocity=-.2f;manual.target_position=manual.feedback.position+.095f;
+    DM_Poll(&manual,budget_now+10);CHECK(manual.fault==DM_OVER_TORQUE);
     test_cancel_slow_precheck();
     test_continuous_manual_bounds();
     test_supply_against_motor_protection();

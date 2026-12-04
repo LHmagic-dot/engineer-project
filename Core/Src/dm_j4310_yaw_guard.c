@@ -86,7 +86,8 @@ static bool config_ok(const DM_Controller *m)
         isfinite(c.velocity) && fabsf(c.velocity) >= .01f && fabsf(c.velocity) <= .3f &&
         /* Kp*DM_TRACK_RAD + Kd*|v| must stay below DM_TORQUE_LIMIT_NM. */
         isfinite(c.kp) && c.kp >= 1.0f && c.kp <= 10.0f &&
-        isfinite(c.kd) && c.kd >= .05f && c.kd <= 1.0f &&
+        isfinite(c.kd) && c.kd >= .05f && c.kd <= 2.0f &&
+        c.kp*DM_TRACK_RAD+c.kd*fabsf(c.velocity)<=DM_TORQUE_LIMIT_NM &&
         isfinite(c.current_fraction) && c.current_fraction >= .01f && c.current_fraction <= .1f;
 }
 static void state(DM_Controller *m, DM_State next, uint32_t now)
@@ -134,6 +135,7 @@ bool DM_Start(DM_Controller *m, uint32_t now)
 void DM_Emergency(DM_Controller *m, DM_Fault fault, uint32_t now)
 {
     if (m->state == DM_FAULT) return;
+    m->fault_velocity=m->feedback.velocity;
     m->fault = fault;
     m->command_velocity = 0;
     m->armed = false;
@@ -157,10 +159,14 @@ static bool send_special(DM_Controller *m, uint8_t code, uint32_t now)
     DM_Frame f = special(m, code);
     return transmit(m, &f, now);
 }
-static bool send_mit(DM_Controller *m, float p, float v, float kp, uint32_t now)
+static bool send_mit(DM_Controller *m, float p, float v, float kp, float torque, uint32_t now)
 {
     DM_Frame f;
-    if (!DM_PackMIT(m->config.motor_id, m->limits, p, v, kp, m->config.kd, 0, &f)) {
+    if(m->have_feedback&&m->feedback.status==1 &&
+       fabsf(kp*(p-m->feedback.position)+m->config.kd*(v-m->feedback.velocity)+torque)>DM_TORQUE_LIMIT_NM-.01f){
+        DM_Emergency(m,DM_OVER_TORQUE,now);return false;
+    }
+    if (!DM_PackMIT(m->config.motor_id, m->limits, p, v, kp, m->config.kd, torque, &f)) {
         DM_Emergency(m, DM_BAD_CONFIG, now);
         return false;
     }
@@ -170,7 +176,7 @@ static bool send_mit(DM_Controller *m, float p, float v, float kp, uint32_t now)
 /* Damping only (Kp=0): used before and while enabling, never moves the target. */
 static bool send_velocity(DM_Controller *m, float v, uint32_t now)
 {
-    return send_mit(m, 0, v, 0, now);
+    return send_mit(m, 0, v, 0, 0, now);
 }
 /* Kd*v alone (0.1 N*m) did not break static friction on hardware, so the
  * running profile integrates a position target and adds Kp*(target-pos). */
@@ -178,7 +184,10 @@ static bool send_track(DM_Controller *m, float v, uint32_t now)
 {
     m->target_position += v * (float)(uint32_t)(now-m->target_at) / 1000.0f;
     m->target_at = now;
-    return send_mit(m, m->target_position, v, m->config.kp, now);
+    /* Low-speed friction candidate, limited to 0.08 N*m and faded smoothly
+     * with speed so normal release and reversal have no torque step. */
+    float friction=m->manual?copysignf(.08f*DM_Smooth(fabsf(v)/.01f),v):0;
+    return send_mit(m, m->target_position, v, m->config.kp, friction, now);
 }
 
 /* Manual V1.4 p26: TIMEOUT units are 50us; OC_Value limits phase current.
@@ -316,7 +325,7 @@ void DM_OnFrame(DM_Controller *m, const DM_Frame *f, uint32_t now)
     if (m->state == DM_DONE || m->state == DM_FAULT) return;
     if (fb.status > 1) { DM_Emergency(m, DM_MOTOR_ERROR, now); return; }
     if (fb.mos_c >= 65 || fb.rotor_c >= 65) { DM_Emergency(m, DM_TOO_HOT, now); return; }
-    if (fabsf(fb.velocity) > .8f) { DM_Emergency(m, DM_TOO_FAST, now); return; }
+    if (fabsf(fb.velocity) > (m->manual?fminf(.8f,fmaxf(.15f,3*fabsf(m->manual_velocity)+.05f)):.8f)) { DM_Emergency(m, DM_TOO_FAST, now); return; }
     if (m->state == DM_WAIT_DISABLED) {
         if (fb.status == 0 && fabsf(fb.velocity) < .05f) {
             if(m->manual_cancel){m->armed=false;state(m,DM_DONE,now);return;}

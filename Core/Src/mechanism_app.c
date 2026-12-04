@@ -22,7 +22,7 @@ static void report_diagnostics(void){
   "UT,pf=%u,cf=%u,stop=%02X,z0=%u,z1=%u,sv=%02X,pv=%02X,s0=%d,s1=%d,st0=%lu,st1=%lu,"
   "pm0=%lu,pn0=%u,pt0=%lu,pm1=%lu,pn1=%u,pt1=%lu,"
   "ys=%u,yf=%u,yv=%u,yp=%ld,yvel=%ld,yt=%ld,yrx=%lu,"
-  "yuv=%ld,ybus=%ld,yreg=%u,yraw=%lu,ypt=%lu\r",
+  "yuv=%ld,ybus=%ld,yreg=%u,yraw=%lu,ypt=%lu,fr=%u,fa=%u,fs=%d,fc=%d,yfv=%ld,sm=%u,sc0=%d,sc1=%d,se0=%ld,se1=%ld,cr=%u,co=%u,cc=%u,ca=%lu,ct=%lu\r",
   (unsigned)d.port_fault,(unsigned)d.can2_fault,(unsigned)d.step_stopping,
   (unsigned)d.zero_samples[0],(unsigned)d.zero_samples[1],
   (unsigned)d.speed_valid,(unsigned)d.pos_valid,
@@ -33,7 +33,7 @@ static void report_diagnostics(void){
   (unsigned)d.yaw_state,(unsigned)d.yaw_fault,(unsigned)d.yaw_have_feedback,
   (long)d.yaw_position_mrad,(long)d.yaw_velocity_mrad_s,(long)d.yaw_torque_mnm,
   (unsigned long)d.yaw_last_rx,(long)d.yaw_supply_uv_mv,(long)d.yaw_supply_mv,
-  (unsigned)d.yaw_parameter_register,(unsigned long)d.yaw_parameter_bits,(unsigned long)d.yaw_parameter_at);
+  (unsigned)d.yaw_parameter_register,(unsigned long)d.yaw_parameter_bits,(unsigned long)d.yaw_parameter_at,d.fault_reason,d.fault_axis,d.fault_speed,d.fault_command,(long)d.yaw_fault_velocity_mrad_s,d.position_loop_mask,d.command_rpm10[0],d.command_rpm10[1],(long)d.position_error_mdeg[0],(long)d.position_error_mdeg[1],d.can_fault_code,d.can_fault_owner,d.can_fault_command,(unsigned long)d.can_fault_age,(unsigned long)d.can_fault_tick);
  Uart1_Puts(out);
 }
 void Mechanism_Init(void){MP_Init();MR_Config c={0,150,2000,MP_Output,0};MR_Init(&state,c);PV_Init(&parallel,MP_Output,0);}
@@ -65,6 +65,15 @@ bool Mechanism_Command(const char *s,unsigned n){
  uint32_t now=HAL_GetTick();bool ok=false;
  Mechanism_Service();
  /* UT is a read-only diagnostic view: distinct prefix, no state or motion change. */
+ if(n==3&&s[1]=='C'&&s[2]=='?'){
+  unsigned axis;uint32_t at;uint8_t bytes[35];bool valid=MP_GetConfig(&axis,bytes,&at);char out[250],raw[71];
+  static const char h[]="0123456789ABCDEF";for(unsigned j=0;j<35;j++){raw[2*j]=h[bytes[j]>>4];raw[2*j+1]=h[bytes[j]&15];}raw[70]=0;
+  (void)snprintf(out,sizeof out,"UC,axis=%u,valid=%u,mode=%u,ustep=%u,interp=%u,open_ma=%u,max_ma=%u,max_rpm=%u,bw=%u,response=%u,at=%lu,hex=%s\r",axis,valid,bytes[3],bytes[8],bytes[9],(bytes[12]<<8)|bytes[13],(bytes[14]<<8)|bytes[15],(bytes[16]<<8)|bytes[17],(bytes[18]<<8)|bytes[19],bytes[23],(unsigned long)at,raw);Uart1_Puts(out);return true;
+ }
+ if(n==3&&s[1]=='Q'&&s[2]=='?'){
+  unsigned axis;uint32_t values[4],at;bool valid=MP_GetPid(&axis,values,&at);char out[180];
+  (void)snprintf(out,sizeof out,"UX,axis=%u,valid=%u,ptkp=%lu,pbkp=%lu,vkp=%lu,vki=%lu,at=%lu,ack=%u,gate=%u\r",axis,valid,(unsigned long)values[0],(unsigned long)values[1],(unsigned long)values[2],(unsigned long)values[3],(unsigned long)at,MP_GetPidWriteAck(),MP_GetPidReject());Uart1_Puts(out);return true;
+ }
  if(n==2&&s[1]=='T'){report_diagnostics();return true;}
  if(n==2&&s[1]=='?')ok=true;
  else if(n==4&&s[1]=='K'&&(s[2]=='1'||s[2]=='2')&&s[3]=='0'){
@@ -91,6 +100,10 @@ bool Mechanism_Command(const char *s,unsigned n){
  }
  else if(n==2&&s[1]=='S'){Mechanism_Stop();ok=true;}
  else if(n==2&&s[1]=='R')ok=!wheel_stop_pending&&MP_ChassisStill(now)&&MP_Reset()&&MR_Reset(&state)&&PV_Reset(&parallel);
+ else if(n==3&&s[1]=='C'&&(s[2]=='1'||s[2]=='2'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryConfig((unsigned)(s[2]-'0'),now);
+ else if(n==3&&s[1]=='Q'&&s[2]=='0')ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_VerifyYawStopped(now);
+ else if(n==4&&s[1]=='Q'&&s[2]=='2'&&(s[3]=='H'||s[3]=='B'||s[3]=='P'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_SetExtendKi(s[3]=='P'?126:(s[3]=='H'?18:36),now);
+ else if(n==3&&s[1]=='Q'&&(s[2]=='1'||s[2]=='2'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryPid((unsigned)(s[2]-'0'),now);
  else if(n==3&&s[1]=='E'&&(s[2]=='1'||s[2]=='2')){
   ok=!parallel.armed&&!state.armed&&!state.fault&&!wheel_stop_pending&&MP_ChassisStill(now)&&
    (!wheel_command_seen||(uint32_t)(now-last_wheel_command)>=300u)&&MP_EnableAxis((unsigned)(s[2]-'0'),now);

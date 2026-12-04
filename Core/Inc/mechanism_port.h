@@ -3,7 +3,10 @@
 #include "can_bridge.h"
 /* Read-only snapshot of live CAN2 feedback. Never clears faults or commands motion. */
 typedef struct {
- uint8_t port_fault,can2_fault;
+ uint8_t port_fault,can2_fault,can_fault_code,can_fault_owner,can_fault_command;
+ uint32_t can_fault_tick,can_fault_age,can_fault_esr,can_fault_tsr;
+ uint8_t position_loop_mask;int16_t command_rpm10[2];int32_t position_error_mdeg[2];
+ uint8_t fault_reason,fault_axis;int16_t fault_speed,fault_command;
  uint8_t step_stopping;      /* per-axis stop proof still pending */
  uint8_t zero_samples[2];
  uint8_t speed_valid,pos_valid; /* bit per axis: fresh matched 0x35 / 0x36 reply */
@@ -12,7 +15,7 @@ typedef struct {
  uint8_t pos_negative[2];     /* 0x36 sign flag, magnitude kept separately */
  uint32_t speed_at[2],pos_at[2]; /* accepted-reply timestamps */
  uint8_t yaw_state,yaw_fault,yaw_have_feedback;
- int32_t yaw_position_mrad,yaw_velocity_mrad_s,yaw_torque_mnm;
+ int32_t yaw_position_mrad,yaw_velocity_mrad_s,yaw_torque_mnm,yaw_fault_velocity_mrad_s;
  uint32_t yaw_last_rx;
  int32_t yaw_supply_uv_mv,yaw_supply_mv; /* -1 if unavailable/non-finite */
  uint8_t yaw_parameter_register;
@@ -27,6 +30,14 @@ void MP_Limits(uint8_t *negative,uint8_t *positive);
 bool MP_Output(void *context,unsigned axis,int16_t effort);
 bool MP_ChassisStill(uint32_t now);
 bool MP_ChassisStoppedSince(uint32_t now,uint32_t since);
+bool MP_VerifyYawStopped(uint32_t now);
+bool MP_SetExtendKi(uint8_t ki,uint32_t now);
+unsigned MP_GetPidReject(void);
+bool MP_GetPidWriteAck(void);
+bool MP_QueryConfig(unsigned axis,uint32_t now);
+bool MP_GetConfig(unsigned *axis,uint8_t bytes[35],uint32_t *at);
+bool MP_QueryPid(unsigned axis,uint32_t now);
+bool MP_GetPid(unsigned *axis,uint32_t values[4],uint32_t *at);
 void MP_SetParallelMonitor(bool enabled);
 uint8_t MP_StoppedMask(uint32_t now);
 bool MP_Busy(void);

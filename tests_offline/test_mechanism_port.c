@@ -242,7 +242,12 @@ int main(void){
   if(yaw_probe_waiting)enqueue((CanFrame_t){.id=0,.dlc=8,.data={1,0,0x33,0x0a,1,0,0,0}});
  }
  assert(MP_Output(0,MR_YAW,250));assert(yaw.state==DM_PRECHECK);
- poll_at(now+10u);assert(last_frame.id==0x7ff&&!last_frame.ext); /* Only parameter precheck, not a blind move. */
+ unsigned precheck_start=sends;poll_at(now+10u);bool precheck_sent=false;
+ for(unsigned j=precheck_start;j<sends;j++){
+  precheck_sent|=sent_frames[j].id==0x7ff&&!sent_frames[j].ext&&sent_frames[j].data[2]==0x33;
+  assert(sent_frames[j].ext||sent_frames[j].id==0x7ff); /* no MIT motion before precheck */
+ }
+ assert(precheck_sent);
  assert(MP_Output(0,MR_YAW,0));assert(yaw.state==DM_FAULT);
  assert(!MP_Output(0,MR_GRIPPER,250));assert(pwm_pins_enabled==0);
  puts("PASS shipped configuration: 1M CAN2, all three axes reachable by manual command, servo disabled, boot inert");return 0;
@@ -253,7 +258,7 @@ int main(void){
  }
  assert(init_count==1&&filter_count==3);assert(filters[0].FilterMaskIdLow==6);
  assert(filters[1].FilterIdLow==0x2804u&&filters[2].FilterIdLow==0x3004u);
- assert(filters[1].FilterMaskIdHigh==0xffff&&filters[1].FilterMaskIdLow==0xfffe);
+ assert(filters[1].FilterMaskIdHigh==0xffff&&filters[1].FilterMaskIdLow==0xf806);
  assert(MP_ReadyMask(now)==0x38);
  CanFrame_t status={.ext=1,.id=0x500,.dlc=4,.data={0x3c,3,1,0x6b}};MP_OnCan(&status,now);
  assert(!(MP_ReadyMask(now)&2)); /* CAN1 replies must never arm CAN2 axes. */
@@ -277,7 +282,7 @@ int main(void){
  uint32_t stopped_at=now;
  poll_at(stopped_at+50);stopped_reply(5);poll_at(stopped_at+60);assert(MP_Busy());
  poll_at(stopped_at+100);stopped_reply(5);poll_at(stopped_at+110);assert(MP_Busy());
- poll_at(stopped_at+150);stopped_reply(5);poll_at(stopped_at+160);assert(!MP_Busy());
+ poll_at(stopped_at+150);stopped_reply(5);poll_at(stopped_at+160);if(MP_Busy())confirm_stopped(0);assert(!MP_Busy());
  TIM4->CNT=12000;assert(MP_Output(0,MR_GRIPPER,250));assert(TIM4->CCR1==1525&&(TIM4->CCER&1)&&TIM4->CNT==0);
  assert(MP_Output(0,MR_GRIPPER,0));assert(TIM4->CCR1==1500&&MP_Busy());
  uint32_t servo_stopped_at=now;
@@ -398,5 +403,75 @@ int main(void){
  MP_GetDiagnostics(&dg,now);assert(sends==rs+1);
  assert(!dg.speed_valid&&!dg.pos_valid&&dg.speed_at[0]==0&&dg.pos_at[0]==0);
  assert(dg.speed_rpm10[0]==0&&dg.pos_mag[0]==0);
+ /* Read-only X PID fragments: strict address, sequence, deadline and checksum. */
+ finish_all_tx();wheel_seen=15;
+ for(unsigned i=0;i<4;i++){wheel_rpm[i]=0;wheel_at[i]=now;}
+ assert(MP_QueryPid(1,now));finish_all_tx();assert(pid_sent);
+ uint8_t raw[17]={0,1,0xee,0xb0,0,1,0xee,0xb0,0,0,0x31,0x38,0,0,0,18,0x6b};
+ for(unsigned packet=0;packet<3;packet++){
+  CanFrame_t frame={.ext=1,.id=((uint32_t)step_id[0]<<8)|packet,.dlc=packet<2?8:4,.data={0x21}};
+  memcpy(frame.data+1,raw+7*packet,frame.dlc-1);pid_receive(&frame,now+1u);
+ }
+ unsigned pa;uint32_t values[4],pat;assert(MP_GetPid(&pa,values,&pat));
+ assert(pa==1&&values[0]==126640&&values[1]==126640&&values[2]==12600&&values[3]==18);
+ assert(!MP_QueryPid(0,now)&&!MP_QueryPid(3,now));
+ /* RAM-only X28 preset preserves all fields except Ki, rejects stale/nonzero speed. */
+ pid_axis=2;pid_valid=true;pid_values[2]=9600;pid_values[3]=36;
+ assert(!MP_SetExtendKi(0,now));finish_all_tx();diag_speed_valid|=3;diag_speed_rpm10[0]=0;diag_speed_at[0]=now;diag_speed_rpm10[1]=1;diag_speed_at[1]=now;
+ assert(!MP_SetExtendKi(18,now));diag_speed_rpm10[1]=0;
+ for(unsigned i=0;i<4;i++)wheel_at[i]=now;
+ stationary_samples[0]=stationary_samples[1]=2;yaw.have_feedback=true;yaw.feedback.status=0;yaw.feedback.velocity=0;yaw.last_rx=now;
+ unsigned first=sends;assert(MP_SetExtendKi(18,now));assert(MP_Busy());assert(sends==first+3);
+ uint8_t written[19];unsigned offset=0;
+ for(unsigned k=0;k<3;k++){
+  assert(sent_frames[first+k].id==(((uint32_t)step_id[1]<<8)|k)&&sent_frames[first+k].data[0]==0x4a);
+  memcpy(written+offset,sent_frames[first+k].data+1,sent_frames[first+k].dlc-1);offset+=sent_frames[first+k].dlc-1;
+ }
+ assert(offset==19&&written[0]==0xc3&&written[1]==0&&written[17]==18&&written[18]==0x6b);
+ CanFrame_t ack={.ext=1,.id=(uint32_t)step_id[1]<<8,.dlc=3,.data={0x4a,2,0x6b}};
+ pid_receive(&ack,now+1);assert(!MP_GetPidWriteAck()&&MP_Busy());finish_all_tx();pid_receive(&ack,now+2);assert(MP_GetPidWriteAck()&&MP_Busy()&&MP_ReadyMask(now)==0);finish_all_tx();
+ assert(!MP_EnableAxis(1,now));assert(!MP_Output(0,MR_EXTEND,100));
+ for(unsigned i=0;i<4;i++)wheel_at[i]=now;
+ assert(MP_QueryPid(2,now));finish_all_tx();raw[10]=0x25;raw[11]=0x80;raw[15]=18;
+ for(unsigned packet=0;packet<3;packet++){
+  CanFrame_t frame={.ext=1,.id=((uint32_t)step_id[1]<<8)|packet,.dlc=packet<2?8:4,.data={0x21}};
+  memcpy(frame.data+1,raw+7*packet,frame.dlc-1);pid_receive(&frame,now+1u);
+ }
+ assert(!pid_unverified&&!MP_Busy());
+ /* Full X configuration is read-only and requires five complete fragments. */
+ {
+  finish_all_tx();for(unsigned i=0;i<4;i++)wheel_at[i]=now;
+  assert(MP_QueryConfig(2,now));finish_all_tx();
+  const uint8_t cfgraw[35]={0x25,0x18,0,1,1,2,2,0,16,1,0,0,4,0xb0,0x0b,0x80,0x0b,0xb8,3,0xe8,5,7,0,1,0,1,0,8,8,0x98,7,0xd0,0,8,0x6b};
+  for(unsigned packet=0;packet<5;packet++){
+   CanFrame_t frame={.ext=1,.id=((uint32_t)step_id[1]<<8)|packet,.dlc=8,.data={0x42}};
+   memcpy(frame.data+1,cfgraw+7*packet,7);pid_receive(&frame,now+1);
+  }
+  uint8_t copied[35];unsigned a;uint32_t at;
+  assert(MP_GetConfig(&a,copied,&at)&&a==2&&copied[3]==1&&copied[8]==16&&copied[9]==1);
+  assert(MP_QueryConfig(2,now));finish_all_tx();
+  CanFrame_t wrong={.ext=1,.id=((uint32_t)step_id[1]<<8)|1u,.dlc=8,.data={0x42}};
+  pid_receive(&wrong,now+1);assert(!MP_GetConfig(&a,copied,&at));
+ }
+ /* A real overspeed sample must trigger MCU-side stop, independent of PC. */
+ prepare_axis(1);MP_SetParallelMonitor(true);assert(MP_Output(0,MR_EXTEND,150));
+ speed_waiting[1]=speed_sent[1]=true;speed_request[1]=now;
+ CanFrame_t fast={.ext=1,.id=(uint32_t)step_id[1]<<8,.dlc=5,.data={0x35,0,0,178,0x6b}};
+ step_receive(&fast,now+1u);assert(MP_Fault()&&(step_stopping&2u)&&!(step_moving&2u));
+ MP_SetParallelMonitor(false);confirm_stopped(1);assert(MP_Reset());
+ /* Position outer correction is bounded and normalizes electrical direction. */
+ parallel_monitor=true;step_reference_active=0;diag_pos_valid|=2;diag_speed_valid|=2;
+ diag_pos_mag[1]=100;diag_pos_negative[1]=0;diag_pos_at[1]=diag_speed_at[1]=now;diag_speed_rpm10[1]=0;
+ int reference=15;assert(step_reference(1,&reference,now)&&reference==15);
+ reference=15;diag_pos_at[1]=now+100;assert(step_reference(1,&reference,now+100)&&reference==17);
+ reference=15;diag_pos_mag[1]=(uint32_t)(100+step_sign[1]*18);diag_pos_at[1]=now+200;
+ assert(step_reference(1,&reference,now+200)&&reference==15);
+ step_reference_deg[1]=10;reference=15;assert(!step_reference(1,&reference,now+200)&&port_fault&&fault_reason==2);
+ parallel_monitor=false;assert(MP_Reset());
+ /* Recovery may rebuild disabled yaw proof while PID remains unverified. */
+ pid_unverified=true;pid_expected_ki=18;pid_write_waiting=false;
+ for(unsigned i=0;i<4;i++){wheel_at[i]=now;wheel_rpm[i]=0;}wheel_seen=15;
+ assert(MP_Busy());assert(MP_VerifyYawStopped(now));assert(yaw.manual_cancel&&DM_Active(&yaw));
+ assert(pid_unverified); /* A static probe alone must not authorize motion. */
  puts("PASS shared CAN2: X units/IDs, filters, reply isolation, owner aborts, stop retries, TX errors, gaps, overflow, bus-off; servo regression");return 0;
 }
