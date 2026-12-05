@@ -22,7 +22,7 @@ static void report_diagnostics(void){
   "UT,pf=%u,cf=%u,stop=%02X,z0=%u,z1=%u,sv=%02X,pv=%02X,s0=%d,s1=%d,st0=%lu,st1=%lu,"
   "pm0=%lu,pn0=%u,pt0=%lu,pm1=%lu,pn1=%u,pt1=%lu,"
   "ys=%u,yf=%u,yv=%u,yp=%ld,yvel=%ld,yt=%ld,yrx=%lu,"
-  "yuv=%ld,ybus=%ld,yreg=%u,yraw=%lu,ypt=%lu,fr=%u,fa=%u,fs=%d,fc=%d,yfv=%ld,sm=%u,sc0=%d,sc1=%d,se0=%ld,se1=%ld,cr=%u,co=%u,cc=%u,ca=%lu,ct=%lu\r",
+  "yuv=%ld,ybus=%ld,yreg=%u,yraw=%lu,ypt=%lu,fr=%u,fa=%u,fs=%d,fc=%d,yfv=%ld,sm=%u,sc0=%d,sc1=%d,se0=%ld,se1=%ld,cr=%u,co=%u,cc=%u,ca=%lu,ct=%lu,iv=%u,ima=%u,it=%lu\r",
   (unsigned)d.port_fault,(unsigned)d.can2_fault,(unsigned)d.step_stopping,
   (unsigned)d.zero_samples[0],(unsigned)d.zero_samples[1],
   (unsigned)d.speed_valid,(unsigned)d.pos_valid,
@@ -33,7 +33,8 @@ static void report_diagnostics(void){
   (unsigned)d.yaw_state,(unsigned)d.yaw_fault,(unsigned)d.yaw_have_feedback,
   (long)d.yaw_position_mrad,(long)d.yaw_velocity_mrad_s,(long)d.yaw_torque_mnm,
   (unsigned long)d.yaw_last_rx,(long)d.yaw_supply_uv_mv,(long)d.yaw_supply_mv,
-  (unsigned)d.yaw_parameter_register,(unsigned long)d.yaw_parameter_bits,(unsigned long)d.yaw_parameter_at,d.fault_reason,d.fault_axis,d.fault_speed,d.fault_command,(long)d.yaw_fault_velocity_mrad_s,d.position_loop_mask,d.command_rpm10[0],d.command_rpm10[1],(long)d.position_error_mdeg[0],(long)d.position_error_mdeg[1],d.can_fault_code,d.can_fault_owner,d.can_fault_command,(unsigned long)d.can_fault_age,(unsigned long)d.can_fault_tick);
+  (unsigned)d.yaw_parameter_register,(unsigned long)d.yaw_parameter_bits,(unsigned long)d.yaw_parameter_at,d.fault_reason,d.fault_axis,d.fault_speed,d.fault_command,(long)d.yaw_fault_velocity_mrad_s,d.position_loop_mask,d.command_rpm10[0],d.command_rpm10[1],(long)d.position_error_mdeg[0],(long)d.position_error_mdeg[1],d.can_fault_code,d.can_fault_owner,d.can_fault_command,(unsigned long)d.can_fault_age,(unsigned long)d.can_fault_tick,
+  (unsigned)d.extension_current_valid,(unsigned)d.extension_current_ma,(unsigned long)d.extension_current_at);
  Uart1_Puts(out);
 }
 void Mechanism_Init(void){MP_Init();MR_Config c={0,150,2000,MP_Output,0};MR_Init(&state,c);PV_Init(&parallel,MP_Output,0);}

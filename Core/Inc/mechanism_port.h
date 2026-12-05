@@ -14,6 +14,9 @@ typedef struct {
  uint32_t pos_mag[2];         /* raw 0.1 deg magnitude (full 32-bit range) */
  uint8_t pos_negative[2];     /* 0x36 sign flag, magnitude kept separately */
  uint32_t speed_at[2],pos_at[2]; /* accepted-reply timestamps */
+ bool extension_current_valid;
+ uint16_t extension_current_ma;
+ uint32_t extension_current_at;
  uint8_t yaw_state,yaw_fault,yaw_have_feedback;
  int32_t yaw_position_mrad,yaw_velocity_mrad_s,yaw_torque_mnm,yaw_fault_velocity_mrad_s;
  uint32_t yaw_last_rx;

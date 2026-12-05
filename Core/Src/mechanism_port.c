@@ -38,6 +38,9 @@ static bool yaw_probe_seen;static uint32_t yaw_probe_at,yaw_probe_tx;
 static bool yaw_probe_waiting;
 static bool status_waiting[2],speed_waiting[2],status_sent[2],speed_sent[2];
 static bool pos_waiting[2],pos_sent[2];
+static bool current_waiting,current_sent,current_seen;
+static uint32_t current_request,current_at;
+static uint16_t current_ma;
 static uint32_t status_request[2],speed_request[2],pos_request[2];
 static uint8_t diag_speed_valid,diag_pos_valid;
 static int16_t diag_speed_rpm10[2];
@@ -74,6 +77,8 @@ static bool step_configured(unsigned i){
 }
 static bool yaw_configured(void){return (RC_YAW_24V_WIRING_AND_ENVELOPE_VERIFIED && limits_valid(MR_YAW))||manual_without_external_limits(MR_YAW);}
 static void diag_invalidate(void){
+ current_seen=current_waiting=current_sent=false;
+ current_request=current_at=current_ma=0;
  diag_speed_valid=diag_pos_valid=0;
  memset(diag_speed_rpm10,0,sizeof diag_speed_rpm10);
  memset(diag_speed_at,0,sizeof diag_speed_at);
@@ -101,6 +106,7 @@ static void collect_tx_completions(void){
     if(pending_command[i]==0x3c)status_sent[a]=true;
     if(pending_command[i]==0x35)speed_sent[a]=true;
     if(pending_command[i]==0x36)pos_sent[a]=true;
+    if(a==1 && pending_command[i]==0x27 && current_waiting)current_sent=true;
     if((pending_command[i]==0x21||pending_command[i]==0x42)&&pid_axis==a+1u)pid_sent=true;
     if(pending_command[i]==0x4a&&pid_write_waiting&&a==1u&&pid_write_tx<3)pid_write_tx++;
    }
@@ -117,6 +123,7 @@ static void abort_owner(uint8_t owner){
    if(pending_command[i]==0x3c){status_waiting[a]=false;status_sent[a]=false;}
    if(pending_command[i]==0x35){speed_waiting[a]=false;speed_sent[a]=false;}
    if(pending_command[i]==0x36){pos_waiting[a]=false;pos_sent[a]=false;}
+   if(a==1 && pending_command[i]==0x27)current_waiting=current_sent=false;
   }
  }
  if(mask){
@@ -158,11 +165,16 @@ static bool step_query(unsigned i,uint8_t command,uint32_t now){
  bool *waiting;uint32_t *requested;
  if(command==0x3c){waiting=&status_waiting[i];requested=&status_request[i];}
  else if(command==0x36){waiting=&pos_waiting[i];requested=&pos_request[i];}
- else {waiting=&speed_waiting[i];requested=&speed_request[i];}
+ else if(command==0x35){waiting=&speed_waiting[i];requested=&speed_request[i];}
+ else if(command==0x27 && i==1){waiting=&current_waiting;requested=&current_request;}
+ else return false;
  if(*waiting&&(uint32_t)(now-*requested)<100u)return false;
  CanFrame_t f={.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=2,.data={command,0x6b}};
  if(!can2_send(&f,step_id[i],false))return false;
- if(command==0x3c)status_sent[i]=false;else if(command==0x36)pos_sent[i]=false;else speed_sent[i]=false;
+ if(command==0x3c)status_sent[i]=false;
+ else if(command==0x36)pos_sent[i]=false;
+ else if(command==0x27)current_sent=false;
+ else speed_sent[i]=false;
  *waiting=true;*requested=now;return true;
 }
 static bool init_can2(void){
@@ -389,6 +401,13 @@ static void pid_receive(const CanFrame_t *f,uint32_t now){
 static void step_receive(const CanFrame_t *f,uint32_t now){
  if(!f->ext||f->rtr||(f->id&255u)||!f->dlc||f->dlc>8||f->data[f->dlc-1]!=0x6b)return;
  for(unsigned i=0;i<2;i++)if(step_addressed(i)&&f->id==((uint32_t)step_id[i]<<8)){
+  if(i==1 && f->data[0]==0x27 && f->dlc==4 && current_waiting && current_sent &&
+     (uint32_t)(now-current_request)<100u){
+   current_ma=(uint16_t)((uint16_t)f->data[1]<<8 | f->data[2]);
+   current_at=now;
+   current_seen=true;
+   current_waiting=false;
+  }
   /* Manual pp40/43: 02 accepted; 12/22 inhibited at zero/limit; E2/EE rejected.
    * Fail closed on any non-02 F6/FE response, never treat it as stop proof. */
   if(f->dlc==3&&(f->data[0]==0xf6||f->data[0]==0xfe||f->data[0]==0xf3)&&
@@ -562,9 +581,11 @@ void MP_Service(uint32_t now){
     if(yaw_send(0,&stopped))yaw_probe_tx=now;
    }else if(yaw_send(0,&read)){yaw_probe_tx=now;yaw_probe_waiting=true;}
   }else{
-   unsigned slot=(query_slot++)%(monitor?6u:2u);
-   unsigned axis=slot<2?slot:(slot-2)/2;
-   uint8_t code=slot<2?0x3c:((slot&1u)?0x36:0x35);
+   bool sample_current=parallel_monitor && !step_stopping && !step_enabling;
+   unsigned slots=sample_current?7u:(monitor?6u:2u);
+   unsigned slot=(query_slot++)%slots;
+   unsigned axis=slot==6?1u:(slot<2?slot:(slot-2)/2);
+   uint8_t code=slot==6?0x27:(slot<2?0x3c:((slot&1u)?0x36:0x35));
    if(step_addressed(axis))(void)step_query(axis,code,now);
   }
  }
@@ -582,6 +603,9 @@ void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
  d->step_stopping=step_stopping;
  d->zero_samples[0]=zero_samples[0];d->zero_samples[1]=zero_samples[1];
  d->speed_valid=diag_speed_valid;d->pos_valid=diag_pos_valid;
+ d->extension_current_valid=current_seen && (uint32_t)(now-current_at)<300u;
+ d->extension_current_ma=current_ma;
+ d->extension_current_at=current_at;
  for(unsigned i=0;i<2;i++){
   d->command_rpm10[i]=step_command_rpm10[i];d->position_error_mdeg[i]=(int32_t)(step_reference_error[i]*1000);
   d->speed_rpm10[i]=diag_speed_rpm10[i];
@@ -605,8 +629,9 @@ void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
  /* One extra read-only query per call, rotating 0x35/0x36 per axis at >=25 ms.
   * Boot emits none; every query still leaves one mailbox free for motion/stop. */
  if(can2_ready&&!can2_fault&&!parallel_monitor&&!step_prepared&&!step_stopping&&!step_enabling&&!pid_waiting&&!pid_write_waiting&&(int32_t)(pid_proof_until-now)<=0&&(!have_diag_query||(uint32_t)(now-diag_query_at)>=25u)){
-  unsigned slot=diag_query_slot++%4u;
-  unsigned axis=slot>>1u;uint8_t command=(slot&1u)?0x36:0x35;
+  unsigned slot=diag_query_slot++%5u;
+  unsigned axis=slot==4?1u:slot>>1u;
+  uint8_t command=slot==4?0x27:((slot&1u)?0x36:0x35);
   if(step_addressed(axis))(void)step_query(axis,command,now);
   diag_query_at=now;have_diag_query=true;
  }

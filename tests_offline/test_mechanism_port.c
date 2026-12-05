@@ -453,6 +453,35 @@ int main(void){
   CanFrame_t wrong={.ext=1,.id=((uint32_t)step_id[1]<<8)|1u,.dlc=8,.data={0x42}};
   pid_receive(&wrong,now+1);assert(!MP_GetConfig(&a,copied,&at));
  }
+ /* ID6 phase-current telemetry requires its own fresh completed request. */
+ {
+  finish_all_tx();
+  CanFrame_t current={.ext=1,.id=(uint32_t)step_id[1]<<8,.dlc=4,.data={0x27,0x01,0xf4,0x6b}};
+  MP_Diagnostics d;
+  assert(step_query(1,0x27,now));
+  step_receive(&current,now);
+  MP_GetDiagnostics(&d,now);
+  assert(!d.extension_current_valid);
+  finish_all_tx();
+  current.id=(uint32_t)step_id[0]<<8;
+  step_receive(&current,now+1);
+  current.id=(uint32_t)step_id[1]<<8;
+  current.data[3]=0;
+  step_receive(&current,now+1);
+  MP_GetDiagnostics(&d,now+1);
+  assert(!d.extension_current_valid);
+  current.data[3]=0x6b;
+  step_receive(&current,now+2);
+  current.data[2]=0;
+  step_receive(&current,now+3);
+  MP_GetDiagnostics(&d,now+3);
+  assert(d.extension_current_valid && d.extension_current_ma==500 && d.extension_current_at==now+2);
+  assert(step_query(1,0x27,now+3));
+  finish_all_tx();
+  step_receive(&current,now+103);
+  MP_GetDiagnostics(&d,now+302);
+  assert(!d.extension_current_valid && d.extension_current_at==now+2);
+ }
  /* A real overspeed sample must trigger MCU-side stop, independent of PC. */
  prepare_axis(1);MP_SetParallelMonitor(true);assert(MP_Output(0,MR_EXTEND,150));
  speed_waiting[1]=speed_sent[1]=true;speed_request[1]=now;
