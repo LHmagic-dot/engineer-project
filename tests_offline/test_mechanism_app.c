@@ -25,6 +25,8 @@ bool MP_VerifyYawStopped(uint32_t now){(void)now;return false;}
 bool MP_SetExtendKi(uint8_t ki,uint32_t now){(void)ki;(void)now;return false;}
 unsigned MP_GetPidReject(void){return 0;}
 bool MP_GetPidWriteAck(void){return false;}
+bool MP_QueryMotorInfo(unsigned a,unsigned c,uint32_t now){(void)a;(void)c;(void)now;return false;}
+bool MP_GetMotorInfo(unsigned *a,unsigned *c,uint8_t bytes[5],uint32_t *at){*a=*c=0;*at=0;memset(bytes,0,5);return false;}
 bool MP_QueryConfig(unsigned a,uint32_t now){(void)a;(void)now;return false;}
 bool MP_GetConfig(unsigned *a,uint8_t bytes[35],uint32_t *at){*a=0;*at=0;memset(bytes,0,35);return false;}
 bool MP_QueryPid(unsigned axis,uint32_t now){(void)axis;(void)now;return false;}

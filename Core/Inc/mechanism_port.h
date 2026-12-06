@@ -37,6 +37,8 @@ bool MP_VerifyYawStopped(uint32_t now);
 bool MP_SetExtendKi(uint8_t ki,uint32_t now);
 unsigned MP_GetPidReject(void);
 bool MP_GetPidWriteAck(void);
+bool MP_QueryMotorInfo(unsigned axis,unsigned opcode,uint32_t now);
+bool MP_GetMotorInfo(unsigned *axis,unsigned *opcode,uint8_t bytes[5],uint32_t *at);
 bool MP_QueryConfig(unsigned axis,uint32_t now);
 bool MP_GetConfig(unsigned *axis,uint8_t bytes[35],uint32_t *at);
 bool MP_QueryPid(unsigned axis,uint32_t now);

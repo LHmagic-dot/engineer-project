@@ -66,6 +66,12 @@ bool Mechanism_Command(const char *s,unsigned n){
  uint32_t now=HAL_GetTick();bool ok=false;
  Mechanism_Service();
  /* UT is a read-only diagnostic view: distinct prefix, no state or motion change. */
+ if(n==3&&s[1]=='I'&&s[2]=='?'){
+  unsigned axis,opcode;uint8_t bytes[5];uint32_t at;char out[120];
+  bool valid=MP_GetMotorInfo(&axis,&opcode,bytes,&at);
+  (void)snprintf(out,sizeof out,"UI,axis=%u,opcode=%u,valid=%u,at=%lu,hex=%02X%02X%02X%02X%02X\r",axis,opcode,valid,(unsigned long)at,bytes[0],bytes[1],bytes[2],bytes[3],bytes[4]);
+  Uart1_Puts(out);return true;
+ }
  if(n==3&&s[1]=='C'&&s[2]=='?'){
   unsigned axis;uint32_t at;uint8_t bytes[35];bool valid=MP_GetConfig(&axis,bytes,&at);char out[250],raw[71];
   static const char h[]="0123456789ABCDEF";for(unsigned j=0;j<35;j++){raw[2*j]=h[bytes[j]>>4];raw[2*j+1]=h[bytes[j]&15];}raw[70]=0;
@@ -101,6 +107,10 @@ bool Mechanism_Command(const char *s,unsigned n){
  }
  else if(n==2&&s[1]=='S'){Mechanism_Stop();ok=true;}
  else if(n==2&&s[1]=='R')ok=!wheel_stop_pending&&MP_ChassisStill(now)&&MP_Reset()&&MR_Reset(&state)&&PV_Reset(&parallel);
+ else if(n==5&&s[1]=='I'&&(s[4]=='1'||s[4]=='2')){
+  uint32_t opcode;
+  ok=hex(s+2,2,&opcode)&&!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryMotorInfo((unsigned)(s[4]-'0'),opcode,now);
+ }
  else if(n==3&&s[1]=='C'&&(s[2]=='1'||s[2]=='2'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryConfig((unsigned)(s[2]-'0'),now);
  else if(n==3&&s[1]=='Q'&&s[2]=='0')ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_VerifyYawStopped(now);
  else if(n==4&&s[1]=='Q'&&s[2]=='2'&&(s[3]=='H'||s[3]=='B'||s[3]=='P'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_SetExtendKi(s[3]=='P'?126:(s[3]=='H'?18:36),now);

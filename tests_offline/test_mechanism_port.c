@@ -406,13 +406,16 @@ int main(void){
  /* Read-only X PID fragments: strict address, sequence, deadline and checksum. */
  finish_all_tx();wheel_seen=15;
  for(unsigned i=0;i<4;i++){wheel_rpm[i]=0;wheel_at[i]=now;}
- assert(MP_QueryPid(1,now));finish_all_tx();assert(pid_sent);
+ assert(MP_QueryPid(1,now));
+ assert(MP_Busy());assert(!MP_VerifyYawStopped(now));
+ finish_all_tx();assert(pid_sent);
  uint8_t raw[17]={0,1,0xee,0xb0,0,1,0xee,0xb0,0,0,0x31,0x38,0,0,0,18,0x6b};
  for(unsigned packet=0;packet<3;packet++){
   CanFrame_t frame={.ext=1,.id=((uint32_t)step_id[0]<<8)|packet,.dlc=packet<2?8:4,.data={0x21}};
   memcpy(frame.data+1,raw+7*packet,frame.dlc-1);pid_receive(&frame,now+1u);
  }
  unsigned pa;uint32_t values[4],pat;assert(MP_GetPid(&pa,values,&pat));
+ assert(!MP_Busy());
  assert(pa==1&&values[0]==126640&&values[1]==126640&&values[2]==12600&&values[3]==18);
  assert(!MP_QueryPid(0,now)&&!MP_QueryPid(3,now));
  /* RAM-only X28 preset preserves all fields except Ki, rejects stale/nonzero speed. */
@@ -482,6 +485,22 @@ int main(void){
   MP_GetDiagnostics(&d,now+302);
   assert(!d.extension_current_valid && d.extension_current_at==now+2);
  }
+ /* Read-only motor identity and winding query must match TX and deadline. */
+ {
+  finish_all_tx();for(unsigned j=0;j<4;j++)wheel_at[j]=now;
+  assert(!MP_QueryMotorInfo(2,0x4a,now));
+  assert(MP_QueryMotorInfo(2,0x20,now));
+  CanFrame_t f={.id=(uint32_t)step_id[1]<<8,.ext=1,.dlc=6,.data={0x20,0x12,0x34,0x05,0x67,0x6b}};
+  unsigned axis,opcode;uint8_t bytes[5];uint32_t stamp;
+  pid_receive(&f,now);assert(!MP_GetMotorInfo(&axis,&opcode,bytes,&stamp));
+  finish_all_tx();pid_receive(&f,now+1);
+  assert(MP_GetMotorInfo(&axis,&opcode,bytes,&stamp)&&axis==2&&opcode==0x20&&bytes[0]==0x12&&stamp==now+1);
+  assert(MP_QueryMotorInfo(2,0x31,now));finish_all_tx();
+  pid_receive(&f,now+2);assert(!MP_GetMotorInfo(&axis,&opcode,bytes,&stamp));
+  f.data[0]=0x31;f.dlc=4;f.data[3]=0x6b;
+  pid_receive(&f,now+500);assert(!MP_GetMotorInfo(&axis,&opcode,bytes,&stamp));
+  pid_waiting=false;
+ }
  /* A real overspeed sample must trigger MCU-side stop, independent of PC. */
  prepare_axis(1);MP_SetParallelMonitor(true);assert(MP_Output(0,MR_EXTEND,150));
  speed_waiting[1]=speed_sent[1]=true;speed_request[1]=now;
@@ -495,6 +514,24 @@ int main(void){
  reference=15;diag_pos_at[1]=now+100;assert(step_reference(1,&reference,now+100)&&reference==17);
  reference=15;diag_pos_mag[1]=(uint32_t)(100+step_sign[1]*18);diag_pos_at[1]=now+200;
  assert(step_reference(1,&reference,now+200)&&reference==15);
+ /* A velocity measured before the current position must not be projected
+    across the newer position sample as if it described the intervening motion. */
+ {
+  uint32_t base=UINT32_MAX-150u;
+  for(unsigned variant=0;variant<2;variant++){
+   step_reference_active=0;
+   diag_pos_mag[1]=100;diag_pos_negative[1]=0;
+   diag_pos_at[1]=diag_speed_at[1]=base;diag_speed_rpm10[1]=0;
+   reference=15;assert(step_reference(1,&reference,base));
+   diag_pos_mag[1]=(uint32_t)(100+step_sign[1]*9);
+   diag_pos_at[1]=base+100u;diag_speed_at[1]=base+50u;
+   diag_speed_rpm10[1]=variant?(int16_t)(50*step_sign[1]):0;
+   reference=15;
+   assert(step_reference(1,&reference,base+200u));
+   assert(reference==17 && fabsf(step_reference_error[1]-.9f)<.001f);
+  }
+ }
+ diag_pos_at[1]=now+200;diag_speed_at[1]=now+200;diag_speed_rpm10[1]=0;
  step_reference_deg[1]=10;reference=15;assert(!step_reference(1,&reference,now+200)&&port_fault&&fault_reason==2);
  parallel_monitor=false;assert(MP_Reset());
  /* Recovery may rebuild disabled yaw proof while PID remains unverified. */
