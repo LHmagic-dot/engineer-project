@@ -24,6 +24,14 @@ typedef struct {
  uint8_t yaw_parameter_register;
  uint32_t yaw_parameter_bits,yaw_parameter_at;
 } MP_Diagnostics;
+/* Temporary one-shot unloaded service, removed after the calibration session. */
+typedef struct {
+ uint8_t state,active,tx_complete,ack,health_flags,zero_samples;
+ int16_t speed_rpm10;
+ uint32_t elapsed_ms,quiet_ms,health_at,speed_at;
+} MP_CalibrationStatus;
+bool MP_StartCalibration(uint32_t now);
+void MP_GetCalibration(MP_CalibrationStatus *status,uint32_t now);
 void MP_Init(void);
 void MP_Service(uint32_t now);
 void MP_OnCan(const CanFrame_t *frame,uint32_t now);
@@ -39,6 +47,8 @@ unsigned MP_GetPidReject(void);
 bool MP_GetPidWriteAck(void);
 bool MP_QueryMotorInfo(unsigned axis,unsigned opcode,uint32_t now);
 bool MP_GetMotorInfo(unsigned *axis,unsigned *opcode,uint8_t bytes[5],uint32_t *at);
+bool MP_QuerySystem(unsigned axis,uint32_t now);
+bool MP_GetSystem(unsigned *axis,uint8_t bytes[35],uint32_t *at);
 bool MP_QueryConfig(unsigned axis,uint32_t now);
 bool MP_GetConfig(unsigned *axis,uint8_t bytes[35],uint32_t *at);
 bool MP_QueryPid(unsigned axis,uint32_t now);

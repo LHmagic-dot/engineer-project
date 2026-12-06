@@ -66,15 +66,25 @@ bool Mechanism_Command(const char *s,unsigned n){
  uint32_t now=HAL_GetTick();bool ok=false;
  Mechanism_Service();
  /* UT is a read-only diagnostic view: distinct prefix, no state or motion change. */
+ if(n==3&&s[1]=='Z'&&s[2]=='?'){
+  MP_CalibrationStatus d;MP_GetCalibration(&d,now);char out[220];
+  (void)snprintf(out,sizeof out,"UZ,state=%u,active=%u,tx=%u,ack=%u,elapsed=%lu,quiet=%lu,health=%u,zero=%u,speed=%d,health_at=%lu,speed_at=%lu\r",
+   d.state,d.active,d.tx_complete,d.ack,(unsigned long)d.elapsed_ms,(unsigned long)d.quiet_ms,d.health_flags,d.zero_samples,d.speed_rpm10,(unsigned long)d.health_at,(unsigned long)d.speed_at);
+  Uart1_Puts(out);return true;
+ }
  if(n==3&&s[1]=='I'&&s[2]=='?'){
   unsigned axis,opcode;uint8_t bytes[5];uint32_t at;char out[120];
   bool valid=MP_GetMotorInfo(&axis,&opcode,bytes,&at);
   (void)snprintf(out,sizeof out,"UI,axis=%u,opcode=%u,valid=%u,at=%lu,hex=%02X%02X%02X%02X%02X\r",axis,opcode,valid,(unsigned long)at,bytes[0],bytes[1],bytes[2],bytes[3],bytes[4]);
   Uart1_Puts(out);return true;
  }
- if(n==3&&s[1]=='C'&&s[2]=='?'){
-  unsigned axis;uint32_t at;uint8_t bytes[35];bool valid=MP_GetConfig(&axis,bytes,&at);char out[250],raw[71];
+ if(n==3&&(s[1]=='C'||s[1]=='D')&&s[2]=='?'){
+  unsigned axis;uint32_t at;uint8_t bytes[35];bool valid=s[1]=='D'?MP_GetSystem(&axis,bytes,&at):MP_GetConfig(&axis,bytes,&at);char out[250],raw[71];
   static const char h[]="0123456789ABCDEF";for(unsigned j=0;j<35;j++){raw[2*j]=h[bytes[j]>>4];raw[2*j+1]=h[bytes[j]&15];}raw[70]=0;
+  if(s[1]=='D'){
+   (void)snprintf(out,sizeof out,"UD,axis=%u,valid=%u,at=%lu,hex=%s\r",axis,valid,(unsigned long)at,raw);
+   Uart1_Puts(out);return true;
+  }
   (void)snprintf(out,sizeof out,"UC,axis=%u,valid=%u,mode=%u,ustep=%u,interp=%u,open_ma=%u,max_ma=%u,max_rpm=%u,bw=%u,response=%u,at=%lu,hex=%s\r",axis,valid,bytes[3],bytes[8],bytes[9],(bytes[12]<<8)|bytes[13],(bytes[14]<<8)|bytes[15],(bytes[16]<<8)|bytes[17],(bytes[18]<<8)|bytes[19],bytes[23],(unsigned long)at,raw);Uart1_Puts(out);return true;
  }
  if(n==3&&s[1]=='Q'&&s[2]=='?'){
@@ -111,9 +121,11 @@ bool Mechanism_Command(const char *s,unsigned n){
   uint32_t opcode;
   ok=hex(s+2,2,&opcode)&&!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryMotorInfo((unsigned)(s[4]-'0'),opcode,now);
  }
+ else if(n==3&&s[1]=='Z'&&s[2]=='2')ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_StartCalibration(now);
+ else if(n==3&&s[1]=='D'&&(s[2]=='1'||s[2]=='2'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QuerySystem((unsigned)(s[2]-'0'),now);
  else if(n==3&&s[1]=='C'&&(s[2]=='1'||s[2]=='2'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryConfig((unsigned)(s[2]-'0'),now);
  else if(n==3&&s[1]=='Q'&&s[2]=='0')ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_VerifyYawStopped(now);
- else if(n==4&&s[1]=='Q'&&s[2]=='2'&&(s[3]=='H'||s[3]=='B'||s[3]=='P'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_SetExtendKi(s[3]=='P'?126:(s[3]=='H'?18:36),now);
+ else if(n==4&&s[1]=='Q'&&s[2]=='2'&&(s[3]=='H'||s[3]=='B'||s[3]=='P'||s[3]=='F'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_SetExtendKi(s[3]=='F'?127:(s[3]=='P'?126:(s[3]=='H'?18:36)),now);
  else if(n==3&&s[1]=='Q'&&(s[2]=='1'||s[2]=='2'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryPid((unsigned)(s[2]-'0'),now);
  else if(n==3&&s[1]=='E'&&(s[2]=='1'||s[2]=='2')){
   ok=!parallel.armed&&!state.armed&&!state.fault&&!wheel_stop_pending&&MP_ChassisStill(now)&&

@@ -18,12 +18,16 @@ static uint16_t wheel_rpm[4];
 static uint8_t step_moving,step_stopping,servo_started;
 static uint32_t step_run_at[2];
 static bool parallel_monitor;
+static bool calibration_active,calibration_tx_complete,calibration_aborting,calibration_quiet;
+static uint8_t calibration_state,calibration_ack;
+static uint32_t calibration_started,calibration_quiet_since;
 static uint8_t fault_reason,fault_axis;static int16_t fault_speed,fault_command;
 static int16_t step_command_rpm10[2];
 static uint8_t step_reference_active;static int64_t step_reference_origin[2];
 static float step_reference_deg[2],step_reference_error[2];static int16_t step_reference_velocity[2];static uint32_t step_reference_at[2];
 static uint8_t stationary_samples[2],pid_write_tx;static uint32_t stationary_at[2];
 static uint8_t pid_axis,pid_next,pid_size;static bool pid_waiting,pid_sent,pid_valid;
+static bool system_valid;static uint8_t system_axis,system_bytes[35];static uint32_t system_at;
 static bool info_valid;static uint8_t info_axis,info_opcode,info_bytes[5];static uint32_t info_at;
 static uint8_t pid_reject;static uint32_t pid_proof_until;
 static bool pid_unverified;static uint8_t pid_expected_ki;static uint32_t pid_expected_vkp;
@@ -108,6 +112,7 @@ static void collect_tx_completions(void){
     if(pending_command[i]==0x35)speed_sent[a]=true;
     if(pending_command[i]==0x36)pos_sent[a]=true;
     if(a==1 && pending_command[i]==0x27 && current_waiting)current_sent=true;
+    if(a==1 && pending_command[i]==6 && calibration_active)calibration_tx_complete=true;
     if(pid_waiting&&pending_command[i]==pid_opcode&&pid_axis==a+1u)pid_sent=true;
     if(pending_command[i]==0x4a&&pid_write_waiting&&a==1u&&pid_write_tx<3)pid_write_tx++;
    }
@@ -237,7 +242,7 @@ void MP_Limits(uint8_t *neg,uint8_t *pos){
  }
 }
 uint8_t MP_ReadyMask(uint32_t now){
- if(port_fault||can2_fault||pid_write_waiting||pid_unverified)return 0;
+ if(calibration_active||port_fault||can2_fault||pid_write_waiting||pid_unverified)return 0;
  bool bus_ok=can2_ready && !(mechanism_can2.Instance->ESR&(CAN_ESR_BOFF|CAN_ESR_EPVF));
  uint8_t mask=bus_ok && yaw_configured() && yaw.state!=DM_FAULT &&
   (DM_Active(&yaw)||(yaw_probe_seen&&(uint32_t)(now-yaw_probe_at)<500u)) ? 1u:0u;
@@ -331,15 +336,44 @@ void MP_OnCan(const CanFrame_t *f,uint32_t now){
  unsigned id=f->id>>8;
  if(id>=1&&id<=4&&f->dlc==5&&f->data[0]==0x35&&f->data[1]<=1){unsigned i=id-1;wheel_seen|=(uint8_t)(1u<<i);wheel_at[i]=now;wheel_rpm[i]=(uint16_t)((f->data[2]<<8)|f->data[3]);}
 }
+bool MP_StartCalibration(uint32_t now){
+ if(calibration_state||MP_Busy()||MP_Fault()||step_moving||servo_started||!MP_ChassisStill(now))return false;
+ if(diag_speed_valid!=3||diag_speed_rpm10[0]||diag_speed_rpm10[1]||
+    (uint32_t)(now-diag_speed_at[0])>=200u||(uint32_t)(now-diag_speed_at[1])>=200u||
+    stationary_samples[0]<2||stationary_samples[1]<2)return false;
+ if(!(step_seen&2u)||(uint32_t)(now-step_at[1])>=200u||
+    (step_health[1]&0x3fu)!=3u||(step_status[1]&0x0cu))return false;
+ if(yaw.state!=DM_DONE||!yaw.have_feedback||yaw.feedback.status||
+    fabsf(yaw.feedback.velocity)>=.05f||(uint32_t)(now-yaw.last_rx)>=300u)return false;
+ collect_tx_completions();
+ if(HAL_CAN_GetTxMailboxesFreeLevel(&mechanism_can2)!=3u)return false;
+ CanFrame_t frame={.id=(uint32_t)step_id[1]<<8,.ext=1,.dlc=3,.data={6,0x45,0x6b}};
+ if(!can2_send(&frame,step_id[1],false))return false;
+ calibration_state=1;calibration_active=true;calibration_started=now;
+ calibration_tx_complete=calibration_aborting=calibration_quiet=false;calibration_ack=0;
+ step_prepared=0;stationary_samples[1]=0;diag_speed_valid&=(uint8_t)~2u;
+ step_seen&=(uint8_t)~2u;status_waiting[1]=status_sent[1]=speed_waiting[1]=speed_sent[1]=false;
+ return true;
+}
+void MP_GetCalibration(MP_CalibrationStatus *d,uint32_t now){
+ if(!d)return;
+ memset(d,0,sizeof *d);
+ d->state=calibration_state;d->active=calibration_active;d->tx_complete=calibration_tx_complete;d->ack=calibration_ack;
+ d->health_flags=step_health[1];d->zero_samples=stationary_samples[1];d->speed_rpm10=diag_speed_rpm10[1];
+ d->health_at=step_at[1];d->speed_at=diag_speed_at[1];
+ d->elapsed_ms=calibration_state?now-calibration_started:0;
+ d->quiet_ms=calibration_quiet?now-calibration_quiet_since:0;
+}
 bool MP_VerifyYawStopped(uint32_t now){
- if(pid_waiting||pid_write_waiting||DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault()||!MP_ChassisStill(now))return false;
+ if(calibration_active||pid_waiting||pid_write_waiting||DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault()||!MP_ChassisStill(now))return false;
  if(!DM_ManualJog(&yaw,.0001f,now))return false;
  return DM_CancelManual(&yaw,now);
 }
 bool MP_SetExtendKi(uint8_t preset,uint32_t now){
- uint8_t ki=preset==126?36:preset;uint32_t vkp=preset==126?12600:9600;
+ uint8_t ki=preset==127?18:(preset==126?36:preset);
+ uint32_t vkp=(preset==126||preset==127)?12600:9600;
  pid_reject=1;
- if((ki!=18&&ki!=36)||pid_write_waiting||!pid_valid||pid_axis!=2||
+ if(calibration_active||(ki!=18&&ki!=36)||pid_write_waiting||!pid_valid||pid_axis!=2||
   pid_values[0]!=126640||pid_values[1]!=126640||(pid_values[2]!=9600&&pid_values[2]!=12600)||
   (pid_values[3]!=18&&pid_values[3]!=36))return false;
  pid_reject=2;if(DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault())return false;
@@ -366,12 +400,14 @@ bool MP_SetExtendKi(uint8_t preset,uint32_t now){
 unsigned MP_GetPidReject(void){return pid_reject;}
 bool MP_GetPidWriteAck(void){return pid_write_ack;}
 static bool query_settings(unsigned axis,uint32_t now,uint8_t opcode){
- if(axis<1||axis>2||pid_write_waiting||DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault()||!MP_ChassisStill(now))return false;
+ if(calibration_active||axis<1||axis>2||pid_write_waiting||DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault()||!MP_ChassisStill(now))return false;
  if(pid_waiting&&(uint32_t)(now-pid_requested)<500u)return false;
- CanFrame_t f={.id=(uint32_t)step_id[axis-1]<<8,.ext=1,.dlc=opcode==0x42?3:2,.data={opcode,0x6b,0x6b}};
+ CanFrame_t f={.id=(uint32_t)step_id[axis-1]<<8,.ext=1,.dlc=(opcode==0x42||opcode==0x43)?3:2,.data={opcode,0x6b,0x6b}};
  if(opcode==0x42)f.data[1]=0x6c;
+ if(opcode==0x43)f.data[1]=0x7a;
  if(!can2_send(&f,step_id[axis-1],false))return false;
  pid_opcode=opcode;info_valid=false;if(opcode==0x42)config_valid=false;
+ if(opcode==0x43)system_valid=false;
  pid_axis=(uint8_t)axis;pid_waiting=true;pid_sent=pid_valid=false;pid_next=pid_size=0;pid_requested=now;pid_proof_until=now+2000u;return true;
 }
 /* Manual pp67,69,72. Whitelisted single-frame read commands only. */
@@ -383,6 +419,11 @@ bool MP_GetMotorInfo(unsigned *axis,unsigned *opcode,uint8_t bytes[5],uint32_t *
  *axis=info_axis;*opcode=info_opcode;*at=info_at;memcpy(bytes,info_bytes,5);return info_valid;
 }
 bool MP_QueryPid(unsigned axis,uint32_t now){return query_settings(axis,now,0x21);}
+/* X manual pp95-96: raw/linear encoder and operating values, read-only. */
+bool MP_QuerySystem(unsigned axis,uint32_t now){return query_settings(axis,now,0x43);}
+bool MP_GetSystem(unsigned *axis,uint8_t bytes[35],uint32_t *at){
+ *axis=system_axis;*at=system_at;memcpy(bytes,system_bytes,35);return system_valid;
+}
 bool MP_QueryConfig(unsigned axis,uint32_t now){return query_settings(axis,now,0x42);}
 bool MP_GetConfig(unsigned *axis,uint8_t bytes[35],uint32_t *at){*axis=config_axis;*at=config_at;memcpy(bytes,config_bytes,35);return config_valid;}
 bool MP_GetPid(unsigned *axis,uint32_t values[4],uint32_t *at){
@@ -394,18 +435,24 @@ static void pid_receive(const CanFrame_t *f,uint32_t now){
  }
  if(!pid_waiting||!pid_sent||(uint32_t)(now-pid_requested)>=500u||!f->ext||f->rtr||
     f->id>>8!=step_id[pid_axis-1]||!f->dlc||f->data[0]!=pid_opcode)return;
- if(pid_opcode!=0x21&&pid_opcode!=0x42){
+ if(pid_opcode!=0x21&&pid_opcode!=0x42&&pid_opcode!=0x43){
   unsigned expected=(pid_opcode==0x1f||pid_opcode==0x20)?6u:4u;
   if((f->id&255u)||f->dlc!=expected||f->data[expected-1]!=0x6b)return;
   memset(info_bytes,0,5);memcpy(info_bytes,f->data+1,expected-1);
   info_axis=pid_axis;info_opcode=pid_opcode;info_at=now;info_valid=true;pid_waiting=false;return;
  }
  unsigned packet=f->id&255u;
- unsigned packets=pid_opcode==0x42?5:3;
- if(packet>=packets||packet!=pid_next||f->dlc!=(pid_opcode==0x42?8:(packet<2?8:4))){pid_waiting=false;return;}
+ unsigned packets=pid_opcode==0x21?3:5;
+ if(packet>=packets||packet!=pid_next||f->dlc!=(pid_opcode!=0x21?8:(packet<2?8:4))){pid_waiting=false;return;}
  memcpy(pid_bytes+pid_size,f->data+1,f->dlc-1);pid_size+=(uint8_t)(f->dlc-1);pid_next++;
  if(pid_next==packets){
   pid_waiting=false;
+  if(pid_opcode==0x43){
+   if(pid_size==35&&pid_bytes[0]==37&&pid_bytes[1]==12&&pid_bytes[34]==0x6b){
+    memcpy(system_bytes,pid_bytes,35);system_axis=pid_axis;system_at=now;system_valid=true;
+   }
+   return;
+  }
   if(pid_opcode==0x42){
    if(pid_size==35&&pid_bytes[0]==37&&pid_bytes[1]==24&&pid_bytes[34]==0x6b){memcpy(config_bytes,pid_bytes,35);config_axis=pid_axis;config_at=now;config_valid=true;}
    return;
@@ -418,6 +465,11 @@ static void pid_receive(const CanFrame_t *f,uint32_t now){
 static void step_receive(const CanFrame_t *f,uint32_t now){
  if(!f->ext||f->rtr||(f->id&255u)||!f->dlc||f->dlc>8||f->data[f->dlc-1]!=0x6b)return;
  for(unsigned i=0;i<2;i++)if(step_addressed(i)&&f->id==((uint32_t)step_id[i]<<8)){
+  if(i==1&&calibration_active&&calibration_tx_complete&&f->dlc==3&&f->data[0]==6){
+   calibration_ack=f->data[1];
+   if(calibration_ack==2){if(!calibration_aborting)calibration_state=2;}
+   else {calibration_state=4;port_fault=true;MP_StopAll();}
+  }
   if(i==1 && f->data[0]==0x27 && f->dlc==4 && current_waiting && current_sent &&
      (uint32_t)(now-current_request)<100u){
    current_ma=(uint16_t)((uint16_t)f->data[1]<<8 | f->data[2]);
@@ -467,11 +519,11 @@ uint8_t MP_StoppedMask(uint32_t now){
   (step_seen&(1u<<i))&&(uint32_t)(now-step_at[i])<300u)result|=(uint8_t)(1u<<(i+1));
  return result;
 }
-bool MP_Busy(void){return pid_unverified||pid_waiting||pid_write_waiting||DM_Active(&yaw)||step_stopping!=0||step_enabling!=0||servo_stopping!=0;}
+bool MP_Busy(void){return calibration_active||pid_unverified||pid_waiting||pid_write_waiting||DM_Active(&yaw)||step_stopping!=0||step_enabling!=0||servo_stopping!=0;}
 bool MP_Fault(void){return port_fault||can2_fault||yaw.state==DM_FAULT;}
 bool MP_Reset(void){
- if(pid_write_waiting)return false;
- pid_waiting=pid_sent=pid_valid=pid_write_ack=config_valid=info_valid=false;
+ if(calibration_active||pid_write_waiting)return false;
+ pid_waiting=pid_sent=pid_valid=pid_write_ack=config_valid=info_valid=system_valid=false;
  stationary_samples[0]=stationary_samples[1]=0;step_reference_active=0;
  step_prepared=0;
  if(step_moving||step_enabling||servo_stopping||DM_Active(&yaw))return false;
@@ -494,6 +546,11 @@ bool MP_Reset(void){
  return true;
 }
 void MP_StopAll(void){
+ if(calibration_active&&!calibration_aborting){
+  calibration_aborting=true;calibration_state=4;port_fault=true;
+  (void)MP_Output(0,MR_EXTEND,0);
+ }
+
  uint8_t preparing=step_enabling;
  step_enabling=step_enable_sent=0;
  uint32_t now=HAL_GetTick();
@@ -511,6 +568,25 @@ bool MP_EnableAxis(unsigned axis,uint32_t now){
  if(!MP_Output(0,axis,0))return false;
  step_enabling|=(uint8_t)(1u<<i);step_enable_sent&=(uint8_t)~(1u<<i);enable_started[i]=now;
  return true;
+}
+static void calibration_progress(uint32_t now){
+ if(!calibration_active)return;
+ bool thermal=(step_seen&2u)&&(uint32_t)(now-step_at[1])<300u&&(step_health[1]&0x30u);
+ if(!calibration_aborting&&((uint32_t)(now-calibration_started)>=120000u||thermal)){
+  calibration_state=4;port_fault=true;MP_StopAll();
+ }
+ bool parked=calibration_tx_complete&&(calibration_ack==2||calibration_aborting)&&!step_moving&&!step_stopping&&!step_enabling&&
+  (diag_speed_valid&2u)&&diag_speed_rpm10[1]==0&&stationary_samples[1]>=2&&
+  (uint32_t)(now-diag_speed_at[1])<200u&&(step_seen&2u)&&
+  (uint32_t)(now-step_at[1])<200u&&(step_health[1]&0x3fu)==3u&&!(step_status[1]&0x0cu);
+ if(!parked){calibration_quiet=false;return;}
+ if(!calibration_quiet){calibration_quiet=true;calibration_quiet_since=now;return;}
+ /* Admission ACK is not completion. Observe fresh healthy standstill for 5 s,
+    and a 30 s minimum service interval before releasing the maintenance lock. */
+ if((uint32_t)(now-calibration_started)>=30000u&&(uint32_t)(now-calibration_quiet_since)>=5000u){
+  calibration_active=false;
+  if(!calibration_aborting)calibration_state=3;
+ }
 }
 void MP_Service(uint32_t now){
  for(unsigned i=0;i<3;i++)if((servo_stopping&(1u<<i))&&(uint32_t)(now-servo_stop_at[i])>=100u){
@@ -562,6 +638,7 @@ void MP_Service(uint32_t now){
     (uint32_t)(now-diag_speed_at[i])>=300u||(uint32_t)(now-diag_pos_at[i])>=300u))port_fault=true;
  }
  if(port_fault){step_prepared=0;MP_StopAll();}
+ calibration_progress(now);
  DM_Poll(&yaw,now);
  for(unsigned i=0;i<2;i++)if(step_stopping&(1u<<i)){
   if((uint32_t)(now-stop_started[i])>=500u)port_fault=true;
@@ -586,7 +663,7 @@ void MP_Service(uint32_t now){
  }
  /* One reply-producing optional request per slot. PID fragments are isolated. */
  if(pid_waiting&&(uint32_t)(now-pid_requested)>=500u){pid_waiting=pid_sent=pid_valid=false;}
- bool monitor=parallel_monitor||step_prepared||step_stopping||step_enabling||(int32_t)(pid_proof_until-now)>0;
+ bool monitor=calibration_active||parallel_monitor||step_prepared||step_stopping||step_enabling||(int32_t)(pid_proof_until-now)>0;
  if(!can2_fault&&!pid_waiting&&!pid_write_waiting&&
     (!have_priority_tx||(uint32_t)(now-last_priority_tx)>=2u)&&
     (uint32_t)(now-last_query)>=(monitor?10u:25u)){
@@ -598,7 +675,7 @@ void MP_Service(uint32_t now){
     if(yaw_send(0,&stopped))yaw_probe_tx=now;
    }else if(yaw_send(0,&read)){yaw_probe_tx=now;yaw_probe_waiting=true;}
   }else{
-   bool sample_current=parallel_monitor && !step_stopping && !step_enabling;
+   bool sample_current=(parallel_monitor||calibration_active) && !step_stopping && !step_enabling;
    unsigned slots=sample_current?7u:(monitor?6u:2u);
    unsigned slot=(query_slot++)%slots;
    unsigned axis=slot==6?1u:(slot<2?slot:(slot-2)/2);
@@ -645,7 +722,7 @@ void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
  d->yaw_parameter_bits=yaw.parameter_bits;d->yaw_parameter_at=yaw.parameter_at;
  /* One extra read-only query per call, rotating 0x35/0x36 per axis at >=25 ms.
   * Boot emits none; every query still leaves one mailbox free for motion/stop. */
- if(can2_ready&&!can2_fault&&!parallel_monitor&&!step_prepared&&!step_stopping&&!step_enabling&&!pid_waiting&&!pid_write_waiting&&(int32_t)(pid_proof_until-now)<=0&&(!have_diag_query||(uint32_t)(now-diag_query_at)>=25u)){
+ if(can2_ready&&!can2_fault&&!calibration_active&&!parallel_monitor&&!step_prepared&&!step_stopping&&!step_enabling&&!pid_waiting&&!pid_write_waiting&&(int32_t)(pid_proof_until-now)<=0&&(!have_diag_query||(uint32_t)(now-diag_query_at)>=25u)){
   unsigned slot=diag_query_slot++%5u;
   unsigned axis=slot==4?1u:slot>>1u;
   uint8_t command=slot==4?0x27:((slot&1u)?0x36:0x35);

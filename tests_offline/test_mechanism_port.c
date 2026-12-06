@@ -424,23 +424,33 @@ int main(void){
  assert(!MP_SetExtendKi(18,now));diag_speed_rpm10[1]=0;
  for(unsigned i=0;i<4;i++)wheel_at[i]=now;
  stationary_samples[0]=stationary_samples[1]=2;yaw.have_feedback=true;yaw.feedback.status=0;yaw.feedback.velocity=0;yaw.last_rx=now;
- unsigned first=sends;assert(MP_SetExtendKi(18,now));assert(MP_Busy());assert(sends==first+3);
+ unsigned first=sends;assert(MP_SetExtendKi(127,now));assert(MP_Busy());assert(sends==first+3);
  uint8_t written[19];unsigned offset=0;
  for(unsigned k=0;k<3;k++){
   assert(sent_frames[first+k].id==(((uint32_t)step_id[1]<<8)|k)&&sent_frames[first+k].data[0]==0x4a);
   memcpy(written+offset,sent_frames[first+k].data+1,sent_frames[first+k].dlc-1);offset+=sent_frames[first+k].dlc-1;
  }
- assert(offset==19&&written[0]==0xc3&&written[1]==0&&written[17]==18&&written[18]==0x6b);
+ assert(offset==19&&written[0]==0xc3&&written[1]==0&&written[10]==0&&written[11]==0&&written[12]==0x31&&written[13]==0x38&&written[17]==18&&written[18]==0x6b);
  CanFrame_t ack={.ext=1,.id=(uint32_t)step_id[1]<<8,.dlc=3,.data={0x4a,2,0x6b}};
  pid_receive(&ack,now+1);assert(!MP_GetPidWriteAck()&&MP_Busy());finish_all_tx();pid_receive(&ack,now+2);assert(MP_GetPidWriteAck()&&MP_Busy()&&MP_ReadyMask(now)==0);finish_all_tx();
  assert(!MP_EnableAxis(1,now));assert(!MP_Output(0,MR_EXTEND,100));
  for(unsigned i=0;i<4;i++)wheel_at[i]=now;
- assert(MP_QueryPid(2,now));finish_all_tx();raw[10]=0x25;raw[11]=0x80;raw[15]=18;
+ assert(MP_QueryPid(2,now));finish_all_tx();raw[10]=0x31;raw[11]=0x38;raw[15]=18;
  for(unsigned packet=0;packet<3;packet++){
   CanFrame_t frame={.ext=1,.id=((uint32_t)step_id[1]<<8)|packet,.dlc=packet<2?8:4,.data={0x21}};
   memcpy(frame.data+1,raw+7*packet,frame.dlc-1);pid_receive(&frame,now+1u);
  }
  assert(!pid_unverified&&!MP_Busy());
+ /* Restore from the lower preset and require the original full readback. */
+ assert(MP_SetExtendKi(36,now));finish_all_tx();pid_receive(&ack,now+2);
+ assert(MP_Busy());
+ for(unsigned i=0;i<4;i++)wheel_at[i]=now;
+ assert(MP_QueryPid(2,now));finish_all_tx();raw[10]=0x25;raw[11]=0x80;raw[15]=36;
+ for(unsigned packet=0;packet<3;packet++){
+  CanFrame_t frame={.ext=1,.id=((uint32_t)step_id[1]<<8)|packet,.dlc=packet<2?8:4,.data={0x21}};
+  memcpy(frame.data+1,raw+7*packet,frame.dlc-1);pid_receive(&frame,now+3u);
+ }
+ assert(!MP_Busy()&&!pid_unverified&&pid_values[2]==9600&&pid_values[3]==36);
  /* Full X configuration is read-only and requires five complete fragments. */
  {
   finish_all_tx();for(unsigned i=0;i<4;i++)wheel_at[i]=now;
@@ -455,6 +465,23 @@ int main(void){
   assert(MP_QueryConfig(2,now));finish_all_tx();
   CanFrame_t wrong={.ext=1,.id=((uint32_t)step_id[1]<<8)|1u,.dlc=8,.data={0x42}};
   pid_receive(&wrong,now+1);assert(!MP_GetConfig(&a,copied,&at));
+ }
+ /* Factory system snapshot is complete only after five ordered fragments. */
+ {
+  finish_all_tx();for(unsigned j=0;j<4;j++)wheel_at[j]=now;
+  assert(MP_QuerySystem(2,now));assert(MP_Busy());finish_all_tx();
+  assert(last_frame.dlc==3 && last_frame.data[0]==0x43 && last_frame.data[1]==0x7a);
+  const uint8_t raw_system[35]={0x25,0x0c,0x5c,0x67,0,0,0,3,0x30,0xb5,0x43,0xeb,1,0,0,0x0e,0x10,0,0,0,0,0,0,0x0e,0x10,1,0,0,0,2,0,0x22,3,3,0x6b};
+  uint8_t bytes[35];unsigned axis;uint32_t stamp;
+  for(unsigned packet=0;packet<5;packet++){
+   CanFrame_t f={.ext=1,.id=((uint32_t)step_id[1]<<8)|packet,.dlc=8,.data={0x43}};
+   memcpy(f.data+1,raw_system+7*packet,7);pid_receive(&f,now+1);
+   assert(MP_GetSystem(&axis,bytes,&stamp)==(packet==4));
+  }
+  assert(!MP_Busy()&&axis==2&&stamp==now+1&&!memcmp(bytes,raw_system,35));
+  assert(MP_QuerySystem(2,now));finish_all_tx();
+  CanFrame_t wrong={.ext=1,.id=((uint32_t)step_id[1]<<8)|1u,.dlc=8,.data={0x43}};
+  pid_receive(&wrong,now+1);assert(!MP_GetSystem(&axis,bytes,&stamp));
  }
  /* ID6 phase-current telemetry requires its own fresh completed request. */
  {
@@ -534,6 +561,53 @@ int main(void){
  diag_pos_at[1]=now+200;diag_speed_at[1]=now+200;diag_speed_rpm10[1]=0;
  step_reference_deg[1]=10;reference=15;assert(!step_reference(1,&reference,now+200)&&port_fault&&fault_reason==2);
  parallel_monitor=false;assert(MP_Reset());
+ /* One-shot ID6 maintenance calibration is exclusive until fresh parked proof. */
+ {
+  finish_all_tx();wheel_seen=15;
+  for(unsigned j=0;j<4;j++){wheel_at[j]=now;wheel_rpm[j]=0;}
+  stationary_samples[0]=stationary_samples[1]=2;diag_speed_valid=3;
+  diag_speed_at[0]=diag_speed_at[1]=now;diag_speed_rpm10[0]=diag_speed_rpm10[1]=0;
+  step_seen=3;step_at[1]=now;step_health[1]=3;step_status[1]=1;
+  yaw.state=DM_DONE;yaw.have_feedback=true;yaw.feedback.status=0;yaw.feedback.velocity=0;yaw.last_rx=now;
+  assert(MP_StartCalibration(now));assert(MP_Busy()&&MP_ReadyMask(now)==0);
+  assert(!MP_StartCalibration(now)&&!MP_Reset()&&!MP_EnableAxis(1,now));
+  assert(!MP_QueryPid(2,now)&&!MP_VerifyYawStopped(now));
+  assert(last_frame.id==0x600&&last_frame.dlc==3&&last_frame.data[0]==6&&last_frame.data[1]==0x45&&last_frame.data[2]==0x6b);
+  MP_CalibrationStatus status;
+  CanFrame_t ack={.ext=1,.id=0x600,.dlc=3,.data={6,2,0x6b}};
+  step_receive(&ack,now);MP_GetCalibration(&status,now);assert(!status.ack&&!status.tx_complete);
+  finish_all_tx();step_receive(&ack,now+1);MP_GetCalibration(&status,now+1);
+  assert(status.ack==2&&status.tx_complete&&status.active);
+  now+=29999u;diag_speed_at[1]=step_at[1]=now;stationary_samples[1]=2;diag_speed_valid|=2;step_seen|=2;
+  calibration_progress(now);assert(MP_Busy());
+  now+=5000u;diag_speed_at[1]=step_at[1]=now;
+  calibration_progress(now);MP_GetCalibration(&status,now);
+  assert(!status.active&&status.state==3&&!MP_Busy());assert(!MP_StartCalibration(now));
+  /* Negative ACKs, including ones arriving after US, retain the full lock. */
+  for(unsigned late=0;late<2;late++){
+   calibration_active=true;calibration_state=2;calibration_tx_complete=true;
+   calibration_ack=2;calibration_aborting=calibration_quiet=false;calibration_started=now;
+   if(late)MP_StopAll();
+   ack.data[1]=0xe2;step_receive(&ack,now);finish_all_tx();
+   MP_GetCalibration(&status,now);
+   assert(status.state==4&&status.active&&port_fault&&!MP_Reset());
+   confirm_stopped(1);
+   now=calibration_started+29999u;step_seen|=2;diag_speed_valid|=2;
+   diag_speed_rpm10[1]=0;stationary_samples[1]=2;
+   step_health[1]=3;step_status[1]=1;diag_speed_at[1]=step_at[1]=now;
+   calibration_progress(now);assert(MP_Busy()&&!MP_Reset());
+   now+=5000u;diag_speed_at[1]=step_at[1]=now;
+   calibration_progress(now);MP_GetCalibration(&status,now);
+   assert(!status.active&&status.state==4&&port_fault);assert(MP_Reset());
+  }
+  /* A missing completion latches failure and retains the admission lock. */
+  calibration_active=true;calibration_state=1;calibration_ack=0;calibration_aborting=false;
+  calibration_started=now;calibration_quiet=false;diag_speed_valid=0;
+  now+=120000u;calibration_progress(now);MP_GetCalibration(&status,now);
+  assert(status.state==4&&status.active&&port_fault&&MP_Busy()&&(step_stopping&2u));
+  /* Native session teardown is simulated before returning to unrelated tests. */
+  calibration_active=false;finish_all_tx();confirm_stopped(1);assert(MP_Reset());
+ }
  /* Recovery may rebuild disabled yaw proof while PID remains unverified. */
  pid_unverified=true;pid_expected_ki=18;pid_write_waiting=false;
  for(unsigned i=0;i<4;i++){wheel_at[i]=now;wheel_rpm[i]=0;}wheel_seen=15;
