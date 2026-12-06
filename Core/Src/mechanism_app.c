@@ -66,6 +66,9 @@ bool Mechanism_Command(const char *s,unsigned n){
  uint32_t now=HAL_GetTick();bool ok=false;
  Mechanism_Service();
  /* UT is a read-only diagnostic view: distinct prefix, no state or motion change. */
+ if(n==3&&s[1]=='M'&&s[2]=='?'){
+  char out[40];(void)snprintf(out,sizeof out,"UM,state=%u\r",MP_GetModeWriteState());Uart1_Puts(out);return true;
+ }
  if(n==3&&s[1]=='Z'&&s[2]=='?'){
   MP_CalibrationStatus d;MP_GetCalibration(&d,now);char out[220];
   (void)snprintf(out,sizeof out,"UZ,state=%u,active=%u,tx=%u,ack=%u,elapsed=%lu,quiet=%lu,health=%u,zero=%u,speed=%d,health_at=%lu,speed_at=%lu\r",
@@ -75,7 +78,7 @@ bool Mechanism_Command(const char *s,unsigned n){
  if(n==3&&s[1]=='I'&&s[2]=='?'){
   unsigned axis,opcode;uint8_t bytes[5];uint32_t at;char out[120];
   bool valid=MP_GetMotorInfo(&axis,&opcode,bytes,&at);
-  (void)snprintf(out,sizeof out,"UI,axis=%u,opcode=%u,valid=%u,at=%lu,hex=%02X%02X%02X%02X%02X\r",axis,opcode,valid,(unsigned long)at,bytes[0],bytes[1],bytes[2],bytes[3],bytes[4]);
+  (void)snprintf(out,sizeof out,"UI,axis=%u,opcode=%u,valid=%u,size=%u,at=%lu,hex=%02X%02X%02X%02X%02X\r",axis,opcode,valid,MP_GetMotorInfoSize(),(unsigned long)at,bytes[0],bytes[1],bytes[2],bytes[3],bytes[4]);
   Uart1_Puts(out);return true;
  }
  if(n==3&&(s[1]=='C'||s[1]=='D')&&s[2]=='?'){
@@ -121,6 +124,7 @@ bool Mechanism_Command(const char *s,unsigned n){
   uint32_t opcode;
   ok=hex(s+2,2,&opcode)&&!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryMotorInfo((unsigned)(s[4]-'0'),opcode,now);
  }
+ else if(n==3&&(s[1]=='O'||s[1]=='F')&&s[2]=='2')ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_SetExtendMode(s[1]=='F',now);
  else if(n==3&&s[1]=='Z'&&s[2]=='2')ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_StartCalibration(now);
  else if(n==3&&s[1]=='D'&&(s[2]=='1'||s[2]=='2'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QuerySystem((unsigned)(s[2]-'0'),now);
  else if(n==3&&s[1]=='C'&&(s[2]=='1'||s[2]=='2'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryConfig((unsigned)(s[2]-'0'),now);

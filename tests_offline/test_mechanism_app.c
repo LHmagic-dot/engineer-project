@@ -22,6 +22,9 @@ bool MP_Output(void *p,unsigned a,int16_t e){(void)p;(void)a;output_effort=e;out
 bool MP_ChassisStill(uint32_t t){(void)t;return still;}
 bool MP_ChassisStoppedSince(uint32_t t,uint32_t since){return still&&(uint32_t)(t-since)>=100u;}
 bool MP_VerifyYawStopped(uint32_t now){(void)now;return false;}
+bool MP_SetExtendMode(bool c,uint32_t now){(void)c;(void)now;return false;}
+unsigned MP_GetModeWriteState(void){return 0;}
+unsigned MP_GetMotorInfoSize(void){return 0;}
 bool MP_SetExtendKi(uint8_t ki,uint32_t now){(void)ki;(void)now;return false;}
 unsigned MP_GetPidReject(void){return 0;}
 bool MP_GetPidWriteAck(void){return false;}

@@ -561,6 +561,41 @@ int main(void){
  diag_pos_at[1]=now+200;diag_speed_at[1]=now+200;diag_speed_rpm10[1]=0;
  step_reference_deg[1]=10;reference=15;assert(!step_reference(1,&reference,now+200)&&port_fault&&fault_reason==2);
  parallel_monitor=false;assert(MP_Reset());
+ /* Mode comparison is RAM-only, exclusive, ACK-gated and readback-gated. */
+ {
+  finish_all_tx();wheel_seen=15;
+  for(unsigned j=0;j<4;j++){wheel_at[j]=now;wheel_rpm[j]=0;}
+  stationary_samples[0]=stationary_samples[1]=2;diag_speed_valid=3;
+  diag_speed_at[0]=diag_speed_at[1]=now;diag_speed_rpm10[0]=diag_speed_rpm10[1]=0;
+  step_seen=3;step_at[1]=now;step_health[1]=3;step_status[1]=1;
+  yaw.state=DM_DONE;yaw.have_feedback=true;yaw.feedback.status=0;yaw.feedback.velocity=0;yaw.last_rx=now;
+  config_valid=true;config_axis=2;config_bytes[3]=1;
+  assert(MP_SetExtendMode(false,now));assert(MP_Busy()&&MP_ReadyMask(now)==0);
+  const uint8_t open_command[]={0x46,0x69,0,0,0x6b};
+  assert(last_frame.id==0x600&&last_frame.dlc==5&&!memcmp(last_frame.data,open_command,5));
+  CanFrame_t ack={.id=0x600,.ext=1,.dlc=3,.data={0x46,2,0x6b}};
+  step_receive(&ack,now);assert(MP_GetModeWriteState()==1);
+  finish_all_tx();step_receive(&ack,now+1);assert(MP_GetModeWriteState()==2&&MP_Busy());
+  assert(MP_QueryConfig(2,now));finish_all_tx();
+  uint8_t cfg[35]={0x25,0x18,0,0,1,3,2,0,16,1,0,0,2,0x58,0x0b,0xb8,0x0b,0xb8,5,0x78,5,9,0,1,0,1,0,8,8,0x98,7,0xd0,0,8,0x6b};
+  for(unsigned packet=0;packet<5;packet++){
+   CanFrame_t f={.id=0x600|packet,.ext=1,.dlc=8,.data={0x42}};
+   memcpy(f.data+1,cfg+7*packet,7);pid_receive(&f,now+2);
+  }
+  assert(!MP_Busy()&&MP_GetModeWriteState()==0&&config_bytes[3]==0);
+  assert(MP_SetExtendMode(true,now));finish_all_tx();step_receive(&ack,now+1);
+  assert(MP_Busy());assert(MP_QueryConfig(2,now));finish_all_tx();cfg[3]=1;
+  for(unsigned packet=0;packet<5;packet++){
+   CanFrame_t f={.id=0x600|packet,.ext=1,.dlc=8,.data={0x42}};
+   memcpy(f.data+1,cfg+7*packet,7);pid_receive(&f,now+2);
+  }
+  assert(!MP_Busy()&&MP_GetModeWriteState()==0&&config_bytes[3]==1);
+  assert(MP_QueryMotorInfo(2,0x1a,now));finish_all_tx();
+  CanFrame_t options={.id=0x600,.ext=1,.dlc=4,.data={0x1a,0,4,0x6b}};
+  pid_receive(&options,now+1);
+  unsigned axis,opcode;uint32_t at;uint8_t bytes[5];
+  assert(MP_GetMotorInfo(&axis,&opcode,bytes,&at)&&MP_GetMotorInfoSize()==3&&bytes[1]==4);
+ }
  /* One-shot ID6 maintenance calibration is exclusive until fresh parked proof. */
  {
   finish_all_tx();wheel_seen=15;
