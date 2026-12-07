@@ -17,6 +17,8 @@
 #define RC_EXTEND_X_CAN_CONFIRMED 1
 #define RC_LIFT_CAN_ID 5
 #define RC_EXTEND_CAN_ID 6
+/* Explicit preparation verifies RAM-only X open mode; main MCU tracks encoder position. */
+#define RC_EXTEND_HOST_TRACKING_ENABLED 1
 #define RC_LIFT_LIMITS_DIRECTION_AND_LOAD_VERIFIED 0
 #define RC_EXTEND_LIMITS_DIRECTION_AND_LOAD_VERIFIED 0
 /* Electrical direction pending manual verification, not inferred from CAD. */

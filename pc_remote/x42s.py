@@ -33,6 +33,11 @@ class SlcanBridge:
         self.telemetry = TelemetryStore()
         self.sensor_supported = False
         self.mechanism_status = None
+        self.mechanism_diagnostics = None
+        self.mechanism_config = None
+        self.mechanism_info = None
+        self.mechanism_mode = None
+        self.mechanism_rejection = None
         self._recorder = None
         self.recording_errors = 0
         self._running = True
@@ -102,7 +107,15 @@ class SlcanBridge:
             return
         if line.startswith('U,'):
             self.mechanism_status = (time.monotonic(),line)
+            if 'ok=0' in line.split(','):
+                self.mechanism_rejection = self.mechanism_status
             return
+        typed = {'UT,':'mechanism_diagnostics', 'UC,':'mechanism_config',
+                 'UI,':'mechanism_info', 'UM,':'mechanism_mode'}
+        name = typed.get(line[:3])
+        if name is not None:
+            setattr(self, name, (time.monotonic(), line))
+            # Also retain the existing command queue for synchronous bench tools.
         if line[:1] == "T" and len(line) >= 10:
             try:
                 ext_id = int(line[1:9], 16)

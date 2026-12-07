@@ -2,10 +2,15 @@
 #include "mechanism_remote.h"
 #include "board_CAN2_1M_X35_ID5_X28_ID6_DM4310_MANUAL_JOG.h"
 #include "actuator_frames.h"
+#include "x_step_tracker.h"
+#include "x_step_observer.h"
 #include "dm_j4310_yaw_guard.h"
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
+#ifndef RC_EXTEND_HOST_TRACKING_ENABLED
+#define RC_EXTEND_HOST_TRACKING_ENABLED 0
+#endif
 /* Sole CAN2 owner: standard DM frames and extended ZDT X frames share hardware. */
 static CAN_HandleTypeDef mechanism_can2;
 static DM_Controller yaw;
@@ -18,16 +23,17 @@ static uint16_t wheel_rpm[4];
 static uint8_t step_moving,step_stopping,servo_started;
 static uint32_t step_run_at[2];
 static bool parallel_monitor;
+static bool extend_open_verified,extend_x_verified;
 static bool calibration_active,calibration_tx_complete,calibration_aborting,calibration_quiet;
 static uint8_t calibration_state,calibration_ack;
 static uint32_t calibration_started,calibration_quiet_since;
 static uint8_t fault_reason,fault_axis;static int16_t fault_speed,fault_command;
 static int16_t step_command_rpm10[2];
-static uint8_t step_reference_active;static int64_t step_reference_origin[2];
-static float step_reference_deg[2],step_reference_error[2];static int16_t step_reference_velocity[2];static uint32_t step_reference_at[2];
+static uint8_t step_reference_active;static float step_reference_error[2];
+static XT_State extend_tracker;static XO_State extend_observer;
 static uint8_t stationary_samples[2],pid_write_tx;static uint32_t stationary_at[2];
 static uint8_t pid_axis,pid_next,pid_size;static bool pid_waiting,pid_sent,pid_valid;
-static bool mode_waiting,mode_sent,mode_unverified;static uint8_t mode_ack,mode_wanted;static uint32_t mode_at;
+static bool mode_waiting,mode_sent,mode_unverified;static uint8_t mode_ack,mode_opcode;static uint32_t mode_wanted,mode_at;
 static uint8_t info_size;
 static bool system_valid;static uint8_t system_axis,system_bytes[35];static uint32_t system_at;
 static bool info_valid;static uint8_t info_axis,info_opcode,info_bytes[5];static uint32_t info_at;
@@ -84,6 +90,7 @@ static bool step_configured(unsigned i){
 }
 static bool yaw_configured(void){return (RC_YAW_24V_WIRING_AND_ENVELOPE_VERIFIED && limits_valid(MR_YAW))||manual_without_external_limits(MR_YAW);}
 static void diag_invalidate(void){
+ XO_Reset(&extend_observer);
  current_seen=current_waiting=current_sent=false;
  current_request=current_at=current_ma=0;
  diag_speed_valid=diag_pos_valid=0;
@@ -115,7 +122,7 @@ static void collect_tx_completions(void){
     if(pending_command[i]==0x36)pos_sent[a]=true;
     if(a==1 && pending_command[i]==0x27 && current_waiting)current_sent=true;
     if(a==1 && pending_command[i]==6 && calibration_active)calibration_tx_complete=true;
-    if(a==1 && pending_command[i]==0x46 && mode_waiting)mode_sent=true;
+    if(a==1 && pending_command[i]==mode_opcode && mode_waiting)mode_sent=true;
     if(pid_waiting&&pending_command[i]==pid_opcode&&pid_axis==a+1u)pid_sent=true;
     if(pending_command[i]==0x4a&&pid_write_waiting&&a==1u&&pid_write_tx<3)pid_write_tx++;
    }
@@ -250,7 +257,10 @@ uint8_t MP_ReadyMask(uint32_t now){
  uint8_t mask=bus_ok && yaw_configured() && yaw.state!=DM_FAULT &&
   (DM_Active(&yaw)||(yaw_probe_seen&&(uint32_t)(now-yaw_probe_at)<500u)) ? 1u:0u;
  for(unsigned i=0;i<2;i++)if(bus_ok&&!(step_stopping&(1u<<i))&&!(step_enabling&(1u<<i))&&step_configured(i)&&(step_prepared&(1u<<i))&&(step_seen&(1u<<i))&&(uint32_t)(now-step_at[i])<300u &&
-   AF_ZdtHealthy(step_health[i],step_status[i]))mask|=(uint8_t)(1u<<(i+1));
+   AF_ZdtHealthy(step_health[i],step_status[i])&&
+   (i!=1||!RC_EXTEND_HOST_TRACKING_ENABLED||(extend_open_verified&&extend_x_verified&&
+    (diag_pos_valid&2u)&&(diag_speed_valid&2u)&&(uint32_t)(now-diag_pos_at[1])<300u&&
+    (uint32_t)(now-diag_speed_at[1])<300u)))mask|=(uint8_t)(1u<<(i+1));
  for(unsigned i=0;i<3;i++)if(pwm_ready&&servo_kind[i]==1&&neutral[i]>=1000&&neutral[i]<=2000&&limits_valid(i+3))mask|=(uint8_t)(1u<<(i+3));
  return mask;
 }
@@ -264,37 +274,29 @@ bool MP_ChassisStoppedSince(uint32_t now,uint32_t since){
  for(unsigned i=0;i<4;i++)if((uint32_t)(wheel_at[i]-since)>=0x80000000u)return false;
  return true;
 }
-/* Encoder position outer correction around the existing X velocity loop.
- * Only the extension uses it in parallel mode; no driver PID is overwritten. */
+/* X open-loop electrical drive, with main-controller encoder trajectory tracking. */
 static bool step_reference(unsigned i,int *rpm10,uint32_t now){
- if(!parallel_monitor||i!=1)return true;
- if(!(diag_pos_valid&(1u<<i))||(uint32_t)(now-diag_pos_at[i])>=300u){
-  if(step_reference_active&(1u<<i)){fault_reason=3;fault_axis=(uint8_t)(i+1);port_fault=true;return false;}
-  return true;
+ if(i!=1||(!parallel_monitor&&!RC_EXTEND_HOST_TRACKING_ENABLED))return true;
+ if(!(step_reference_active&2u))XT_Reset(&extend_tracker);
+ XT_Sample sample={
+  .position_valid=(diag_pos_valid&2u)!=0,.speed_valid=(diag_speed_valid&2u)!=0,
+  .position_negative=diag_pos_negative[1]!=0,.position_mag=diag_pos_mag[1],
+  .position_at=diag_pos_at[1],.speed_at=diag_pos_at[1],
+  .speed_rpm10=extend_observer.valid?extend_observer.rpm10:0
+ };
+ int16_t output=0;
+ XT_Result result=XT_Update(&extend_tracker,&sample,step_sign[1],(int16_t)*rpm10,
+                             RC_AXIS_SPEED_LIMIT_RPM10,now,&output);
+ step_reference_error[1]=extend_tracker.error_deg;
+ if(result!=XT_OK){
+  step_reference_active&=(uint8_t)~2u;
+  if(result!=XT_WAIT_FEEDBACK){
+   fault_reason=result==XT_TRACKING_ERROR?2:3;fault_axis=MR_EXTEND;
+   fault_speed=diag_speed_rpm10[1];fault_command=(int16_t)*rpm10;port_fault=true;
+  }
+  return false;
  }
- int64_t position=diag_pos_negative[i]?-(int64_t)diag_pos_mag[i]:(int64_t)diag_pos_mag[i];
- if(!(step_reference_active&(1u<<i))){
-  step_reference_active|=(uint8_t)(1u<<i);step_reference_origin[i]=position;step_reference_deg[i]=0;step_reference_at[i]=now;step_reference_velocity[i]=0;
- }
- step_reference_deg[i]+=(float)step_reference_velocity[i]*.0006f*(float)(uint32_t)(now-step_reference_at[i]);
- step_reference_at[i]=now;step_reference_velocity[i]=(int16_t)*rpm10;
- float measured=(float)(position-step_reference_origin[i])*.1f*(float)step_sign[i];
- /* Earlier speed replies cannot predict motion after a newer position reply. */
- if((diag_speed_valid&(1u<<i))&&(uint32_t)(now-diag_speed_at[i])<300u&&
-    (uint32_t)(diag_speed_at[i]-diag_pos_at[i])<0x80000000u)
-  measured+=(float)diag_speed_rpm10[i]*(float)step_sign[i]*.0006f*(float)(uint32_t)(now-diag_pos_at[i]);
- float error=step_reference_deg[i]-measured;step_reference_error[i]=error;
- if(fabsf(error)>6.0f){fault_reason=2;fault_axis=(uint8_t)(i+1);fault_speed=diag_speed_rpm10[i];fault_command=(int16_t)*rpm10;port_fault=true;return false;}
- int correction=(int)lroundf(fmaxf(-7,fminf(7,error*2)));
- int adjusted=*rpm10+correction;
- if(*rpm10>0&&adjusted<1)adjusted=1;
- if(*rpm10<0&&adjusted>-1)adjusted=-1;
- if(adjusted>(int)RC_AXIS_SPEED_LIMIT_RPM10)adjusted=RC_AXIS_SPEED_LIMIT_RPM10;
- if(adjusted<-(int)RC_AXIS_SPEED_LIMIT_RPM10)adjusted=-(int)RC_AXIS_SPEED_LIMIT_RPM10;
- *rpm10=adjusted;
- /* Rebase long jogs to keep the floating reference near zero. */
- if(fabsf(step_reference_deg[i])>360){step_reference_deg[i]-=(float)(position-step_reference_origin[i])*.1f*(float)step_sign[i];step_reference_origin[i]=position;}
- return true;
+ step_reference_active|=2u;*rpm10=output;return true;
 }
 bool MP_Output(void *context,unsigned axis,int16_t effort){
  (void)context;if(axis>=6)return false;
@@ -309,7 +311,7 @@ bool MP_Output(void *context,unsigned axis,int16_t effort){
  if(axis==MR_LIFT||axis==MR_EXTEND){
   unsigned i=axis-1;if(!step_configured(i))return effort==0;
   if(!effort){
-   step_reference_active&=(uint8_t)~(1u<<i);
+   step_reference_active&=(uint8_t)~(1u<<i);if(i==1)XT_Reset(&extend_tracker);
    if(!(step_stopping&(1u<<i))){step_stop_sent&=(uint8_t)~(1u<<i);stop_started[i]=now;zero_samples[i]=0;speed_waiting[i]=false;step_stopping|=(uint8_t)(1u<<i);}
    step_moving&=(uint8_t)~(1u<<i);
    if((step_stop_sent&(1u<<i))&&(uint32_t)(now-stop_retry[i])<50u)return true;
@@ -372,8 +374,7 @@ bool MP_VerifyYawStopped(uint32_t now){
  if(!DM_ManualJog(&yaw,.0001f,now))return false;
  return DM_CancelManual(&yaw,now);
 }
-/* Unloaded diagnostic only. Never persists mode or accepts arbitrary payloads. */
-bool MP_SetExtendMode(bool closed,uint32_t now){
+static bool extend_settings_allowed(bool require_encoder,uint32_t now){
  if(calibration_active||mode_waiting||pid_waiting||pid_write_waiting||pid_unverified||
     DM_Active(&yaw)||step_moving||step_stopping||step_enabling||servo_started||MP_Fault()||!MP_ChassisStill(now))return false;
  if(!config_valid||config_axis!=2||config_bytes[3]>1)return false;
@@ -381,15 +382,20 @@ bool MP_SetExtendMode(bool closed,uint32_t now){
     stationary_samples[0]<2||stationary_samples[1]<2||
     (uint32_t)(now-diag_speed_at[0])>=200u||(uint32_t)(now-diag_speed_at[1])>=200u)return false;
  if(!(step_seen&2u)||(uint32_t)(now-step_at[1])>=200u||(step_health[1]&0x3cu)||(step_status[1]&0x0cu))return false;
- if(!closed&&(step_health[1]&0x3fu)!=3u)return false;
+ if(require_encoder&&(step_health[1]&0x3fu)!=3u)return false;
  if(yaw.state!=DM_DONE||!yaw.have_feedback||yaw.feedback.status||
     fabsf(yaw.feedback.velocity)>=.05f||(uint32_t)(now-yaw.last_rx)>=300u)return false;
  collect_tx_completions();
  if(HAL_CAN_GetTxMailboxesFreeLevel(&mechanism_can2)!=3u)return false;
+ return true;
+}
+/* Unloaded diagnostic only. Never persists mode or accepts arbitrary payloads. */
+bool MP_SetExtendMode(bool closed,uint32_t now){
+ if((mode_unverified&&mode_opcode!=0x46)||!extend_settings_allowed(!closed,now))return false;
  CanFrame_t f={.id=(uint32_t)step_id[1]<<8,.ext=1,.dlc=5,.data={0x46,0x69,0,closed?1:0,0x6b}};
  if(!can2_send(&f,step_id[1],false))return false;
- mode_at=now;mode_wanted=closed?1u:0u;mode_waiting=mode_unverified=true;
- mode_sent=false;mode_ack=0;step_prepared=0;config_valid=false;
+ mode_at=now;mode_opcode=0x46;mode_wanted=closed?1u:0u;mode_waiting=mode_unverified=true;
+ mode_sent=false;mode_ack=0;step_prepared&=(uint8_t)~2u;config_valid=false;extend_open_verified=false;
  return true;
 }
 unsigned MP_GetModeWriteState(void){
@@ -397,13 +403,27 @@ unsigned MP_GetModeWriteState(void){
  if(mode_unverified)return mode_ack==2?2:3;
  return 0;
 }
+bool MP_SetExtendRigidity(uint16_t coefficient,uint32_t now){
+ /* Two exact RAM presets, with original readback required; no raw write path. */
+ if((coefficient!=388u&&coefficient!=1560u)||!extend_settings_allowed(true,now)||
+    (mode_unverified&&mode_opcode!=0x4b)||config_bytes[3]!=1||!info_valid||info_axis!=2||info_opcode!=0x23||info_size!=5)return false;
+ uint32_t previous=((uint32_t)info_bytes[0]<<24)|((uint32_t)info_bytes[1]<<16)|
+                   ((uint32_t)info_bytes[2]<<8)|info_bytes[3];
+ if(previous!=388u&&previous!=1560u)return false;
+ CanFrame_t f={.id=(uint32_t)step_id[1]<<8,.ext=1,.dlc=8,
+               .data={0x4b,0x57,0,0,0,(uint8_t)(coefficient>>8),(uint8_t)coefficient,0x6b}};
+ if(!can2_send(&f,step_id[1],false))return false;
+ mode_at=now;mode_opcode=0x4b;mode_wanted=coefficient;mode_waiting=mode_unverified=true;
+ mode_sent=false;mode_ack=0;step_prepared=0;info_valid=false;
+ return true;
+}
 bool MP_SetExtendKi(uint8_t preset,uint32_t now){
- uint8_t ki=preset==127?18:(preset==126?36:preset);
+ uint8_t ki=preset==128?0:(preset==127?18:(preset==126?36:preset));
  uint32_t vkp=(preset==126||preset==127)?12600:9600;
  pid_reject=1;
- if(calibration_active||mode_waiting||mode_unverified||(ki!=18&&ki!=36)||pid_write_waiting||!pid_valid||pid_axis!=2||
+ if(calibration_active||mode_waiting||mode_unverified||(ki!=18&&ki!=36&&preset!=128)||pid_write_waiting||!pid_valid||pid_axis!=2||
   pid_values[0]!=126640||pid_values[1]!=126640||(pid_values[2]!=9600&&pid_values[2]!=12600)||
-  (pid_values[3]!=18&&pid_values[3]!=36))return false;
+  (pid_values[3]!=0&&pid_values[3]!=18&&pid_values[3]!=36))return false;
  pid_reject=2;if(DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault())return false;
  pid_reject=3;if(!MP_ChassisStill(now))return false;
  pid_reject=4;if(stationary_samples[0]<2||stationary_samples[1]<2)return false;
@@ -435,12 +455,14 @@ static bool query_settings(unsigned axis,uint32_t now,uint8_t opcode){
  if(opcode==0x43)f.data[1]=0x7a;
  if(!can2_send(&f,step_id[axis-1],false))return false;
  pid_opcode=opcode;info_valid=false;if(opcode==0x42)config_valid=false;
+ if(axis==2&&opcode==0x42)extend_open_verified=false;
+ if(axis==2&&opcode==0x1a)extend_x_verified=false;
  if(opcode==0x43)system_valid=false;
  pid_axis=(uint8_t)axis;pid_waiting=true;pid_sent=pid_valid=false;pid_next=pid_size=0;pid_requested=now;pid_proof_until=now+2000u;return true;
 }
 /* Manual pp67,69,72. Whitelisted single-frame read commands only. */
 bool MP_QueryMotorInfo(unsigned axis,unsigned opcode,uint32_t now){
- if(opcode!=0x1a&&opcode!=0x1f&&opcode!=0x20&&opcode!=0x31&&opcode!=0x39)return false;
+ if(opcode!=0x1a&&opcode!=0x1f&&opcode!=0x20&&opcode!=0x23&&opcode!=0x31&&opcode!=0x39)return false;
  return query_settings(axis,now,(uint8_t)opcode);
 }
 unsigned MP_GetMotorInfoSize(void){return info_valid?info_size:0;}
@@ -465,10 +487,15 @@ static void pid_receive(const CanFrame_t *f,uint32_t now){
  if(!pid_waiting||!pid_sent||(uint32_t)(now-pid_requested)>=500u||!f->ext||f->rtr||
     f->id>>8!=step_id[pid_axis-1]||!f->dlc||f->data[0]!=pid_opcode)return;
  if(pid_opcode!=0x21&&pid_opcode!=0x42&&pid_opcode!=0x43){
-  unsigned expected=(pid_opcode==0x1f||pid_opcode==0x20)?6u:4u;
+  unsigned expected=(pid_opcode==0x1f||pid_opcode==0x20||pid_opcode==0x23)?6u:4u;
   if(pid_opcode==0x1a){if(f->dlc<3||f->dlc>4)return;expected=f->dlc;}
   if((f->id&255u)||f->dlc!=expected||f->data[expected-1]!=0x6b)return;
   memset(info_bytes,0,5);memcpy(info_bytes,f->data+1,expected-1);info_size=(uint8_t)(expected-1);
+  if(pid_axis==2&&pid_opcode==0x1a)extend_x_verified=(info_bytes[expected-3]&2u)==0;
+  if(mode_unverified&&mode_opcode==0x4b&&pid_axis==2&&pid_opcode==0x23&&
+     mode_ack==2&&!mode_waiting&&expected==6&&
+     (((uint32_t)info_bytes[0]<<24)|((uint32_t)info_bytes[1]<<16)|
+      ((uint32_t)info_bytes[2]<<8)|info_bytes[3])==mode_wanted)mode_unverified=false;
   info_axis=pid_axis;info_opcode=pid_opcode;info_at=now;info_valid=true;pid_waiting=false;return;
  }
  unsigned packet=f->id&255u;
@@ -485,18 +512,26 @@ static void pid_receive(const CanFrame_t *f,uint32_t now){
   }
   if(pid_opcode==0x42){
    if(pid_size==35&&pid_bytes[0]==37&&pid_bytes[1]==24&&pid_bytes[34]==0x6b){memcpy(config_bytes,pid_bytes,35);config_axis=pid_axis;config_at=now;config_valid=true;
-    if(mode_unverified&&config_axis==2&&config_bytes[3]==mode_wanted&&mode_ack==2&&!mode_waiting)mode_unverified=false;}
+    if(config_axis==2)extend_open_verified=config_bytes[3]==0&&config_bytes[12]==2&&config_bytes[13]==0x58;
+    if(mode_unverified&&mode_opcode==0x46&&config_axis==2&&config_bytes[3]==mode_wanted&&mode_ack==2&&!mode_waiting)mode_unverified=false;}
    return;
   }if(pid_size!=17||pid_bytes[16]!=0x6b)return;
   for(unsigned i=0;i<4;i++)pid_values[i]=((uint32_t)pid_bytes[4*i]<<24)|((uint32_t)pid_bytes[4*i+1]<<16)|((uint32_t)pid_bytes[4*i+2]<<8)|pid_bytes[4*i+3];
   pid_at=now;pid_valid=true;
-  if(pid_unverified&&pid_axis==2&&pid_values[0]==126640&&pid_values[1]==126640&&pid_values[2]==pid_expected_vkp&&pid_values[3]==pid_expected_ki)pid_unverified=false;
+  if(pid_unverified&&pid_write_ack&&!pid_write_waiting&&pid_axis==2&&pid_values[0]==126640&&pid_values[1]==126640&&pid_values[2]==pid_expected_vkp&&pid_values[3]==pid_expected_ki)pid_unverified=false;
  }
+}
+static int step_speed_limit(unsigned i){
+ int limit=3*abs(step_command_rpm10[i])+10;if(limit<40)limit=40;if(limit>100)limit=100;return limit;
+}
+static void step_speed_fault(unsigned i,int16_t rpm10){
+ if(!port_fault){fault_reason=1;fault_axis=(uint8_t)(i+1);fault_speed=rpm10;fault_command=step_command_rpm10[i];}
+ port_fault=true;(void)MP_Output(0,i+1,0);
 }
 static void step_receive(const CanFrame_t *f,uint32_t now){
  if(!f->ext||f->rtr||(f->id&255u)||!f->dlc||f->dlc>8||f->data[f->dlc-1]!=0x6b)return;
  for(unsigned i=0;i<2;i++)if(step_addressed(i)&&f->id==((uint32_t)step_id[i]<<8)){
-  if(i==1&&mode_waiting&&mode_sent&&f->dlc==3&&f->data[0]==0x46&&(uint32_t)(now-mode_at)<300u){
+  if(i==1&&mode_waiting&&mode_sent&&f->dlc==3&&f->data[0]==mode_opcode&&(uint32_t)(now-mode_at)<300u){
    mode_waiting=false;mode_ack=f->data[1];if(mode_ack!=2)port_fault=true;
   }
   if(i==1&&calibration_active&&calibration_tx_complete&&f->dlc==3&&f->data[0]==6){
@@ -518,6 +553,7 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
   if(f->dlc==4&&f->data[0]==0x3c&&status_waiting[i]&&status_sent[i]&&(uint32_t)(now-status_request[i])<100u){
    status_waiting[i]=false;step_seen|=(uint8_t)(1u<<i);step_at[i]=now;step_health[i]=f->data[1];step_status[i]=f->data[2];
    if(!AF_ZdtHealthy(step_health[i],step_status[i]))step_prepared&=(uint8_t)~(1u<<i);
+   if(i==1&&((step_health[i]&0x3fu)!=3u||(step_status[i]&0x0cu)))extend_open_verified=extend_x_verified=false;
   }
   /* 0x36 position: sign 0/1, 32-bit big-endian magnitude in 0.1 deg, 6B checksum, length 7.
    * Unsolicited, stale, wrong-sign, wrong-length and bad-checksum frames never update the cache. */
@@ -525,6 +561,11 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
    pos_waiting[i]=false;
    diag_pos_mag[i]=((uint32_t)f->data[2]<<24)|((uint32_t)f->data[3]<<16)|((uint32_t)f->data[4]<<8)|(uint32_t)f->data[5];
    diag_pos_negative[i]=f->data[1];diag_pos_at[i]=now;diag_pos_valid|=(uint8_t)(1u<<i);
+   if(i==1){
+    XO_Update(&extend_observer,diag_pos_mag[i],diag_pos_negative[i]!=0,now);
+    if(RC_EXTEND_HOST_TRACKING_ENABLED&&(step_moving&2u)&&extend_observer.valid&&
+       abs(extend_observer.rpm10)>step_speed_limit(i))step_speed_fault(i,extend_observer.rpm10);
+   }
   }
   int16_t rpm10;
   if(speed_waiting[i]&&speed_sent[i]&&(uint32_t)(now-speed_request[i])<100u&&AF_ZdtXReadSpeed(f->data,f->dlc,&rpm10)){
@@ -533,9 +574,11 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
    if(rpm10)stationary_samples[i]=0;
    else if(stationary_samples[i]<2&&(!stationary_samples[i]||(uint32_t)(now-stationary_at[i])>=40u)){stationary_samples[i]++;stationary_at[i]=now;}
    diag_speed_rpm10[i]=rpm10;diag_speed_at[i]=now;diag_speed_valid|=(uint8_t)(1u<<i);
-   if(parallel_monitor&&(step_moving&(1u<<i))){
-    int limit=3*abs(step_command_rpm10[i])+10;if(limit<40)limit=40;if(limit>100)limit=100;
-    if(abs(rpm10)>limit){if(!port_fault){fault_reason=1;fault_axis=(uint8_t)(i+1);fault_speed=rpm10;fault_command=step_command_rpm10[i];}port_fault=true;(void)MP_Output(0,i+1,0);}
+   if((parallel_monitor||(i==1&&RC_EXTEND_HOST_TRACKING_ENABLED))&&(step_moving&(1u<<i))){
+    /* Keep an immediate absolute ceiling; sustained ID6 overspeed is measured
+       from position above, rather than an isolated native velocity impulse. */
+    int limit=(i==1&&RC_EXTEND_HOST_TRACKING_ENABLED)?RC_AXIS_SPEED_LIMIT_RPM10:step_speed_limit(i);
+    if(abs(rpm10)>limit)step_speed_fault(i,rpm10);
    }
    if(step_stopping&(1u<<i)){
     if(rpm10)zero_samples[i]=0;
@@ -546,7 +589,7 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
   }
  }
 }
-void MP_SetParallelMonitor(bool enabled){parallel_monitor=enabled;if(!enabled)step_reference_active=0;}
+void MP_SetParallelMonitor(bool enabled){parallel_monitor=enabled;if(!enabled){step_reference_active=0;XT_Reset(&extend_tracker);}}
 uint8_t MP_StoppedMask(uint32_t now){
  uint8_t result=(yaw.state==DM_IDLE||yaw.state==DM_DONE)?1u:0u;
  for(unsigned i=0;i<2;i++)if((step_prepared&(1u<<i))&&!((step_moving|step_stopping|step_enabling)&(1u<<i)) &&
@@ -558,7 +601,8 @@ bool MP_Fault(void){return port_fault||can2_fault||yaw.state==DM_FAULT;}
 bool MP_Reset(void){
  if(calibration_active||mode_waiting||pid_write_waiting)return false;
  pid_waiting=pid_sent=pid_valid=pid_write_ack=config_valid=info_valid=system_valid=false;
- stationary_samples[0]=stationary_samples[1]=0;step_reference_active=0;
+ extend_open_verified=extend_x_verified=false;
+ stationary_samples[0]=stationary_samples[1]=0;step_reference_active=0;XT_Reset(&extend_tracker);
  step_prepared=0;
  if(step_moving||step_enabling||servo_stopping||DM_Active(&yaw))return false;
  if(can2_fault||(can2_ready&&(mechanism_can2.Instance->ESR&(CAN_ESR_BOFF|CAN_ESR_EPVF)))){
@@ -595,6 +639,9 @@ void MP_StopAll(void){
 bool MP_EnableAxis(unsigned axis,uint32_t now){
  if(axis!=MR_LIFT&&axis!=MR_EXTEND)return false;
  unsigned i=axis-1u;
+ if(i==1&&RC_EXTEND_HOST_TRACKING_ENABLED&&(!extend_open_verified||!extend_x_verified||
+    !(diag_pos_valid&2u)||!(diag_speed_valid&2u)||diag_speed_rpm10[1]||
+    (uint32_t)(now-diag_pos_at[1])>=300u||(uint32_t)(now-diag_speed_at[1])>=300u))return false;
  if(!can2_ready||MP_Fault()||MP_Busy()||step_moving||!step_configured(i)||
   !(step_seen&(1u<<i))||(uint32_t)(now-step_at[i])>=300u||!AF_ZdtHealthy(step_health[i],step_status[i]|1u))return false;
  /* Enabled is not evidence of zero speed (e.g. after an MCU-only reset). */
@@ -620,6 +667,15 @@ static void calibration_progress(uint32_t now){
  if((uint32_t)(now-calibration_started)>=30000u&&(uint32_t)(now-calibration_quiet_since)>=5000u){
   calibration_active=false;
   if(!calibration_aborting)calibration_state=3;
+ }
+}
+static void invalidate_extend_preparation(uint32_t now){
+ /* Inspect existing timestamps before RX can cover a drive restart/gap.
+    A slow settings query does not preserve a stale motion authorization. */
+ if(RC_EXTEND_HOST_TRACKING_ENABLED&&extend_open_verified&&
+    (!(diag_pos_valid&2u)||!(diag_speed_valid&2u)||(uint32_t)(now-diag_pos_at[1])>=300u||
+     (uint32_t)(now-diag_speed_at[1])>=300u||(uint32_t)(now-step_at[1])>=300u)){
+  extend_open_verified=extend_x_verified=false;step_prepared&=(uint8_t)~2u;
  }
 }
 void MP_Service(uint32_t now){
@@ -654,6 +710,7 @@ void MP_Service(uint32_t now){
   if(DM_Active(&yaw))DM_Emergency(&yaw,DM_TX_ERROR,now);
   MP_StopAll();
  }
+ invalidate_extend_preparation(now);
  /* Dispatch before emitting new queries, so old queued frames cannot answer a new request. */
  for(unsigned i=0;i<8&&HAL_CAN_GetRxFifoFillLevel(&mechanism_can2,CAN_RX_FIFO0);i++){
   CAN_RxHeaderTypeDef h;CanFrame_t f={0};if(HAL_CAN_GetRxMessage(&mechanism_can2,CAN_RX_FIFO0,&h,f.data)!=HAL_OK){can_fault(6);break;}
@@ -667,11 +724,12 @@ void MP_Service(uint32_t now){
   }
  }
  __HAL_CAN_CLEAR_FLAG(&mechanism_can2,CAN_FLAG_FOV0);
- if(parallel_monitor){
-  for(unsigned i=0;i<2;i++)if((step_moving&(1u<<i))&&(uint32_t)(now-step_run_at[i])>=400u &&
+ if(parallel_monitor||RC_EXTEND_HOST_TRACKING_ENABLED){
+  for(unsigned i=0;i<2;i++)if((parallel_monitor||(i==1&&RC_EXTEND_HOST_TRACKING_ENABLED))&&(step_moving&(1u<<i))&&(uint32_t)(now-step_run_at[i])>=400u &&
    (!(diag_speed_valid&(1u<<i))||!(diag_pos_valid&(1u<<i))||
     (uint32_t)(now-diag_speed_at[i])>=300u||(uint32_t)(now-diag_pos_at[i])>=300u))port_fault=true;
  }
+ invalidate_extend_preparation(now);
  if(port_fault){step_prepared=0;MP_StopAll();}
  calibration_progress(now);
  DM_Poll(&yaw,now);
@@ -732,6 +790,9 @@ void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
  d->step_stopping=step_stopping;
  d->zero_samples[0]=zero_samples[0];d->zero_samples[1]=zero_samples[1];
  d->speed_valid=diag_speed_valid;d->pos_valid=diag_pos_valid;
+ d->extension_speed_observed_valid=extend_observer.valid&&(diag_pos_valid&2u)&&(uint32_t)(now-diag_pos_at[1])<300u;
+ d->extension_speed_observed_rpm10=extend_observer.rpm10;
+ d->extension_speed_observed_at=diag_pos_at[1];
  d->extension_current_valid=current_seen && (uint32_t)(now-current_at)<300u;
  d->extension_current_ma=current_ma;
  d->extension_current_at=current_at;

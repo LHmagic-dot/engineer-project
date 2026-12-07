@@ -4,6 +4,10 @@
 #include "mechanism_port.h"
 #include "uart_io.h"
 #include <stdio.h>
+#include "board_CAN2_1M_X35_ID5_X28_ID6_DM4310_MANUAL_JOG.h"
+#ifndef RC_EXTEND_HOST_TRACKING_ENABLED
+#define RC_EXTEND_HOST_TRACKING_ENABLED 1
+#endif
 static PV_State parallel;
 static MR_State state;static uint32_t token,last_wheel_command;static bool wheel_command_seen;
 static bool wheel_stop_pending,fault_handled;
@@ -12,17 +16,17 @@ static bool hex(const char *p,unsigned n,uint32_t *value){
  uint32_t v=0;for(unsigned i=0;i<n;i++){unsigned d;char c=p[i];if(c>='0'&&c<='9')d=(unsigned)(c-'0');else if(c>='A'&&c<='F')d=(unsigned)(c-'A'+10);else return false;v=(v<<4)|d;}*value=v;return true;
 }
 static void report(bool ok){
- char out[160];uint8_t neg,pos;MP_Limits(&neg,&pos);
- (void)snprintf(out,sizeof out,"U,ok=%u,ready=%02X,armed=%u,fault=%u,axis=%u,token=%08lX,seq=%04X,neg=%02X,pos=%02X,busy=%u,hold=07,vec=07,va=%u,vs=%04X,vm=%02X\r",ok,MP_ReadyMask(HAL_GetTick()),state.armed,state.fault||MP_Fault(),state.active_axis,(unsigned long)token,state.last_sequence,neg,pos,MP_Busy(),parallel.armed,parallel.sequence,parallel.active);Uart1_Puts(out);
+ char out[184];uint8_t neg,pos;MP_Limits(&neg,&pos);
+ (void)snprintf(out,sizeof out,"U,ok=%u,ready=%02X,armed=%u,fault=%u,axis=%u,token=%08lX,seq=%04X,neg=%02X,pos=%02X,busy=%u,hold=07,vec=07,va=%u,vs=%04X,vm=%02X,xhost=%u\r",ok,MP_ReadyMask(HAL_GetTick()),state.armed,state.fault||MP_Fault(),state.active_axis,(unsigned long)token,state.last_sequence,neg,pos,MP_Busy(),parallel.armed,parallel.sequence,parallel.active,(unsigned)RC_EXTEND_HOST_TRACKING_ENABLED);Uart1_Puts(out);
 }
 static void report_diagnostics(void){
  MP_Diagnostics d;MP_GetDiagnostics(&d,HAL_GetTick());
- char out[512];
+ char out[640];
  (void)snprintf(out,sizeof out,
   "UT,pf=%u,cf=%u,stop=%02X,z0=%u,z1=%u,sv=%02X,pv=%02X,s0=%d,s1=%d,st0=%lu,st1=%lu,"
   "pm0=%lu,pn0=%u,pt0=%lu,pm1=%lu,pn1=%u,pt1=%lu,"
   "ys=%u,yf=%u,yv=%u,yp=%ld,yvel=%ld,yt=%ld,yrx=%lu,"
-  "yuv=%ld,ybus=%ld,yreg=%u,yraw=%lu,ypt=%lu,fr=%u,fa=%u,fs=%d,fc=%d,yfv=%ld,sm=%u,sc0=%d,sc1=%d,se0=%ld,se1=%ld,cr=%u,co=%u,cc=%u,ca=%lu,ct=%lu,iv=%u,ima=%u,it=%lu\r",
+  "yuv=%ld,ybus=%ld,yreg=%u,yraw=%lu,ypt=%lu,fr=%u,fa=%u,fs=%d,fc=%d,yfv=%ld,sm=%u,sc0=%d,sc1=%d,se0=%ld,se1=%ld,cr=%u,co=%u,cc=%u,ca=%lu,ct=%lu,iv=%u,ima=%u,it=%lu,ov=%u,os1=%d,ot1=%lu\r",
   (unsigned)d.port_fault,(unsigned)d.can2_fault,(unsigned)d.step_stopping,
   (unsigned)d.zero_samples[0],(unsigned)d.zero_samples[1],
   (unsigned)d.speed_valid,(unsigned)d.pos_valid,
@@ -34,7 +38,7 @@ static void report_diagnostics(void){
   (long)d.yaw_position_mrad,(long)d.yaw_velocity_mrad_s,(long)d.yaw_torque_mnm,
   (unsigned long)d.yaw_last_rx,(long)d.yaw_supply_uv_mv,(long)d.yaw_supply_mv,
   (unsigned)d.yaw_parameter_register,(unsigned long)d.yaw_parameter_bits,(unsigned long)d.yaw_parameter_at,d.fault_reason,d.fault_axis,d.fault_speed,d.fault_command,(long)d.yaw_fault_velocity_mrad_s,d.position_loop_mask,d.command_rpm10[0],d.command_rpm10[1],(long)d.position_error_mdeg[0],(long)d.position_error_mdeg[1],d.can_fault_code,d.can_fault_owner,d.can_fault_command,(unsigned long)d.can_fault_age,(unsigned long)d.can_fault_tick,
-  (unsigned)d.extension_current_valid,(unsigned)d.extension_current_ma,(unsigned long)d.extension_current_at);
+  (unsigned)d.extension_current_valid,(unsigned)d.extension_current_ma,(unsigned long)d.extension_current_at,(unsigned)d.extension_speed_observed_valid,(int)d.extension_speed_observed_rpm10,(unsigned long)d.extension_speed_observed_at);
  Uart1_Puts(out);
 }
 void Mechanism_Init(void){MP_Init();MR_Config c={0,150,2000,MP_Output,0};MR_Init(&state,c);PV_Init(&parallel,MP_Output,0);}
@@ -124,12 +128,10 @@ bool Mechanism_Command(const char *s,unsigned n){
   uint32_t opcode;
   ok=hex(s+2,2,&opcode)&&!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryMotorInfo((unsigned)(s[4]-'0'),opcode,now);
  }
- else if(n==3&&(s[1]=='O'||s[1]=='F')&&s[2]=='2')ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_SetExtendMode(s[1]=='F',now);
- else if(n==3&&s[1]=='Z'&&s[2]=='2')ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_StartCalibration(now);
+ else if(n==3&&s[1]=='O'&&s[2]=='2')ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_SetExtendMode(false,now);
  else if(n==3&&s[1]=='D'&&(s[2]=='1'||s[2]=='2'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QuerySystem((unsigned)(s[2]-'0'),now);
  else if(n==3&&s[1]=='C'&&(s[2]=='1'||s[2]=='2'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryConfig((unsigned)(s[2]-'0'),now);
  else if(n==3&&s[1]=='Q'&&s[2]=='0')ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_VerifyYawStopped(now);
- else if(n==4&&s[1]=='Q'&&s[2]=='2'&&(s[3]=='H'||s[3]=='B'||s[3]=='P'||s[3]=='F'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_SetExtendKi(s[3]=='F'?127:(s[3]=='P'?126:(s[3]=='H'?18:36)),now);
  else if(n==3&&s[1]=='Q'&&(s[2]=='1'||s[2]=='2'))ok=!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryPid((unsigned)(s[2]-'0'),now);
  else if(n==3&&s[1]=='E'&&(s[2]=='1'||s[2]=='2')){
   ok=!parallel.armed&&!state.armed&&!state.fault&&!wheel_stop_pending&&MP_ChassisStill(now)&&

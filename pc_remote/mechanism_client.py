@@ -10,6 +10,8 @@ def parse_status(line):
         keys=('ok','ready','armed','fault','axis','token','seq','neg','pos','busy')
         result={k:int(raw[k],16 if k in ('ready','token','seq','neg','pos') else 10) for k in keys}
         result['hold']=int(raw.get('hold','0'),16)
+        result['xhost']=int(raw.get('xhost','0'),10)
+        if result['xhost'] not in (0,1):return None
         if not 0<=result['hold']<=7:return None
         for key in ('vec','vs','vm'):
             result[key]=int(raw.get(key,'0'),16)

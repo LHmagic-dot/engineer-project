@@ -62,6 +62,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/nav_core.c
     Core/Src/nav_bus.c
     Core/Src/nav_io.c
+    Core/Src/x_step_observer.c
+    Core/Src/x_step_tracker.c
     Core/Src/mechanism_parallel.c
     Core/Src/mechanism_remote.c
     Core/Src/mechanism_app.c
@@ -74,7 +76,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 # The localization adapter owns I2C1 without modifying CubeMX-generated config.
 # Apply consistently to the executable and generated HAL driver targets.
 target_compile_definitions(stm32cubemx INTERFACE HAL_I2C_MODULE_ENABLED)
-set_source_files_properties(Core/Src/mechanism_parallel.c Core/Src/mechanism_remote.c Core/Src/mechanism_app.c
+set_source_files_properties(Core/Src/x_step_observer.c Core/Src/x_step_tracker.c Core/Src/mechanism_parallel.c Core/Src/mechanism_remote.c Core/Src/mechanism_app.c
  Core/Src/mechanism_port.c Core/Src/actuator_frames.c Core/Src/dm_j4310_yaw_guard.c
  PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-fstack-usage")
 

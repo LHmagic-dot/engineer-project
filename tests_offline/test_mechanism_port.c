@@ -113,6 +113,9 @@ static bool rx_overrun;
 #define RC_CAROUSEL_POS_PIN 2048u
 #endif
 static uint32_t now=1000;static uint16_t inputs;static unsigned pwm_pins_enabled,sends,can1_sends;
+#ifdef TEST_DEPLOYED_CONFIG
+static bool shipping_feedback;
+#endif
 static bool reject_stop,fail_init;static unsigned used_mailboxes;static unsigned init_count;
 static uint32_t abort_mask;static CAN_FilterTypeDef filters[3];static unsigned filter_count;
 #include "can_bridge.h"
@@ -162,7 +165,15 @@ static void finish_all_tx(void){
 static void poll_once(uint32_t t){
  now=t;can2.TSR=0;
  for(unsigned i=0;i<3;i++)if(used_mailboxes&(1u<<i))can2.TSR|=3u<<(8*i);
- used_mailboxes=0;MP_Service(now);can2.TSR=0;
+ used_mailboxes=0;
+#ifdef TEST_DEPLOYED_CONFIG
+ if(shipping_feedback)for(unsigned i=0;i<2;i++){
+  if(status_waiting[i])enqueue((CanFrame_t){.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=4,.data={0x3c,3,1,0x6b}});
+  if(speed_waiting[i])enqueue((CanFrame_t){.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=5,.data={0x35,0,0,0,0x6b}});
+  if(pos_waiting[i])enqueue((CanFrame_t){.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=7,.data={0x36,0,0,0,0,0,0x6b}});
+ }
+#endif
+ MP_Service(now);can2.TSR=0;
 }
 static void poll_at(uint32_t t){while((uint32_t)(t-now)>10u)poll_once(now+10u);poll_once(t);}
 static void status_reply(unsigned id){enqueue((CanFrame_t){.ext=1,.id=id<<8,.dlc=4,.data={0x3c,3,1,0x6b}});}
@@ -186,6 +197,25 @@ static void prepare_axis(unsigned i){
  confirm_stopped(i);poll_at(now+10u);refresh_status(i);poll_at(now+1u);
  assert(!MP_Busy()&&(MP_ReadyMask(now)&(1u<<(i+1u))));
 }
+#ifdef TEST_DEPLOYED_CONFIG
+static void host_extension_config(uint8_t mode,uint16_t current,uint8_t flags){
+ finish_all_tx();wheel_seen=15;
+ for(unsigned i=0;i<4;i++){wheel_at[i]=now;wheel_rpm[i]=0;}
+ assert(MP_QueryConfig(2,now));finish_all_tx();
+ uint8_t cfg[35]={0x25,0x18,0,0,1,3,2,0,16,1,0,0,2,0x58,0x0b,0xb8,0x0b,0xb8,5,0x78,5,9,0,1,0,1,0,8,8,0x98,7,0xd0,0,8,0x6b};
+ cfg[3]=mode;cfg[12]=(uint8_t)(current>>8);cfg[13]=(uint8_t)current;
+ for(unsigned packet=0;packet<5;packet++){
+  CanFrame_t f={.id=0x600|packet,.ext=1,.dlc=8,.data={0x42}};
+  memcpy(f.data+1,cfg+7*packet,7);pid_receive(&f,now);
+ }
+ assert(MP_QueryMotorInfo(2,0x1a,now));finish_all_tx();
+ CanFrame_t options={.id=0x600,.ext=1,.dlc=4,.data={0x1a,0,0,0x6b}};
+ options.data[2]=flags;pid_receive(&options,now);
+ diag_speed_valid|=2;diag_pos_valid|=2;diag_speed_rpm10[1]=0;
+ diag_pos_at[1]=diag_speed_at[1]=now;
+}
+static void host_extension_proof(void){host_extension_config(0,600,0);}
+#endif
 int main(void){
  MP_Init();assert(sends==0&&can1_sends==0&&pwm_pins_enabled==0&&TIM4->CCER==0);
 #ifdef TEST_DEPLOYED_CONFIG
@@ -215,7 +245,31 @@ int main(void){
  assert(MP_EnableAxis(MR_LIFT,now));unsigned before_cancel=sends;MP_StopAll();confirm_stopped(0);poll_at(now+100u);
  for(unsigned i=before_cancel;i<sends;i++)assert(sent_frames[i].data[0]!=0xf3);
  /* An already-enabled drive still needs a stop + fresh zero-speed confirmation. */
+ refresh_status(1);assert(!MP_EnableAxis(MR_EXTEND,now));
+ host_extension_config(1,600,0);refresh_status(1);assert(!MP_EnableAxis(MR_EXTEND,now));
+ host_extension_config(0,601,0);refresh_status(1);assert(!MP_EnableAxis(MR_EXTEND,now));
+ host_extension_config(0,600,2);refresh_status(1);assert(!MP_EnableAxis(MR_EXTEND,now));
+ host_extension_proof();refresh_status(1);
+ diag_pos_at[1]=now-300u;assert(!MP_EnableAxis(MR_EXTEND,now));
+ diag_pos_at[1]=now;diag_speed_at[1]=now-300u;assert(!MP_EnableAxis(MR_EXTEND,now));
+ host_extension_proof();assert(MP_Reset());refresh_status(1);
+ assert(!MP_EnableAxis(MR_EXTEND,now)); /* Reboot/reset proof must be rebuilt. */
+ host_extension_proof();refresh_status(1);
+ poll_at(now+310u);refresh_status(1);
+ diag_pos_at[1]=diag_speed_at[1]=now;diag_speed_valid|=2;diag_pos_valid|=2;
+ assert(!MP_EnableAxis(MR_EXTEND,now)); /* Feedback loss invalidates mode/X proofs. */
+ host_extension_proof();refresh_status(1);
+ /* A recovery frame at exactly 300ms must not hide the preceding feedback gap. */
+ diag_pos_at[1]=diag_speed_at[1]=step_at[1]=now-300u;have_service=true;last_service=now-10u;
+ pos_waiting[1]=pos_sent[1]=speed_waiting[1]=speed_sent[1]=status_waiting[1]=status_sent[1]=true;
+ pos_request[1]=speed_request[1]=status_request[1]=now-20u;
+ enqueue((CanFrame_t){.id=0x600,.ext=1,.dlc=7,.data={0x36,0,0,0,0,0,0x6b}});
+ stopped_reply(6);status_reply(6);poll_at(now);
+ assert(!MP_EnableAxis(MR_EXTEND,now));
+ host_extension_proof();refresh_status(1);
+ shipping_feedback=true;
  for(unsigned axis=0;axis<2;axis++){
+  if(axis==1)host_extension_proof();
   refresh_status(axis);unsigned begin=sends;
   assert(MP_EnableAxis(axis+1u,now));
   assert(MP_Busy()&&sends>begin&&last_frame.data[0]==0xfe);
@@ -229,13 +283,19 @@ int main(void){
  }
  refresh_status(0);
  refresh_status(1);
+ diag_pos_at[1]=diag_speed_at[1]=now;
  for(unsigned i=0;i<30&&!(MP_ReadyMask(now)&1u);i++){
   poll_at(now+10u);if(yaw_probe_waiting)enqueue((CanFrame_t){.id=0,.dlc=8,.data={1,0,0x33,0x0a,1,0,0,0}});
  }
  assert((MP_ReadyMask(now)&7u)==7u);assert((MP_ReadyMask(now)&0x38u)==0);
  assert(MP_Output(0,MR_LIFT,250));assert(last_frame.ext&&last_frame.id==0x500&&last_frame.data[5]==25);
  assert(MP_Output(0,MR_LIFT,0));confirm_stopped(0);
- refresh_status(1);assert(MP_Output(0,MR_EXTEND,-250));assert(last_frame.ext&&last_frame.id==0x600&&last_frame.data[1]==1&&last_frame.data[5]==25);
+ refresh_status(1);diag_pos_at[1]=diag_speed_at[1]=now;assert(MP_Output(0,MR_EXTEND,-250));assert(last_frame.ext&&last_frame.id==0x600&&last_frame.data[1]==1&&last_frame.data[5]==25);
+ assert(step_reference_active&2u); /* Single-axis commands also use host tracking. */
+ /* A native velocity spike without measured displacement is not sustained overspeed. */
+ speed_waiting[1]=speed_sent[1]=true;speed_request[1]=now;
+ CanFrame_t velocity_spike={.id=0x600,.ext=1,.dlc=5,.data={0x35,1,0,96,0x6b}};
+ step_receive(&velocity_spike,now);assert(!MP_Fault());
  assert(MP_Output(0,MR_EXTEND,0));confirm_stopped(1);
  for(unsigned i=0;i<30&&!(MP_ReadyMask(now)&1u);i++){
   poll_at(now+10u);
@@ -250,6 +310,29 @@ int main(void){
  assert(precheck_sent);
  assert(MP_Output(0,MR_YAW,0));assert(yaw.state==DM_FAULT);
  assert(!MP_Output(0,MR_GRIPPER,250));assert(pwm_pins_enabled==0);
+ /* Real scheduler cadence must populate the 250ms position observer window. */
+ XO_Reset(&extend_observer);
+ for(unsigned cycle=0;cycle<60;cycle++){
+  poll_at(now+10u);
+  if(pos_waiting[1]&&pos_sent[1]){
+   enqueue((CanFrame_t){.id=0x600,.ext=1,.dlc=7,.data={0x36,0,0,0,0,0,0x6b}});
+   poll_at(now+1u);
+  }
+ }
+ MP_Diagnostics observed;MP_GetDiagnostics(&observed,now);
+ assert(observed.extension_speed_observed_valid&&observed.extension_speed_observed_rpm10==0);
+ /* Immediate native hard ceiling remains independent of window warm-up. */
+ finish_all_tx();step_moving=2;step_stopping=0;step_command_rpm10[1]=15;
+ speed_waiting[1]=speed_sent[1]=true;speed_request[1]=now;
+ CanFrame_t hard_fast={.id=0x600,.ext=1,.dlc=5,.data={0x35,0,0,101,0x6b}};
+ step_receive(&hard_fast,now);assert(port_fault&&fault_reason==1&&fault_speed==101&&(step_stopping&2));
+ /* A position-confirmed sustained overspeed also stops, even without a speed reply. */
+ finish_all_tx();port_fault=false;step_stopping=0;step_moving=2;fault_reason=0;
+ XO_Reset(&extend_observer);XO_Update(&extend_observer,0,false,now-300u);
+ XO_Update(&extend_observer,90,false,now-50u);
+ pos_waiting[1]=pos_sent[1]=true;pos_request[1]=now;
+ CanFrame_t displaced={.id=0x600,.ext=1,.dlc=7,.data={0x36,0,0,0,0,120,0x6b}};
+ step_receive(&displaced,now);assert(port_fault&&fault_reason==1&&fault_speed>55&&(step_stopping&2));
  puts("PASS shipped configuration: 1M CAN2, all three axes reachable by manual command, servo disabled, boot inert");return 0;
 #endif
  if(RC_CAN2_COMMON_BITRATE==0u){
@@ -451,6 +534,42 @@ int main(void){
   memcpy(frame.data+1,raw+7*packet,frame.dlc-1);pid_receive(&frame,now+3u);
  }
  assert(!MP_Busy()&&!pid_unverified&&pid_values[2]==9600&&pid_values[3]==36);
+ /* Isolate the integral term without changing P, current limits or persistence. */
+ assert(MP_SetExtendKi(128,now));finish_all_tx();pid_receive(&ack,now+2);
+ assert(pid_expected_ki==0&&pid_expected_vkp==9600&&pid_unverified);
+ assert(MP_QueryPid(2,now));finish_all_tx();raw[15]=0;
+ for(unsigned packet=0;packet<3;packet++){
+  CanFrame_t f={.ext=1,.id=((uint32_t)step_id[1]<<8)|packet,.dlc=packet<2?8:4,.data={0x21}};
+  memcpy(f.data+1,raw+7*packet,f.dlc-1);pid_receive(&f,now+3u);
+ }
+ assert(!MP_Busy()&&pid_values[3]==0);
+ assert(MP_SetExtendKi(36,now));finish_all_tx();pid_receive(&ack,now+2);
+ assert(MP_QueryPid(2,now));finish_all_tx();raw[15]=36;
+ for(unsigned packet=0;packet<3;packet++){
+  CanFrame_t f={.ext=1,.id=((uint32_t)step_id[1]<<8)|packet,.dlc=packet<2?8:4,.data={0x21}};
+  memcpy(f.data+1,raw+7*packet,f.dlc-1);pid_receive(&f,now+3u);
+ }
+ assert(!MP_Busy()&&pid_values[3]==36);
+ /* A write with no ACK stays locked even when a later read matches its target. */
+ assert(MP_SetExtendKi(18,now));finish_all_tx();
+ pid_write_waiting=false;port_fault=true; /* Service timeout outcome. */
+ assert(MP_Reset());assert(pid_unverified&&!pid_write_ack);
+ assert(MP_QueryPid(2,now));finish_all_tx();raw[15]=18;
+ for(unsigned packet=0;packet<3;packet++){
+  CanFrame_t f={.ext=1,.id=((uint32_t)step_id[1]<<8)|packet,.dlc=packet<2?8:4,.data={0x21}};
+  memcpy(f.data+1,raw+7*packet,f.dlc-1);pid_receive(&f,now+3u);
+ }
+ assert(MP_Busy()&&pid_unverified&&!pid_write_ack);
+ diag_speed_valid=3;diag_speed_at[0]=diag_speed_at[1]=now;
+ diag_speed_rpm10[0]=diag_speed_rpm10[1]=0;stationary_samples[0]=stationary_samples[1]=2;
+ yaw.state=DM_DONE;yaw.have_feedback=true;yaw.feedback.status=0;yaw.feedback.velocity=0;yaw.last_rx=now;
+ assert(MP_SetExtendKi(36,now));finish_all_tx();pid_receive(&ack,now+2);
+ assert(MP_QueryPid(2,now));finish_all_tx();raw[15]=36;
+ for(unsigned packet=0;packet<3;packet++){
+  CanFrame_t f={.ext=1,.id=((uint32_t)step_id[1]<<8)|packet,.dlc=packet<2?8:4,.data={0x21}};
+  memcpy(f.data+1,raw+7*packet,f.dlc-1);pid_receive(&f,now+3u);
+ }
+ assert(!MP_Busy()&&pid_write_ack&&pid_values[3]==36);
  /* Full X configuration is read-only and requires five complete fragments. */
  {
   finish_all_tx();for(unsigned i=0;i<4;i++)wheel_at[i]=now;
@@ -529,7 +648,7 @@ int main(void){
   pid_waiting=false;
  }
  /* A real overspeed sample must trigger MCU-side stop, independent of PC. */
- prepare_axis(1);MP_SetParallelMonitor(true);assert(MP_Output(0,MR_EXTEND,150));
+ prepare_axis(1);diag_pos_valid|=2;diag_speed_valid|=2;diag_pos_at[1]=diag_speed_at[1]=now;diag_speed_rpm10[1]=0;MP_SetParallelMonitor(true);assert(MP_Output(0,MR_EXTEND,150));
  speed_waiting[1]=speed_sent[1]=true;speed_request[1]=now;
  CanFrame_t fast={.ext=1,.id=(uint32_t)step_id[1]<<8,.dlc=5,.data={0x35,0,0,178,0x6b}};
  step_receive(&fast,now+1u);assert(MP_Fault()&&(step_stopping&2u)&&!(step_moving&2u));
@@ -538,7 +657,7 @@ int main(void){
  parallel_monitor=true;step_reference_active=0;diag_pos_valid|=2;diag_speed_valid|=2;
  diag_pos_mag[1]=100;diag_pos_negative[1]=0;diag_pos_at[1]=diag_speed_at[1]=now;diag_speed_rpm10[1]=0;
  int reference=15;assert(step_reference(1,&reference,now)&&reference==15);
- reference=15;diag_pos_at[1]=now+100;assert(step_reference(1,&reference,now+100)&&reference==17);
+ reference=15;diag_pos_at[1]=diag_speed_at[1]=now+100;assert(step_reference(1,&reference,now+100)&&reference>=16&&reference<=17);
  reference=15;diag_pos_mag[1]=(uint32_t)(100+step_sign[1]*18);diag_pos_at[1]=now+200;
  assert(step_reference(1,&reference,now+200)&&reference==15);
  /* A velocity measured before the current position must not be projected
@@ -555,11 +674,11 @@ int main(void){
    diag_speed_rpm10[1]=variant?(int16_t)(50*step_sign[1]):0;
    reference=15;
    assert(step_reference(1,&reference,base+200u));
-   assert(reference==17 && fabsf(step_reference_error[1]-.9f)<.001f);
+   assert(reference>=16&&reference<=17&&fabsf(step_reference_error[1]-.9f)<.001f);
   }
  }
  diag_pos_at[1]=now+200;diag_speed_at[1]=now+200;diag_speed_rpm10[1]=0;
- step_reference_deg[1]=10;reference=15;assert(!step_reference(1,&reference,now+200)&&port_fault&&fault_reason==2);
+ extend_tracker.reference_deg=10;extend_tracker.last_ms=now+200;reference=15;assert(!step_reference(1,&reference,now+200)&&port_fault&&fault_reason==2);
  parallel_monitor=false;assert(MP_Reset());
  /* Mode comparison is RAM-only, exclusive, ACK-gated and readback-gated. */
  {
@@ -595,6 +714,36 @@ int main(void){
   pid_receive(&options,now+1);
   unsigned axis,opcode;uint32_t at;uint8_t bytes[5];
   assert(MP_GetMotorInfo(&axis,&opcode,bytes,&at)&&MP_GetMotorInfoSize()==3&&bytes[1]==4);
+  /* X firmware rigidity is a four-byte read-only value (manual p90). */
+  assert(MP_QueryMotorInfo(2,0x23,now));finish_all_tx();
+  CanFrame_t rigidity={.id=0x600,.ext=1,.dlc=6,.data={0x23,0,0,1,0x84,0x6b}};
+  pid_receive(&rigidity,now+1);
+  assert(MP_GetMotorInfo(&axis,&opcode,bytes,&at)&&opcode==0x23&&
+         MP_GetMotorInfoSize()==5&&bytes[2]==1&&bytes[3]==0x84);
+  assert(!MP_SetExtendRigidity(389,now));
+  assert(MP_SetExtendRigidity(388,now));
+  assert(MP_Busy()&&MP_ReadyMask(now)==0);
+  const uint8_t rigidity_command[]={0x4b,0x57,0,0,0,1,0x84,0x6b};
+  assert(last_frame.id==0x600&&last_frame.dlc==8&&!memcmp(last_frame.data,rigidity_command,8));
+  ack.data[0]=0x4b;step_receive(&ack,now);assert(MP_GetModeWriteState()==1);
+  finish_all_tx();step_receive(&ack,now+1);assert(MP_GetModeWriteState()==2);
+  assert(MP_QueryMotorInfo(2,0x23,now));finish_all_tx();
+  rigidity.data[3]=6;rigidity.data[4]=0x18;pid_receive(&rigidity,now+1);
+  assert(MP_Busy()); /* Wrong readback must retain the admission lock. */
+  assert(!MP_SetExtendMode(true,now)); /* A different parameter cannot replace this lock. */
+  assert(MP_QueryMotorInfo(2,0x23,now));finish_all_tx();
+  rigidity.data[3]=1;rigidity.data[4]=0x84;pid_receive(&rigidity,now+1);
+  assert(!MP_Busy()&&MP_GetModeWriteState()==0);
+  /* Negative ACK requires a same-parameter retry with a new ACK and readback. */
+  assert(MP_SetExtendRigidity(1560,now));finish_all_tx();ack.data[1]=0xe2;
+  step_receive(&ack,now+1);assert(port_fault&&mode_unverified&&!mode_waiting);
+  port_fault=false; /* Model recovery after the fresh standstill checks. */
+  assert(MP_QueryMotorInfo(2,0x23,now));finish_all_tx();
+  rigidity.data[3]=6;rigidity.data[4]=0x18;pid_receive(&rigidity,now+1);
+  assert(MP_Busy()); /* A matching reply alone is insufficient after a negative ACK. */
+  assert(MP_SetExtendRigidity(1560,now));finish_all_tx();ack.data[1]=2;
+  step_receive(&ack,now+1);assert(MP_QueryMotorInfo(2,0x23,now));finish_all_tx();
+  pid_receive(&rigidity,now+1);assert(!MP_Busy());
  }
  /* One-shot ID6 maintenance calibration is exclusive until fresh parked proof. */
  {

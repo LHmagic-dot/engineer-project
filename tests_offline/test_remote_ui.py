@@ -55,10 +55,14 @@ try:
     assert all(b.instate(['disabled']) for pair in app.mechanisms.buttons[3:] for b in pair)
     assert not any(x.startswith(('UJ','UE','UA')) for x in fake.writes)
     app.mechanisms.enable_axis(1);assert fake.writes[-1]=='UE1\rU?\r'
-    app.mechanisms.enable_axis(2);assert fake.writes[-1]=='UE2\rU?\r'
+    app.mechanisms.enable_axis(2)
+    assert app.mechanisms.preparation.active
+    assert fake.writes[-1]=='US\rUM?\rUT\rU?\r'
+    assert not any(x.startswith('UE2') for x in fake.writes)
     # No jog intent exists while preparing: close must still cancel firmware work.
     assert app.mechanisms.client.intent is None
     app.mechanisms.close();assert fake.writes[-1]=='US\r'
+    assert not app.mechanisms.preparation.active
     assert app.mechanisms.window is None
     # Deterministic focus tests avoid relying on the desktop window manager.
     class FocusWindow:

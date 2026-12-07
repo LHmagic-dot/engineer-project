@@ -14,6 +14,7 @@ typedef struct {
  uint32_t pos_mag[2];         /* raw 0.1 deg magnitude (full 32-bit range) */
  uint8_t pos_negative[2];     /* 0x36 sign flag, magnitude kept separately */
  uint32_t speed_at[2],pos_at[2]; /* accepted-reply timestamps */
+ bool extension_speed_observed_valid;int16_t extension_speed_observed_rpm10;uint32_t extension_speed_observed_at;
  bool extension_current_valid;
  uint16_t extension_current_ma;
  uint32_t extension_current_at;
@@ -43,6 +44,7 @@ bool MP_ChassisStill(uint32_t now);
 bool MP_ChassisStoppedSince(uint32_t now,uint32_t since);
 bool MP_VerifyYawStopped(uint32_t now);
 bool MP_SetExtendMode(bool closed,uint32_t now);
+bool MP_SetExtendRigidity(uint16_t coefficient,uint32_t now);
 unsigned MP_GetModeWriteState(void);
 unsigned MP_GetMotorInfoSize(void);
 bool MP_SetExtendKi(uint8_t ki,uint32_t now);

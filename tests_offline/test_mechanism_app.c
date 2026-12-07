@@ -7,7 +7,7 @@
 #include "mechanism_port.h"
 static uint32_t clock_ms;static uint8_t ready=0x3f,negative,positive;static bool busy,faulted,still=true;
 static int output_effort;static unsigned output_calls;static char reply[200];
-static unsigned wheel_stops,pid_calls,last_ki;static bool pid_submit=true;
+static unsigned wheel_stops,pid_calls,last_ki,calibration_calls,mode_calls,rigidity_calls,extend_pid_calls;static bool pid_submit=true;
 bool CanBridge_SetWheelKi(uint8_t ki){pid_calls++;last_ki=ki;return pid_submit;}
 bool CanBridge_SetWheelPidPreset(uint8_t preset){pid_calls++;last_ki=preset;return pid_submit;}
 bool CanBridge_SaveWheelPidPreset5(void){pid_calls++;last_ki=0x85;return pid_submit;}
@@ -22,15 +22,16 @@ bool MP_Output(void *p,unsigned a,int16_t e){(void)p;(void)a;output_effort=e;out
 bool MP_ChassisStill(uint32_t t){(void)t;return still;}
 bool MP_ChassisStoppedSince(uint32_t t,uint32_t since){return still&&(uint32_t)(t-since)>=100u;}
 bool MP_VerifyYawStopped(uint32_t now){(void)now;return false;}
-bool MP_SetExtendMode(bool c,uint32_t now){(void)c;(void)now;return false;}
+bool MP_SetExtendMode(bool c,uint32_t now){(void)c;(void)now;mode_calls++;return false;}
+bool MP_SetExtendRigidity(uint16_t c,uint32_t now){(void)c;(void)now;rigidity_calls++;return false;}
 unsigned MP_GetModeWriteState(void){return 0;}
 unsigned MP_GetMotorInfoSize(void){return 0;}
-bool MP_SetExtendKi(uint8_t ki,uint32_t now){(void)ki;(void)now;return false;}
+bool MP_SetExtendKi(uint8_t ki,uint32_t now){(void)ki;(void)now;extend_pid_calls++;return false;}
 unsigned MP_GetPidReject(void){return 0;}
 bool MP_GetPidWriteAck(void){return false;}
 bool MP_QueryMotorInfo(unsigned a,unsigned c,uint32_t now){(void)a;(void)c;(void)now;return false;}
 bool MP_GetMotorInfo(unsigned *a,unsigned *c,uint8_t bytes[5],uint32_t *at){*a=*c=0;*at=0;memset(bytes,0,5);return false;}
-bool MP_StartCalibration(uint32_t now){(void)now;return false;}
+bool MP_StartCalibration(uint32_t now){(void)now;calibration_calls++;return true;}
 void MP_GetCalibration(MP_CalibrationStatus *d,uint32_t now){(void)now;memset(d,0,sizeof *d);}
 bool MP_QuerySystem(unsigned a,uint32_t now){(void)a;(void)now;return false;}
 bool MP_GetSystem(unsigned *a,uint8_t bytes[35],uint32_t *at){*a=0;*at=0;memset(bytes,0,35);return false;}
@@ -100,6 +101,14 @@ int main(void){
  assert(strstr(reply,"pf=0")&&strstr(reply,"cf=0")&&strstr(reply,"sv=01")&&strstr(reply,"s0=-37"));
  assert(strstr(reply,"ys=7")&&strstr(reply,"yp=-1234")&&strstr(reply,"yrx=777"));
  assert(diagnostics_calls==1&&output_calls==0&&wheel_stops==0&&!state.armed);
+ /* The completed one-shot calibration must not be exposed after an MCU reset. */
+ command("UZ2");assert(calibration_calls==0&&strstr(reply,"ok=0"));
+ const char *temporary_writes[]={"UF2","UGL","UGB","UQ2H","UQ2B","UQ2P","UQ2F","UQ2N"};
+ for(unsigned i=0;i<sizeof temporary_writes/sizeof temporary_writes[0];i++){
+  command(temporary_writes[i]);assert(strstr(reply,"ok=0"));
+ }
+ assert(mode_calls==0&&rigidity_calls==0&&extend_pid_calls==0);
+ command("UO2");assert(mode_calls==1); /* Exact RAM-only preparation remains available. */
  command("U?");assert(strncmp(reply,"U,",2)==0&&strstr(reply,"ready=3F"));
  /* Restricted volatile Ki experiment: exact commands, idle gates and submission result. */
  command("UK10");assert(pid_calls==1&&last_ki==10&&strstr(reply,"ok=1"));
