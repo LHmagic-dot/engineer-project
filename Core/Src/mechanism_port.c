@@ -672,7 +672,7 @@ static void calibration_progress(uint32_t now){
 static void invalidate_extend_preparation(uint32_t now){
  /* Inspect existing timestamps before RX can cover a drive restart/gap.
     A slow settings query does not preserve a stale motion authorization. */
- if(RC_EXTEND_HOST_TRACKING_ENABLED&&extend_open_verified&&
+ if(RC_EXTEND_HOST_TRACKING_ENABLED&&(extend_open_verified||extend_x_verified)&&
     (!(diag_pos_valid&2u)||!(diag_speed_valid&2u)||(uint32_t)(now-diag_pos_at[1])>=300u||
      (uint32_t)(now-diag_speed_at[1])>=300u||(uint32_t)(now-step_at[1])>=300u)){
   extend_open_verified=extend_x_verified=false;step_prepared&=(uint8_t)~2u;

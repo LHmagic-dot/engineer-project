@@ -9,6 +9,7 @@ $env:PYTHONIOENCODING='utf-8';$env:PYTHONDONTWRITEBYTECODE='1';$env:TMP=$out;$en
 Push-Location $root
 try{
  $cases=@(
+ @{name='x_host_integration';sources=@('tests_offline/test_x_host_integration.c','Core/Src/mechanism_parallel.c','Core/Src/x_step_tracker.c','Core/Src/x_step_observer.c')},
  @{name='x_step_observer';sources=@('tests_offline/test_x_step_observer.c','Core/Src/x_step_observer.c')},
  @{name='x_step_tracker';sources=@('tests_offline/test_x_step_tracker.c','Core/Src/x_step_tracker.c')},
  @{name='mechanism_parallel';sources=@('tests_offline/test_mechanism_parallel.c','Core/Src/mechanism_parallel.c')},

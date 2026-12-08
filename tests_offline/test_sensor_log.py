@@ -151,7 +151,9 @@ class RecordingTests(unittest.TestCase):
         from test_keyboard_drive import make_ctrl, FakeClock, fake_monotonic, feed_healthy
         from sensor_view import TelemetryStore
         root=tk.Tk();root.withdraw();ctrl=None;clock=FakeClock()
-        with mock.patch.object(kd,'RECORDING_ROOT',self.root), mock.patch.object(kd,'session_metadata',return_value={'data_origin':'offline_test','port':'FAKE'}), fake_monotonic(clock):
+        # Exercise real default loading in an isolated D-drive fixture. The
+        # operator's saved gear settings must not change this test's target.
+        with mock.patch.object(kd,'CONFIG_PATH',self.root/'offline_drive.json'), mock.patch.object(kd,'RECORDING_ROOT',self.root), mock.patch.object(kd,'session_metadata',return_value={'data_origin':'offline_test','port':'FAKE'}), fake_monotonic(clock):
             try:
                 app=kd.App(root);bridge,ctrl=make_ctrl()
                 bridge.sensor_supported=True;bridge.port_name='FAKE';bridge.telemetry=TelemetryStore()

@@ -267,6 +267,11 @@ int main(void){
  stopped_reply(6);status_reply(6);poll_at(now);
  assert(!MP_EnableAxis(MR_EXTEND,now));
  host_extension_proof();refresh_status(1);
+ /* A gap must also clear X proof while a new config query has open proof pending. */
+ assert(MP_QueryConfig(2,now));assert(!extend_open_verified&&extend_x_verified);
+ diag_pos_at[1]=diag_speed_at[1]=step_at[1]=now-300u;have_service=true;last_service=now-10u;
+ poll_at(now);assert(!extend_x_verified);
+ assert(MP_Reset());host_extension_proof();refresh_status(1);
  shipping_feedback=true;
  for(unsigned axis=0;axis<2;axis++){
   if(axis==1)host_extension_proof();
