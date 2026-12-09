@@ -32,6 +32,16 @@ int main(void){
  now+=10;
  {char h[32];snprintf(h,sizeof h,"UH%08lX00020+1388",(unsigned long)token);
   assert(Mechanism_Command(h,(unsigned)strlen(h))&&yaw.state==DM_HOLDING&&yaw.point_arrived&&MP_Busy()&&!MP_Fault());}
- assert(Mechanism_Command("US",2)&&yaw.state==DM_WAIT_OFF&&!yaw.point_arrived);
+ {unsigned frames=sends;uint32_t sequence=state.last_sequence;
+  assert(Mechanism_Command("UP",2)&&!strncmp(app_reply,"UP,s=11",7)&&strstr(app_reply,"h=1,a=1"));
+  assert(sends==frames&&state.last_sequence==sequence&&yaw.state==DM_HOLDING);}
+ {finish_all_tx();step_prepared=0;parallel_monitor=false;diag_query_at=now-100;yaw.last_rx=now-100;unsigned frames=sends;
+  unsigned old_query=diag_query_slot;uint32_t old_query_at=diag_query_at;
+  assert(Mechanism_Command("UP",2)&&!strncmp(app_reply,"UP,s=11",7));
+  assert(sends==frames&&diag_query_slot==old_query&&diag_query_at==old_query_at);
+  MP_YawPointStatus point;MP_GetYawPointStatus(&point,now);assert(!point.valid&&!point.arrived&&yaw.point_arrived);
+  yaw.last_poll=yaw.last_rx=yaw.manual_ms=now;}
+ assert(Mechanism_Command("US",2));
+ assert(yaw.state==DM_WAIT_OFF&&!yaw.point_arrived);
  puts("PASS normal remote: compact normal arm, yaw5000 vector capability, MCU owns shaping, unstaged continuous intent");return 0;
 }

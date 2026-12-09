@@ -65,6 +65,7 @@ bool MP_YawTrialIntentValid(uint32_t run){return trial_pending==run&&run!=0;}
 bool MP_SetYawTrial(uint32_t run,uint32_t now){(void)now;trial_calls++;trial_run=run;if(!busy&&!faulted&&still){trial_pending=run;return true;}return false;}
 bool MP_SetYawPointTrial(float delta,uint32_t now){(void)delta;(void)now;return false;}
 bool MP_SetYawPointHold(float delta,uint32_t now){(void)delta;(void)now;return false;}
+void MP_GetYawPointStatus(MP_YawPointStatus *s,uint32_t now){(void)now;memset(s,0,sizeof(*s));}
 static unsigned diagnostics_calls;
 void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t t){
  (void)t;diagnostics_calls++;memset(d,0,sizeof(*d));

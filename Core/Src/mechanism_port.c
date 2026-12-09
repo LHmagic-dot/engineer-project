@@ -913,6 +913,14 @@ void MP_Service(uint32_t now){
 
 }
 static int32_t milli(float v){return (int32_t)(v*1000.0f);}
+void MP_GetYawPointStatus(MP_YawPointStatus *s,uint32_t now){
+ if(!s)return;
+ bool fresh=yaw.have_feedback&&(uint32_t)(now-yaw.last_rx)<DM_FEEDBACK_MS;
+ *s=(MP_YawPointStatus){.state=(uint8_t)yaw.state,.fault=(uint8_t)yaw.fault,.valid=fresh,
+  .holding=yaw.state==DM_HOLDING,.arrived=fresh&&yaw.state==DM_HOLDING&&yaw.point_arrived,
+  .goal_urad=yaw_micro(yaw.target_position),.error_urad=yaw.have_feedback?yaw_micro(yaw.target_position-yaw.feedback.position):0,
+  .velocity_mrad_s=milli(yaw.feedback.velocity),.feedback_at=yaw.last_rx};
+}
 void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
  if(!d)return;
  memset(d,0,sizeof(*d));
@@ -966,6 +974,7 @@ void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
  d->yaw_point_delay_ms=RC_YAW_POINT_DELAY_MS;
  d->yaw_remote=RC_YAW_HIGH_SPEED_OPERATION;
  d->yaw_holding=yaw.state==DM_HOLDING;d->yaw_arrived=yaw.point_arrived;
+ d->yaw_settle_tolerance=yaw.settle_tolerance;
  d->yaw_trial_pending_ms=yaw.trial_pending_ms;d->yaw_trial_run_ms=yaw.trial_run_ms;
  d->yaw_trial_window_active=yaw.trial_window_active?1u:0u;d->yaw_trial_limit_ms=DM_TRIAL_ENABLE_MS;
  d->yaw_run_at=yaw.run_at;d->yaw_enabled_at=yaw.enabled_at;

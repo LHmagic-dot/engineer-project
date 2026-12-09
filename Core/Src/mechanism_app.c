@@ -94,14 +94,14 @@ static uint32_t native_bits(float value){uint32_t bits;memcpy(&bits,&value,sizeo
 static void report_yaw_native(void){
  MP_Diagnostics d;MP_GetDiagnostics(&d,HAL_GetTick());char out[512];
  /* Floats as IEEE754 bits avoid loss of tiny ACC values and integer overflow. */
- (void)snprintf(out,sizeof out,"UN,mode=%u,verified=%u,gr=%08lX,acc=%08lX,dec=%08lX,max=%08lX,skp=%08lX,ski=%08lX,pkp=%08lX,pki=%08lX,damp=%08lX,bw=%08lX,brake=%lu,budget=%lu,pending=%lu,trial=%lu,limit=%lu,active=%u,run_at=%lu,enable_at=%lu,now=%lu,dwell=%u,stop_at=%lu,vcap=%08lX,rawcap=%08lX,legcap=%08lX,positioning=%u,point=%u,delta=%ld,delay=%lu,remote=%u,holding=%u,arrived=%u\r",
+ (void)snprintf(out,sizeof out,"UN,mode=%u,verified=%u,gr=%08lX,acc=%08lX,dec=%08lX,max=%08lX,skp=%08lX,ski=%08lX,pkp=%08lX,pki=%08lX,damp=%08lX,bw=%08lX,brake=%lu,budget=%lu,pending=%lu,trial=%lu,limit=%lu,active=%u,run_at=%lu,enable_at=%lu,now=%lu,dwell=%u,stop_at=%lu,vcap=%08lX,rawcap=%08lX,legcap=%08lX,positioning=%u,point=%u,delta=%ld,delay=%lu,remote=%u,holding=%u,arrived=%u,tol=%08lX\r",
   d.yaw_mode,d.yaw_mode_verified,(unsigned long)native_bits(d.yaw_gear_ratio),
   (unsigned long)native_bits(d.yaw_native_accel),(unsigned long)native_bits(d.yaw_native_decel),(unsigned long)native_bits(d.yaw_native_max_speed),
   (unsigned long)native_bits(d.yaw_speed_kp),(unsigned long)native_bits(d.yaw_speed_ki),(unsigned long)native_bits(d.yaw_position_kp),(unsigned long)native_bits(d.yaw_position_ki),
   (unsigned long)native_bits(d.yaw_damping),(unsigned long)native_bits(d.yaw_filter_bw),
   (unsigned long)d.yaw_stop_duration_ms,(unsigned long)d.yaw_stop_budget_ms,
   (unsigned long)d.yaw_trial_pending_ms,(unsigned long)d.yaw_trial_run_ms,(unsigned long)d.yaw_trial_limit_ms,(unsigned)d.yaw_trial_window_active,
-  (unsigned long)d.yaw_run_at,(unsigned long)d.yaw_enabled_at,(unsigned long)HAL_GetTick(),(unsigned)d.yaw_trial_dwell_complete,(unsigned long)d.yaw_trial_stop_at,(unsigned long)native_bits(d.yaw_command_limit),(unsigned long)native_bits(d.yaw_raw_speed_limit),(unsigned long)native_bits(d.yaw_trial_travel_limit),(unsigned)d.yaw_positioning,(unsigned)d.yaw_point,(long)d.yaw_point_delta_urad,(unsigned long)d.yaw_point_delay_ms,(unsigned)d.yaw_remote,(unsigned)d.yaw_holding,(unsigned)d.yaw_arrived);
+  (unsigned long)d.yaw_run_at,(unsigned long)d.yaw_enabled_at,(unsigned long)HAL_GetTick(),(unsigned)d.yaw_trial_dwell_complete,(unsigned long)d.yaw_trial_stop_at,(unsigned long)native_bits(d.yaw_command_limit),(unsigned long)native_bits(d.yaw_raw_speed_limit),(unsigned long)native_bits(d.yaw_trial_travel_limit),(unsigned)d.yaw_positioning,(unsigned)d.yaw_point,(long)d.yaw_point_delta_urad,(unsigned long)d.yaw_point_delay_ms,(unsigned)d.yaw_remote,(unsigned)d.yaw_holding,(unsigned)d.yaw_arrived,(unsigned long)native_bits(d.yaw_settle_tolerance));
  Uart1_Puts(out);
 }
 void Mechanism_Init(void){compact_acks=false;trial_session_run=0;MP_Init();MR_Config c={0,150,2000,MP_Output,0};MR_Init(&state,c);PV_Init(&parallel,MP_Output,0);clear_fault_diagnostic();}
@@ -143,6 +143,13 @@ bool Mechanism_Command(const char *s,unsigned n){
  if(!n||s[0]!='U')return false;
  /* A read/rejected read must neither service nor cancel the motion session. */
  if(n>=2&&s[1]=='Y'){report_yaw_trace(s,n);return true;}
+ if(n==2&&s[1]=='P'){
+  MP_YawPointStatus d;MP_GetYawPointStatus(&d,HAL_GetTick());char out[160];
+  (void)snprintf(out,sizeof out,"UP,s=%u,f=%u,valid=%u,h=%u,a=%u,g=%ld,e=%ld,v=%ld,t=%lu\r",
+   (unsigned)d.state,(unsigned)d.fault,(unsigned)d.valid,(unsigned)d.holding,(unsigned)d.arrived,
+   (long)d.goal_urad,(long)d.error_urad,(long)d.velocity_mrad_s,(unsigned long)d.feedback_at);
+  Uart1_Puts(out);return true;
+ }
  uint32_t now=HAL_GetTick();bool ok=false;
  /* Hard emergency preempts service so no pending motion is dispatched first. */
  if(n==2&&s[1]=='X'){

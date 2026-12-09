@@ -33,6 +33,7 @@ typedef struct {
  int32_t yaw_point_delta_urad;
  uint32_t yaw_point_delay_ms;
  uint8_t yaw_holding,yaw_arrived;
+ float yaw_settle_tolerance;
  uint32_t yaw_trial_stop_at;
  uint32_t yaw_last_rx;
  int32_t yaw_supply_uv_mv,yaw_supply_mv; /* -1 if unavailable/non-finite */
@@ -70,6 +71,12 @@ void MP_Init(void);
 void MP_Service(uint32_t now);
 void MP_OnCan(const CanFrame_t *frame,uint32_t now);
 void MP_GetDiagnostics(MP_Diagnostics *diagnostics,uint32_t now);
+typedef struct {
+ uint8_t state,fault,valid,holding,arrived;
+ int32_t goal_urad,error_urad,velocity_mrad_s;uint32_t feedback_at;
+} MP_YawPointStatus;
+/* Pure snapshot: no CAN queries, output dispatch or controller advancement. */
+void MP_GetYawPointStatus(MP_YawPointStatus *status,uint32_t now);
 uint8_t MP_ReadyMask(uint32_t now);
 void MP_Limits(uint8_t *negative,uint8_t *positive);
 bool MP_Output(void *context,unsigned axis,int16_t effort);
