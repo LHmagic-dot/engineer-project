@@ -6,7 +6,7 @@ from mechanism_client import ManualClient
 from parallel_client import ParallelClient
 from extension_prepare import ExtensionPreparation
 
-KEYBOARD_AXIS_EFFORTS=(1000,150,150)
+KEYBOARD_AXIS_EFFORTS=(5000,150,150)
 
 def keyboard_client(write,before_start):
     return ParallelClient(write,before_start,axis_efforts=KEYBOARD_AXIS_EFFORTS)
@@ -34,6 +34,7 @@ class MechanismPanel:
         self.buttons=[]
         self.labels=[]
         self.last_status=None
+        self.last_ack=None
         self.bridge=None
         self.last_query=0.0
         self.fault_requested_at=None
@@ -103,7 +104,7 @@ class MechanismPanel:
         self.summary=tk.StringVar(value='未连接 · CAN2 1M · 按住遥控')
         ttk.Label(body,textvariable=self.summary).grid(row=0,column=0,columnspan=5,sticky='w',pady=(0,12))
         self.buttons=[];self.labels=[]
-        ttk.Label(body,text='键盘默认：回转 0.1rad/s · 升降/伸缩 1.5RPM\nJ 回转 / K 升降 / L 伸缩，可同时按住 · Shift+新按键反向，按住期间方向锁存\n松一键仅停该轴 · 空格 / Esc 全停 · 鼠标同档单轴 · 无外接行程限位',foreground='#9b3b00').grid(row=8,column=0,columnspan=5,sticky='w',pady=(10,0))
+        ttk.Label(body,text='键盘默认：回转 0.5rad/s · 升降/伸缩 1.5RPM\nJ 回转 / K 升降 / L 伸缩，可同时按住 · Shift+新按键反向，按住期间方向锁存\n松一键仅停该轴 · 空格 / Esc 全停 · 鼠标同档单轴 · 无外接行程限位',foreground='#9b3b00').grid(row=8,column=0,columnspan=5,sticky='w',pady=(10,0))
         for a,(name,device,negative,positive) in enumerate(AXES):
             ttk.Label(body,text=name,width=12).grid(row=a+1,column=0,sticky='w',pady=8)
             ttk.Label(body,text=device,width=30).grid(row=a+1,column=1,sticky='w')
@@ -151,7 +152,7 @@ class MechanismPanel:
                 self.app.log('机构反馈未就绪，请等待在线状态。');return 'break'
             if s['fault']:
                 self.app.log('机构故障锁定，请先查看原因并复位故障。');return 'break'
-            if s['yprobe']:
+            if s['yprobe'] and not self.parallel.allow_probe:
                 self.app.log('主控是调试验证固件，日常运动已禁用。');return 'break'
             if s['ready']&7!=7:
                 self.app.log('先使能 ID5 / ID6，等待回转、升降、伸缩三轴准备完成后再遥控。');return 'break'
@@ -169,7 +170,7 @@ class MechanismPanel:
                 self.parallel.sample({axis},direction<0,now)
                 accepted=self.parallel.busy()
                 if accepted:
-                    self.mouse_intent=(axis,direction*KEYBOARD_AXIS_EFFORTS[axis]);self.mouse_session=True
+                    self.mouse_intent=(axis,self.parallel.values[axis]);self.mouse_session=True
             else:accepted=self.client.press(axis,direction,now)
             if accepted:self.held_button=button
             else:self.app.log('机构拒绝运动：检查就绪状态与限位。')
@@ -260,7 +261,7 @@ class MechanismPanel:
                 self.preparation.cancel('ID6 准备已取消：串口连接改变',send=False)
                 self.client=ManualClient(self.write)
                 self.parallel=keyboard_client(self.write,self.prepare_keyboard)
-                self.held_button=None;self.bridge=bridge;self.last_status=None
+                self.held_button=None;self.bridge=bridge;self.last_status=None;self.last_ack=None
                 self.fault_requested_at=None;self.last_fault_entry=None;self.fault_text=''
                 self.fault_source=None;self.last_fault_detail=None
                 self.mouse_intent=None;self.mouse_session=False
@@ -269,6 +270,9 @@ class MechanismPanel:
                 entry=getattr(bridge,'mechanism_status',None)
                 if entry is not None and entry is not self.last_status:
                     self.last_status=entry;self.client.receive(entry[1],entry[0]);self.parallel.receive(entry[1],entry[0])
+                ack=getattr(bridge,'mechanism_ack',None)
+                if ack is not None and ack is not self.last_ack:
+                    self.last_ack=ack;self.client.receive(ack[1],ack[0]);self.parallel.receive(ack[1],ack[0])
                 self.update_fault(bridge,now)
                 self.update_fault_detail(bridge)
                 preparing=self.preparation.active

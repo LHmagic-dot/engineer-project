@@ -29,7 +29,10 @@ typedef struct {
  float yaw_speed_kp,yaw_speed_ki,yaw_position_kp,yaw_position_ki,yaw_damping,yaw_filter_bw;
  uint32_t yaw_stop_duration_ms,yaw_stop_budget_ms;
  uint32_t yaw_trial_pending_ms,yaw_trial_run_ms,yaw_trial_limit_ms,yaw_run_at,yaw_enabled_at;
- uint8_t yaw_trial_window_active,yaw_trial_dwell_complete;
+ uint8_t yaw_trial_window_active,yaw_trial_dwell_complete,yaw_positioning,yaw_point,yaw_remote;
+ int32_t yaw_point_delta_urad;
+ uint32_t yaw_point_delay_ms;
+ uint8_t yaw_holding,yaw_arrived;
  uint32_t yaw_trial_stop_at;
  uint32_t yaw_last_rx;
  int32_t yaw_supply_uv_mv,yaw_supply_mv; /* -1 if unavailable/non-finite */
@@ -74,6 +77,8 @@ bool MP_ChassisStill(uint32_t now);
 bool MP_ChassisStoppedSince(uint32_t now,uint32_t since);
 bool MP_VerifyYawStopped(uint32_t now);
 bool MP_SetYawTrial(uint32_t run_ms,uint32_t now);
+bool MP_SetYawPointTrial(float delta,uint32_t now);
+bool MP_SetYawPointHold(float delta,uint32_t now);
 uint32_t MP_YawTrialLimit(void);
 uint8_t MP_YawControlMode(void);
 uint32_t MP_YawRequiredTrialRun(void);

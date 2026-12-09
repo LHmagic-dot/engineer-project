@@ -5,13 +5,16 @@
 #ifndef RC_YAW_HIGH_SPEED_TRIAL
 #define RC_YAW_HIGH_SPEED_TRIAL 0
 #endif
+#ifndef RC_YAW_HIGH_SPEED_OPERATION
+#define RC_YAW_HIGH_SPEED_OPERATION 0
+#endif
 #ifndef RC_YAW_COMMAND_MAX_EFFORT
 #define RC_YAW_COMMAND_MAX_EFFORT 1000
 #endif
 #if RC_YAW_COMMAND_MAX_EFFORT != 1000 && RC_YAW_COMMAND_MAX_EFFORT != 5000
 #error "Unsupported yaw command capability"
 #endif
-#if RC_YAW_COMMAND_MAX_EFFORT > 1000 && !RC_YAW_HIGH_SPEED_TRIAL
+#if RC_YAW_COMMAND_MAX_EFFORT > 1000 && !(RC_YAW_HIGH_SPEED_TRIAL || RC_YAW_HIGH_SPEED_OPERATION)
 #error "Higher yaw command capability requires the bounded high-speed profile"
 #endif
 #define MR_YAW_MAX_EFFORT RC_YAW_COMMAND_MAX_EFFORT

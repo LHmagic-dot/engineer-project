@@ -1,5 +1,5 @@
 """Three-axis complete-vector lease. No keyboard, serial or Tk dependencies."""
-from mechanism_client import parse_status
+from mechanism_client import parse_status,parse_ack
 
 
 class ParallelClient:
@@ -12,8 +12,8 @@ class ParallelClient:
         self.effort = effort
         if axis_efforts is not None:
             if (not isinstance(axis_efforts,(tuple,list)) or len(axis_efforts)!=3 or
-                    any(type(v) is not int or not 1<=v<=(1000 if a==0 else 250) for a,v in enumerate(axis_efforts))):
-                raise ValueError('axis efforts require yaw 1..1000 and steppers 1..250')
+                    any(type(v) is not int or not 1<=v<=(5000 if a==0 else 250) for a,v in enumerate(axis_efforts))):
+                raise ValueError('axis efforts require yaw 1..5000 and steppers 1..250')
             axis_efforts=tuple(axis_efforts)
         self.axis_efforts=axis_efforts
         self.status = None
@@ -27,6 +27,7 @@ class ParallelClient:
         self.in_flight = False
         self.last_tick = None
         self.last_send = -1000.0
+        self.compact_active = False
 
     def busy(self):
         return self.phase != 'idle'
@@ -38,6 +39,7 @@ class ParallelClient:
         self.keys = set()
         self.blocked = True
         self.in_flight = False
+        self.compact_active = False
         self.last_tick = None
         if send and had_session:
             self.write('US\r')
@@ -46,11 +48,18 @@ class ParallelClient:
         # While active, vm also includes an axis waiting for its zero-speed
         # proof before a queued restart. Firmware owns that per-axis gate.
         available = s['ready'] | (s['vm'] if self.phase == 'active' else 0)
-        return all(not value or (available & (1 << axis) and
+        return all(not value or (abs(value)<=(s.get('ymax',1000) if axis==0 else 250) and available & (1 << axis) and
                    not s['neg' if value < 0 else 'pos'] & (1 << axis))
                    for axis, value in enumerate(self.values))
 
     def receive(self, line, now):
+        ack=parse_ack(line)
+        if ack is not None:
+            if self.phase=='active' and self.compact_active:
+                if (self.last_tick is not None and now-self.last_tick>=.12 or self.in_flight and now-self.last_send>=.12):
+                    self.cancel();return
+                if ack==('V',self.token,self.sequence):self.in_flight=False
+            return
         s = parse_status(line)
         if s is None:
             return
@@ -103,6 +112,7 @@ class ParallelClient:
                 self.values[axis] = 0
             elif axis in new_keys:
                 effort=self.effort if self.axis_efforts is None else self.axis_efforts[axis]
+                if axis==0:effort=min(effort,self.status.get('ymax',1000) if self.status else 1000)
                 self.values[axis] = -effort if shift else effort
         if self.phase == 'arming' and not keys:
             self.cancel()
@@ -128,7 +138,8 @@ class ParallelClient:
             self.arm_at = now
             self.last_tick = now
             self.last_send = -1000.0
-            self.write('UB\r')
+            self.compact_active=bool(s.get('uack',0))
+            self.write('UBC\r' if self.compact_active else 'UB\r')
 
     def tick(self, now):
         if not self.busy():

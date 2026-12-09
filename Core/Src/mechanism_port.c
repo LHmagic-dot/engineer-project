@@ -446,26 +446,27 @@ bool MP_GetYawReadback(uint8_t *reg,uint32_t *raw,uint32_t *at,uint32_t now){
  *reg=yaw_read_reg;*raw=yaw_read_raw;*at=yaw_read_at;
  return yaw_read_valid&&(uint32_t)(now-yaw_read_at)<1000u;
 }
-uint32_t MP_YawRequiredTrialRun(void){return RC_YAW_HIGH_SPEED_TRIAL?DM_HIGH_TRIAL_RUN_MS:0;}
+uint32_t MP_YawRequiredTrialRun(void){return DM_HIGH_SPEED_ENABLED?DM_HIGH_TRIAL_RUN_MS:0;}
 uint8_t MP_YawControlMode(void){return DM_NATIVE_MODE;}
 uint32_t MP_YawTrialLimit(void){return DM_TRIAL_ENABLE_MS;}
 uint32_t MP_YawTrialPendingMs(uint32_t now){
  if(MP_Busy()||MP_Fault()||yaw.state!=DM_DONE||yaw.armed||!yaw.prepared||!yaw.mode_verified||yaw.mode_uncertain||yaw.mode!=DM_NATIVE_MODE||
     !yaw.have_feedback||yaw.feedback.status||fabsf(yaw.feedback.velocity)>=.01f||(uint32_t)(now-yaw.last_rx)>=300u)return 0;
- return (RC_YAW_HIGH_SPEED_TRIAL?yaw.trial_pending_ms==DM_HIGH_TRIAL_RUN_MS:(yaw.trial_pending_ms==250||yaw.trial_pending_ms==500))?yaw.trial_pending_ms:0;
+ return DM_TrialIntentValid(&yaw,yaw.trial_pending_ms)?yaw.trial_pending_ms:0;
 }
 bool MP_YawTrialIntentValid(uint32_t run_ms){
- if(RC_YAW_HIGH_SPEED_TRIAL?run_ms!=DM_HIGH_TRIAL_RUN_MS:(run_ms!=250&&run_ms!=500))return false;
- if(yaw.trial_pending_ms==run_ms)return yaw.state==DM_DONE&&yaw.prepared&&yaw.mode_verified&&!yaw.mode_uncertain;
- return yaw.trial_run_ms==run_ms&&(DM_Active(&yaw)||yaw.state==DM_DONE);
+ return DM_TrialIntentValid(&yaw,run_ms);
 }
-bool MP_SetYawTrial(uint32_t run_ms,uint32_t now){
+static bool yaw_trial_stage_allowed(uint32_t now){
  if(MP_Busy()||MP_Fault()||step_moving||servo_started||!MP_ChassisStill(now))return false;
  if(diag_speed_valid!=3||diag_speed_rpm10[0]||diag_speed_rpm10[1]||
     stationary_samples[0]<2||stationary_samples[1]<2||
     (uint32_t)(now-diag_speed_at[0])>=200u||(uint32_t)(now-diag_speed_at[1])>=200u)return false;
- return DM_SetManualTrial(&yaw,run_ms,now);
+ return true;
 }
+bool MP_SetYawTrial(uint32_t run_ms,uint32_t now){return yaw_trial_stage_allowed(now)&&DM_SetManualTrial(&yaw,run_ms,now);}
+bool MP_SetYawPointTrial(float delta,uint32_t now){return yaw_trial_stage_allowed(now)&&DM_SetPointTrial(&yaw,delta,now);}
+bool MP_SetYawPointHold(float delta,uint32_t now){return yaw_trial_stage_allowed(now)&&DM_SetPointHold(&yaw,delta,now);}
 static bool extend_settings_allowed(bool require_encoder,uint32_t now){
  if(calibration_active||mode_waiting||pid_waiting||pid_write_waiting||pid_unverified||
     DM_Active(&yaw)||step_moving||step_stopping||step_enabling||servo_started||MP_Fault()||!MP_ChassisStill(now))return false;
@@ -830,7 +831,8 @@ void MP_Service(uint32_t now){
   if((uint32_t)(now-pending_at[i])>=20u){if(!can2_fault){can_fault_age=now-pending_at[i];can_fault_owner=pending_owner[i];can_fault_command=pending_command[i];}can_fault(4);abort_owner(pending_owner[i]);}
  }
  uint8_t negative,positive;MP_Limits(&negative,&positive);
- if(DM_Active(&yaw)&&((yaw.command_velocity<0&&(negative&1u))||(yaw.command_velocity>0&&(positive&1u))))DM_Emergency(&yaw,DM_EMERGENCY,now);
+ if(DM_Active(&yaw)&&(((yaw.command_velocity<0||yaw.servo_velocity<0)&&(negative&1u))||
+    ((yaw.command_velocity>0||yaw.servo_velocity>0)&&(positive&1u))))DM_Emergency(&yaw,DM_EMERGENCY,now);
  if(can2_fault){
   step_prepared=0;
   if(DM_Active(&yaw))DM_Emergency(&yaw,DM_TX_ERROR,now);
@@ -959,6 +961,11 @@ void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
  d->yaw_position_kp=yaw.native_position_kp;d->yaw_position_ki=yaw.native_position_ki;
  d->yaw_damping=yaw.native_damping;d->yaw_filter_bw=yaw.native_filter_bw;
  d->yaw_stop_duration_ms=yaw.stop_duration_ms;d->yaw_stop_budget_ms=yaw.stop_budget_ms;
+ d->yaw_positioning=DM_UsesPositionTarget(&yaw)?1u:0u;
+ d->yaw_point=yaw.point_pending||yaw.point_active;d->yaw_point_delta_urad=(int32_t)lroundf(yaw.point_plan.delta*1e6f);
+ d->yaw_point_delay_ms=RC_YAW_POINT_DELAY_MS;
+ d->yaw_remote=RC_YAW_HIGH_SPEED_OPERATION;
+ d->yaw_holding=yaw.state==DM_HOLDING;d->yaw_arrived=yaw.point_arrived;
  d->yaw_trial_pending_ms=yaw.trial_pending_ms;d->yaw_trial_run_ms=yaw.trial_run_ms;
  d->yaw_trial_window_active=yaw.trial_window_active?1u:0u;d->yaw_trial_limit_ms=DM_TRIAL_ENABLE_MS;
  d->yaw_run_at=yaw.run_at;d->yaw_enabled_at=yaw.enabled_at;

@@ -32,8 +32,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
 
 # Core project settings
 project(${CMAKE_PROJECT_NAME})
-set(RC_YAW_NATIVE_PROFILE "factory" CACHE STRING "Native commissioning profile: factory, ki001, ki002, kp2, baseline, speed, speed_p_only or speed_high")
-if(NOT RC_YAW_NATIVE_PROFILE MATCHES "^(factory|ki001|ki002|kp2|baseline|speed|speed_p_only|speed_high)$")
+set(RC_YAW_NATIVE_PROFILE "speed_remote" CACHE STRING "Native commissioning profile: factory, ki001, ki002, kp2, baseline, speed, speed_p_only, speed_high, speed_teleop, speed_teleop_bw80, speed_point_delay18, speed_remote_trial or speed_remote")
+if(NOT RC_YAW_NATIVE_PROFILE MATCHES "^(factory|ki001|ki002|kp2|baseline|speed|speed_p_only|speed_high|speed_teleop|speed_teleop_bw80|speed_point_delay18|speed_remote_trial|speed_remote)$")
     message(FATAL_ERROR "Unknown native profile")
 endif()
 if(RC_YAW_NATIVE_PROFILE MATCHES "^speed")
@@ -85,6 +85,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/mechanism_port.c
     Core/Src/actuator_frames.c
     Core/Src/dm_j4310_yaw_guard.c
+    Core/Src/yaw_point_plan.c
+    Core/Src/velocity_reference.c
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_i2c.c
 )
 
@@ -102,13 +104,21 @@ elseif(RC_YAW_NATIVE_PROFILE STREQUAL "speed_p_only")
     target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.0f RC_YAW_NATIVE_KP_TUNING=1 RC_YAW_NATIVE_KP_ASR=0.00744f RC_YAW_NATIVE_SPEED_SERVO=1)
 elseif(RC_YAW_NATIVE_PROFILE STREQUAL "speed_high")
     target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.002f RC_YAW_NATIVE_KP_TUNING=1 RC_YAW_NATIVE_KP_ASR=0.00744f RC_YAW_NATIVE_SPEED_SERVO=1 RC_YAW_HIGH_SPEED_TRIAL=1 RC_YAW_COMMAND_MAX_EFFORT=5000)
+elseif(RC_YAW_NATIVE_PROFILE STREQUAL "speed_teleop")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.002f RC_YAW_NATIVE_KP_TUNING=1 RC_YAW_NATIVE_KP_ASR=0.00744f RC_YAW_NATIVE_SPEED_SERVO=1 RC_YAW_HIGH_SPEED_TRIAL=1 RC_YAW_COMMAND_MAX_EFFORT=5000 RC_YAW_TELEOP_VELOCITY=1 RC_YAW_NATIVE_BW_TUNING=1 RC_YAW_NATIVE_BW_HZ=40.0f)
+elseif(RC_YAW_NATIVE_PROFILE MATCHES "^speed_remote")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.002f RC_YAW_NATIVE_KP_TUNING=1 RC_YAW_NATIVE_KP_ASR=0.00744f RC_YAW_NATIVE_SPEED_SERVO=1 RC_YAW_HIGH_SPEED_OPERATION=1 RC_YAW_COMMAND_MAX_EFFORT=5000 RC_YAW_TELEOP_VELOCITY=1 RC_YAW_NATIVE_BW_TUNING=1 RC_YAW_NATIVE_BW_HZ=40.0f RC_YAW_POINT_DELAY_MS=18)
+elseif(RC_YAW_NATIVE_PROFILE STREQUAL "speed_point_delay18")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.002f RC_YAW_NATIVE_KP_TUNING=1 RC_YAW_NATIVE_KP_ASR=0.00744f RC_YAW_NATIVE_SPEED_SERVO=1 RC_YAW_HIGH_SPEED_TRIAL=1 RC_YAW_COMMAND_MAX_EFFORT=5000 RC_YAW_TELEOP_VELOCITY=1 RC_YAW_NATIVE_BW_TUNING=1 RC_YAW_NATIVE_BW_HZ=40.0f RC_YAW_POINT_DELAY_MS=18)
+elseif(RC_YAW_NATIVE_PROFILE STREQUAL "speed_teleop_bw80")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.002f RC_YAW_NATIVE_KP_TUNING=1 RC_YAW_NATIVE_KP_ASR=0.00744f RC_YAW_NATIVE_SPEED_SERVO=1 RC_YAW_HIGH_SPEED_TRIAL=1 RC_YAW_COMMAND_MAX_EFFORT=5000 RC_YAW_TELEOP_VELOCITY=1 RC_YAW_NATIVE_BW_TUNING=1 RC_YAW_NATIVE_BW_HZ=80.0f)
 endif()
 
 # The localization adapter owns I2C1 without modifying CubeMX-generated config.
 # Apply consistently to the executable and generated HAL driver targets.
 target_compile_definitions(stm32cubemx INTERFACE HAL_I2C_MODULE_ENABLED)
 set_source_files_properties(Core/Src/x_step_observer.c Core/Src/x_step_tracker.c Core/Src/mechanism_parallel.c Core/Src/mechanism_remote.c Core/Src/mechanism_app.c
- Core/Src/mechanism_port.c Core/Src/actuator_frames.c Core/Src/dm_j4310_yaw_guard.c
+ Core/Src/mechanism_port.c Core/Src/actuator_frames.c Core/Src/dm_j4310_yaw_guard.c Core/Src/yaw_point_plan.c Core/Src/velocity_reference.c
  PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-fstack-usage")
 
 # Add include paths
@@ -119,7 +129,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     RC_YAW_NATIVE_POSITION_VELOCITY=1
-    RC_YAW_COMMISSIONING=1
+    RC_YAW_COMMISSIONING=$<IF:$<STREQUAL:${RC_YAW_NATIVE_PROFILE},speed_remote>,0,1>
     # Add user defined symbols
 )
 

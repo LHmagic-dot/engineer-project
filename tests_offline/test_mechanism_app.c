@@ -63,6 +63,8 @@ static unsigned trial_calls,trial_run,trial_pending;
 uint32_t MP_YawTrialPendingMs(uint32_t now){(void)now;return !busy&&!faulted&&still?trial_pending:0;}
 bool MP_YawTrialIntentValid(uint32_t run){return trial_pending==run&&run!=0;}
 bool MP_SetYawTrial(uint32_t run,uint32_t now){(void)now;trial_calls++;trial_run=run;if(!busy&&!faulted&&still){trial_pending=run;return true;}return false;}
+bool MP_SetYawPointTrial(float delta,uint32_t now){(void)delta;(void)now;return false;}
+bool MP_SetYawPointHold(float delta,uint32_t now){(void)delta;(void)now;return false;}
 static unsigned diagnostics_calls;
 void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t t){
  (void)t;diagnostics_calls++;memset(d,0,sizeof(*d));
@@ -273,6 +275,11 @@ int main(void){
   snprintf(h,sizeof h,"UH%08lX00011+00FA",(unsigned long)token);command(h);
   assert(!state.armed&&strstr(reply,"ok=0")&&output_calls==outs);}
  trial_pending=0;
+ clock_ms+=1000;command("UR");command("UAC");assert(state.armed&&compact_acks);
+ {char h[32];snprintf(h,sizeof h,"UH%08lX00010+00FA",(unsigned long)token);command(h);assert(!strncmp(reply,"UK,H,",5));}
+ command("US");assert(!compact_acks);command("UBC");assert(parallel.armed&&compact_acks);
+ {char v[40];snprintf(v,sizeof v,"UV%08lX0001+00FA+0000+0000",(unsigned long)token);command(v);assert(!strncmp(reply,"UK,V,",5));
+  command(v);assert(!parallel.armed&&!strncmp(reply,"U,ok=0",6));}
  puts("PASS real mechanism protocol: ready gates, tokens, replay, limits, wheel interlock, timeout");
  return 0;
 }

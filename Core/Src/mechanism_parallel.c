@@ -36,7 +36,7 @@ bool PV_Command(PV_State *s,uint16_t seq,const int16_t value[3],uint32_t now){
  if((uint32_t)(now-s->last_command)>=150u){fault(s,PV_COMMAND_TIMEOUT,255,now);return false;}
  uint16_t delta=(uint16_t)(seq-s->sequence);
  if(s->have_sequence&&(!delta||delta>=0x8000u))return false;
- for(unsigned a=0;a<3;a++){int limit=a==MR_YAW?1000:250;if(value[a]<-limit||value[a]>limit)return false;}
+ for(unsigned a=0;a<3;a++){int limit=a==MR_YAW?MR_YAW_MAX_EFFORT:250;if(value[a]<-limit||value[a]>limit)return false;}
  memcpy(s->target,value,sizeof s->target);s->sequence=seq;s->have_sequence=true;s->last_command=now;return true;
 }
 void PV_Poll(PV_State *s,uint32_t now,uint8_t ready,uint8_t stopped){
@@ -57,7 +57,8 @@ void PV_Poll(PV_State *s,uint32_t now,uint8_t ready,uint8_t stopped){
   if(s->phase[a]!=1)continue;
   if(!(ready&(1u<<a))){fault(s,PV_NOT_READY,a,now);return;}
   float goal=s->target[a];if(goal*s->direction[a]<0)goal=0;
-  (void)PV_FilterStep(&s->filter[a],goal,(float)dt*.001f,a==MR_YAW?.08f:a==2?.12f:.16f);
+  if(RC_YAW_HIGH_SPEED_OPERATION&&a==MR_YAW)s->filter[a]=(PV_Filter){goal,goal,goal};
+  else (void)PV_FilterStep(&s->filter[a],goal,(float)dt*.001f,a==MR_YAW?.08f:a==2?.12f:.16f);
  }
  if((uint32_t)(now-s->last_dispatch)<13u)return;
  unsigned a=s->cursor;

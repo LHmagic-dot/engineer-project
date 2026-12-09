@@ -19,6 +19,12 @@
 #define RC_YAW_NATIVE_SPEED_SERVO 0
 #endif
 #define EXPECTED_NATIVE_MODE (RC_YAW_NATIVE_SPEED_SERVO?3:2)
+#ifndef RC_YAW_NATIVE_BW_TUNING
+#define RC_YAW_NATIVE_BW_TUNING 0
+#endif
+#ifndef RC_YAW_NATIVE_BW_HZ
+#define RC_YAW_NATIVE_BW_HZ 80.0f
+#endif
 static unsigned checks,failures;
 #define CHECK(x) do{checks++;if(!(x)){failures++;printf("FAIL %d: %s\n",__LINE__,#x);}}while(0)
 static uint32_t bits(float f){uint32_t u;memcpy(&u,&f,4);return u;}
@@ -29,7 +35,7 @@ typedef struct {
  DM_Frame frame[4096];uint32_t due[4096],sent_at[4096];bool cancelled_frame[4096];unsigned head,tail;
  uint32_t clock,mode,timeout;float gr,uv,bus,pmax,vmax,tmax,oc,acc,dec,maxspeed;
  float speedkp,speedki,poskp,poski,damping,bw,position,velocity,goal,relax;
- unsigned enables,disables,writes,position_frames;bool enabled,primed,cancelled,mode_written,ki_written,kp_written,drop_feedback,fail;
+ unsigned enables,disables,writes,position_frames;bool enabled,primed,cancelled,mode_written,ki_written,kp_written,bw_written,drop_feedback,fail;
  uint8_t drop_ack,wrong_ack,bad_readback;
 } Motor;
 static bool special(const DM_Frame *f){if(f->len!=8)return false;for(unsigned i=0;i<7;i++)if(f->data[i]!=255)return false;return true;}
@@ -37,7 +43,7 @@ static bool send(void *ctx,const DM_Frame *f){
  Motor *b=ctx;if(b->fail||b->tail>=4096)return false;
  CHECK(f->id<=0x7ff&&(f->len==4||f->len==8));
  if(f->id==0x7ff){CHECK(f->data[2]==0x33||f->data[2]==0x55);if(f->data[2]==0x55){
-  CHECK(!b->cancelled);CHECK(f->data[3]==0x16||f->data[3]==3||f->data[3]==9||f->data[3]==4||f->data[3]==5||f->data[3]==6||f->data[3]==0x0a||(RC_YAW_NATIVE_KI_TUNING&&f->data[3]==0x1a)||(RC_YAW_NATIVE_KP_TUNING&&f->data[3]==0x19));
+  CHECK(!b->cancelled);CHECK(f->data[3]==0x16||f->data[3]==3||f->data[3]==9||f->data[3]==4||f->data[3]==5||f->data[3]==6||f->data[3]==0x0a||(RC_YAW_NATIVE_KI_TUNING&&f->data[3]==0x1a)||(RC_YAW_NATIVE_KP_TUNING&&f->data[3]==0x19)||(RC_YAW_NATIVE_BW_TUNING&&f->data[3]==0x20));
  }}else if(special(f)){
   CHECK(f->data[7]==0xfc||f->data[7]==0xfd);
   if(f->data[7]==0xfc)CHECK(!b->cancelled);
@@ -67,6 +73,7 @@ static void write_reg(Motor *b,unsigned r,uint32_t u){CHECK(!b->enabled);b->writ
  case 0x16:b->vmax=value(u);CHECK(b->vmax==1);break;case 3:b->oc=value(u);CHECK(b->oc<=.100001f);break;
  case 9:b->timeout=u;CHECK(u==2000);break;case 4:b->acc=value(u);CHECK(b->acc<=DM_NATIVE_ACCEL_SETTING+.000001f&&b->acc>0);break;
  case 5:b->dec=value(u);CHECK(b->dec>=-DM_NATIVE_ACCEL_SETTING-.000001f&&b->dec<0);break;case 6:b->maxspeed=value(u);CHECK(b->maxspeed<=DM_NATIVE_MAX_SPEED_SETTING+.000001f);break;
+ case 0x20:CHECK(RC_YAW_NATIVE_BW_TUNING);b->bw_written=true;b->bw=value(u);CHECK(b->bw==(float)RC_YAW_NATIVE_BW_HZ);break;
  case 0x19:CHECK(RC_YAW_NATIVE_KP_TUNING);b->kp_written=true;b->speedkp=value(u);CHECK(b->speedkp==(float)RC_YAW_NATIVE_KP_ASR);break;
  case 0x1a:CHECK(RC_YAW_NATIVE_KI_TUNING);b->ki_written=true;b->speedki=value(u);CHECK(b->speedki==(float)RC_YAW_NATIVE_KI_ASR);break;
  case 0x0a:CHECK(u==EXPECTED_NATIVE_MODE);b->mode=u;b->mode_written=true;b->primed=false;b->goal=0;break;default:CHECK(false);break;}}
@@ -76,7 +83,7 @@ static void pump(DM_Controller *m,Motor *b,uint32_t now){
   unsigned i=b->head++;if(b->cancelled_frame[i])continue;DM_Frame f=b->frame[i];
   if(f.id==0x7ff){uint32_t u;
    if(f.data[2]==0x55){write_reg(b,f.data[3],le(f.data+4));u=le(f.data+4);if(b->drop_ack==f.data[3])continue;if(b->wrong_ack==f.data[3])u^=1u;}
-   else {u=readreg(b,f.data[3]);if(b->bad_readback&&(b->mode_written||(b->ki_written&&f.data[3]==0x1a)||(b->kp_written&&f.data[3]==0x19))&&b->bad_readback==f.data[3])u=f.data[3]==0x0a?1:(u==0?bits(1.0f):0);}
+   else {u=readreg(b,f.data[3]);if(b->bad_readback&&(b->mode_written||(b->ki_written&&f.data[3]==0x1a)||(b->kp_written&&f.data[3]==0x19)||(b->bw_written&&f.data[3]==0x20))&&b->bad_readback==f.data[3])u=f.data[3]==0x0a?1:(u==0?bits(1.0f):0);}
    f.id=m->config.master_id;f.len=8;for(unsigned k=0;k<4;k++)f.data[4+k]=(uint8_t)(u>>(8*k));DM_OnFrame(m,&f,now);
   }else if(f.id==DM_ControlId(1,(uint8_t)b->mode)){
    if(special(&f)){
@@ -109,9 +116,9 @@ static void test_packets(void){DM_Frame f;CHECK(DM_ControlId(1,1)==1&&DM_Control
 static void test_prepare(void){for(unsigned mode=1;mode<=4;mode++){
  DM_Controller m;Motor b;setup(&m,&b,mode);b.enabled=true;CHECK(DM_Prepare(&m,100));uint32_t t=100;
  for(unsigned i=0;i<200&&m.state!=DM_DONE&&m.state!=DM_FAULT;i++,t+=10)tick(&m,&b,t,false);
- CHECK(m.state==DM_DONE&&m.prepared&&m.mode_verified&&!m.mode_uncertain&&m.mode==EXPECTED_NATIVE_MODE);CHECK(b.writes==7u+(RC_YAW_NATIVE_KI_TUNING?1u:0u)+(RC_YAW_NATIVE_KP_TUNING?1u:0u)&&b.enables==0&&!b.enabled&&t<2100);
+ CHECK(m.state==DM_DONE&&m.prepared&&m.mode_verified&&!m.mode_uncertain&&m.mode==EXPECTED_NATIVE_MODE);CHECK(b.writes==7u+(RC_YAW_NATIVE_KI_TUNING?1u:0u)+(RC_YAW_NATIVE_KP_TUNING?1u:0u)+(RC_YAW_NATIVE_BW_TUNING?1u:0u)&&b.enables==0&&!b.enabled&&t<2100);
  CHECK(b.oc<=.1f&&b.vmax==1&&b.timeout==2000&&fabsf(b.acc-.004f)<1e-7f&&fabsf(b.dec+.004f)<1e-7f&&b.maxspeed<=1.2f);
- CHECK(m.native_speed_kp==(RC_YAW_NATIVE_KP_TUNING?(float)RC_YAW_NATIVE_KP_ASR:.00372f)&&m.native_position_kp==10&&m.native_filter_bw==20);}}
+ CHECK(m.native_speed_kp==(RC_YAW_NATIVE_KP_TUNING?(float)RC_YAW_NATIVE_KP_ASR:.00372f)&&m.native_position_kp==10&&m.native_filter_bw==(RC_YAW_NATIVE_BW_TUNING?(float)RC_YAW_NATIVE_BW_HZ:20));}}
 static void test_run_stop(void){DM_Controller m;Motor b;setup(&m,&b,1);uint32_t t=running(&m,&b),start=t;CHECK(b.enables==1&&b.primed);
  for(;t<start+500&&m.state==DM_RUNNING;t+=10)tick(&m,&b,t,true);
  CHECK(m.state==DM_RUNNING&&m.command_velocity>.09f);b.relax=.0004f;b.clock=t;DM_Stop(&m,t);float goal=m.final_target;
@@ -319,6 +326,17 @@ static void test_terminal_and_deadlines(void){
  DM_Poll(&m,t+budget);CHECK(m.state==DM_FAULT&&m.fault==DM_STOP_TIMEOUT);
  setup(&m,&b,1);m.config.kp=NAN;m.config.kd=NAN;CHECK(DM_Prepare(&m,100));
 }
+static void test_bandwidth_configuration(void){
+#if RC_YAW_NATIVE_BW_TUNING
+ for(unsigned scenario=0;scenario<3;scenario++){
+  DM_Controller m;Motor b;setup(&m,&b,3);
+  if(scenario==0){b.drop_ack=0x20;}if(scenario==1)b.wrong_ack=0x20;if(scenario==2)b.bad_readback=0x20;
+  CHECK(DM_Prepare(&m,100));uint32_t t=100;
+  for(unsigned i=0;i<250&&m.state!=DM_FAULT&&m.state!=DM_DONE;i++,t+=10)tick(&m,&b,t,false);
+  CHECK(m.state==DM_FAULT&&b.enables==0&&!b.mode_written);
+ }
+#endif
+}
 static void test_supply_minimum(void){
  /* Official V1.4 manual p7 requires >=20V for both24V and48V variants. */
  for(unsigned variant=0;variant<2;variant++)for(unsigned voltage=0;voltage<3;voltage++){
@@ -330,5 +348,5 @@ static void test_supply_minimum(void){
   else CHECK(m.state==DM_DONE&&m.prepared&&b.enables==0);
  }
 }
-int main(void){test_supply_minimum();test_trial_setter();test_trial_timing();test_trial_guards();test_trial_hard_boundary_and_cancel();test_trial_dwell_history();test_packets();DM_Controller m;Motor b;setup(&m,&b,1);CHECK(DM_Prepare(&m,100));if(!DM_Active(&m)){printf("%u checks, %u failures\n",checks,failures);return EXIT_FAILURE;}
+int main(void){test_bandwidth_configuration();test_supply_minimum();test_trial_setter();test_trial_timing();test_trial_guards();test_trial_hard_boundary_and_cancel();test_trial_dwell_history();test_packets();DM_Controller m;Motor b;setup(&m,&b,1);CHECK(DM_Prepare(&m,100));if(!DM_Active(&m)){printf("%u checks, %u failures\n",checks,failures);return EXIT_FAILURE;}
  test_prepare();test_run_stop();test_ki_configuration();test_kp_configuration();test_terminal_and_deadlines();test_receive_lease_boundary();test_cancels();test_failures();test_guards();test_wrap_and_proof();printf("%u checks, %u failures\n",checks,failures);return failures?EXIT_FAILURE:EXIT_SUCCESS;}

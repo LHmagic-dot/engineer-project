@@ -33,6 +33,7 @@ class SlcanBridge:
         self.telemetry = TelemetryStore()
         self.sensor_supported = False
         self.mechanism_status = None
+        self.mechanism_ack = None
         self.mechanism_diagnostics = None
         self.mechanism_fault = None
         self.mechanism_config = None
@@ -110,6 +111,9 @@ class SlcanBridge:
             self.mechanism_status = (time.monotonic(),line)
             if 'ok=0' in line.split(','):
                 self.mechanism_rejection = self.mechanism_status
+            return
+        if line.startswith('UK,'):
+            self.mechanism_ack = (time.monotonic(),line)
             return
         typed = {'UT,':'mechanism_diagnostics', 'UC,':'mechanism_config',
                  'UI,':'mechanism_info', 'UM,':'mechanism_mode', 'UF,':'mechanism_fault'}

@@ -51,7 +51,7 @@ try:
         def _write(self,text):self.writes.append(text)
     fake=FakeBridge();app.bridge=fake
     app.mechanisms.tick()
-    assert app.mechanisms.parallel.axis_efforts==(1000,150,150)
+    assert app.mechanisms.parallel.axis_efforts==(5000,150,150)
     assert all(not b.instate(['disabled']) for pair in app.mechanisms.buttons[:3] for b in pair)
     assert all(b.instate(['disabled']) for pair in app.mechanisms.buttons[3:] for b in pair)
     assert not any(x.startswith(('UJ','UE','UA')) for x in fake.writes)

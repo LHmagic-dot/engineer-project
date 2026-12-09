@@ -88,7 +88,7 @@ class ParallelTest(unittest.TestCase):
 
     def test_invalid_per_axis_profile_rejected(self):
         from parallel_client import ParallelClient
-        for profile in ((),(1,2),(1,2,3,4),(0,150,150),(1001,150,150),(1000,251,150),(1000,150,251),(True,150,150),(250,1.5,150)):
+        for profile in ((),(1,2),(1,2,3,4),(0,150,150),(5001,150,150),(1000,251,150),(1000,150,251),(True,150,150),(250,1.5,150)):
             with self.subTest(profile=profile), self.assertRaises(ValueError):
                 ParallelClient(self.sent.append,lambda:None,axis_efforts=profile)
 
@@ -261,6 +261,17 @@ class PanelKeyboardTest(unittest.TestCase):
         self.p.keyboard_eligible=lambda:True
         self.assertTrue(hasattr(self.p,'parallel'), 'parallel panel integration missing')
         self.p.parallel.receive(status(),0)
+
+    def test_panel_routes_compact_ack_before_next_tick(self):
+        from unittest.mock import patch
+        self.p.bridge=self.app.bridge;self.p.last_status=self.app.bridge.mechanism_status
+        self.p.parallel.receive(status(uack=1),0);self.p.parallel.sample(set(),False,0);self.p.parallel.sample({0},False,.01)
+        self.p.parallel.receive(status(token=1,va=1,uack=1),.02);self.p.parallel.tick(.03)
+        self.assertTrue(self.p.parallel.in_flight)
+        self.app.bridge.mechanism_ack=(.04,'UK,V,00000001,0001')
+        self.p.check_hold=lambda:None;self.p.check_keyboard=lambda now:None
+        with patch('mechanism_panel.time.monotonic',return_value=.04):self.p.tick()
+        self.assertFalse(self.p.parallel.in_flight)
 
     def test_mouse_uses_same_axis_speed_profile(self):
         from unittest.mock import patch

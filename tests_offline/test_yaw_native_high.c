@@ -10,7 +10,10 @@ static uint32_t high_running(DM_Controller *m,Motor *b,float demand,uint32_t ori
  for(unsigned i=0;i<200&&m->state!=DM_RUNNING&&m->state!=DM_FAULT;i++,t+=10){b->clock=t;pump(m,b,t);CHECK(DM_ManualJog(m,demand,t));DM_Poll(m,t);}
  CHECK(m->state==DM_RUNNING&&m->trial_run_ms==625);return t;
 }
-int main(void){
+#ifndef HIGH_NATIVE_TEST_ENTRY
+#define HIGH_NATIVE_TEST_ENTRY main
+#endif
+int HIGH_NATIVE_TEST_ENTRY(void){
  CHECK(DM_COMMAND_LIMIT_RAD_S==.5f&&DM_RAW_SPEED_LIMIT_RAD_S==.65f&&DM_TRIAL_TRAVEL_RAD==.315f);
  DM_Frame f;CHECK(DM_PackVelocity(1,.5f,&f)&&!DM_PackVelocity(1,.5001f,&f));
  for(unsigned sign=0;sign<2;sign++)for(unsigned level=0;level<3;level++){

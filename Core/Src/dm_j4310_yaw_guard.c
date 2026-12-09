@@ -11,6 +11,9 @@ static const uint8_t writes[]={0x16,3,9,4,5,6,
 #if RC_YAW_NATIVE_KP_TUNING
  0x19,
 #endif
+#if RC_YAW_NATIVE_BW_TUNING
+ 0x20,
+#endif
  0x0a};
 enum {DM_WRITE_COUNT=sizeof writes};
 static uint32_t bits(float f){uint32_t u;memcpy(&u,&f,4);return u;}
@@ -49,7 +52,7 @@ static bool config_ok(const DM_Controller *m){
 }
 static void state(DM_Controller *m,DM_State s,uint32_t now){m->state=s;m->state_at=now;m->stable=false;}
 void DM_Init(DM_Controller *m,DM_Config c,DM_Send send,void *user){memset(m,0,sizeof *m);m->config=c;m->send=send;m->user=user;m->mode_uncertain=true;m->candidate_mask=15;}
-bool DM_Active(const DM_Controller *m){return m->state>=DM_PRECHECK&&m->state<=DM_WAIT_OFF;}
+bool DM_Active(const DM_Controller *m){return (m->state>=DM_PRECHECK&&m->state<=DM_WAIT_OFF)||m->state==DM_HOLDING;}
 static bool disable(DM_Controller *m,uint32_t now){
  if(m->config.motor_id<1||m->config.motor_id>15||!m->send){m->last_tx=now;return false;}
  uint8_t mask=m->mode_uncertain?m->candidate_mask:(m->mode>=1&&m->mode<=4?(uint8_t)(1u<<(m->mode-1u)):15u);if(!mask)mask=15;
@@ -63,7 +66,7 @@ static bool disable(DM_Controller *m,uint32_t now){
 void DM_Emergency(DM_Controller *m,DM_Fault fault,uint32_t now){
  if(m->state==DM_FAULT)return;
  m->now=now;m->fault_velocity=m->have_feedback?m->feedback.velocity:0;m->fault=fault;m->command_velocity=0;
- m->armed=false;m->waiting=false;m->manual_cancel=true;m->intent_latched=true;m->prepared=false;m->mode_verified=false;
+ m->armed=false;m->waiting=false;m->manual_cancel=true;m->intent_latched=true;m->prepared=false;m->mode_verified=false;m->point_arrived=false;
  state(m,DM_FAULT,now);(void)disable(m,now);
 }
 static bool submit(DM_Controller *m,const DM_Frame *f,uint32_t now){m->last_tx=now;if(m->send&&m->send(m->user,f))return true;DM_Emergency(m,DM_TX_ERROR,now);return false;}
@@ -74,6 +77,19 @@ static bool request(DM_Controller *m,uint8_t opcode,uint8_t reg,uint32_t data,ui
  return submit(m,&f,now);
 }
 static float speed_cap(const DM_Controller *m){return fminf(DM_COMMAND_LIMIT_RAD_S,m->native_max_speed/m->gear_ratio);}
+bool DM_UsesPositionTarget(const DM_Controller *m){return m->point_active||!(RC_YAW_TELEOP_VELOCITY&&m->manual);}
+float DM_CommandAdvance(const DM_Controller *m,uint32_t now,uint32_t window){
+ if(!m||window>30)return 0;
+ float advance=0;uint32_t covered=0;
+ for(unsigned n=0;n<m->command_history_count;n++){
+  unsigned i=(m->command_history_head+3u-n)%4u;uint32_t age=now-m->command_history_at[i];
+  uint32_t end=age<window?age:window;
+  if(end<covered)return 0;
+  advance+=m->command_history_v[i]*(float)(end-covered)*.001f;covered=end;
+  if(covered==window)break;
+ }
+ return advance;
+}
 static bool position_frame(DM_Controller *m,float p,float speed,uint32_t now){
  DM_Frame f;float cap=speed_cap(m);
  if(m->mode!=DM_NATIVE_MODE||!m->mode_verified||m->mode_uncertain||!isfinite(p)||fabsf(p)>m->limits.pmax||!isfinite(cap)||cap<=0){
@@ -83,16 +99,19 @@ static bool position_frame(DM_Controller *m,float p,float speed,uint32_t now){
  /* One host trajectory: velocity feedforward plus bounded encoder position
   * correction. No additional native moving-position planner is involved. */
  float requested=0;
- if(m->state==DM_RUNNING||m->state==DM_STOPPING||m->state==DM_SETTLING){
+ if(m->state==DM_RUNNING||m->state==DM_STOPPING||m->state==DM_SETTLING||m->state==DM_HOLDING){
   float error=p-m->feedback.position;
-  bool holding=m->state==DM_SETTLING;
-  if(!holding||fabsf(error)>m->settle_tolerance){
+  if(m->point_active)error-=DM_CommandAdvance(m,now,RC_YAW_POINT_DELAY_MS);
+  bool holding=m->state==DM_SETTLING||m->state==DM_HOLDING;
+  if(!DM_UsesPositionTarget(m)){
+   requested=holding?0:m->command_velocity;
+  }else if(!holding||fabsf(error)>m->settle_tolerance){
    requested=(holding?0:m->command_velocity)+4.0f*error;
    float correction_cap=holding?fminf(cap,.05f):cap;
    requested=fmaxf(-correction_cap,fminf(correction_cap,requested));
   }
  }
- if(m->state==DM_RUNNING||m->state==DM_STOPPING||m->state==DM_SETTLING){
+ if(m->state==DM_RUNNING||m->state==DM_STOPPING||m->state==DM_SETTLING||m->state==DM_HOLDING){
   uint32_t gap=now-m->servo_at;
   float elapsed=(float)gap*.001f;
   float rate=fminf(m->native_accel,-m->native_decel)*1000.0f/m->gear_ratio;
@@ -106,12 +125,17 @@ static bool position_frame(DM_Controller *m,float p,float speed,uint32_t now){
  if(!DM_PackPositionVelocity(m->config.motor_id,p,fminf(cap,fmaxf(.001f,speed)),&f)){
   DM_Emergency(m,DM_BAD_CONFIG,now);return false;}
 #endif
- return submit(m,&f,now);
+ bool accepted=submit(m,&f,now);
+#if RC_YAW_NATIVE_SPEED_SERVO
+ if(accepted){unsigned i=m->command_history_head;m->command_history_at[i]=now;m->command_history_v[i]=requested;
+  m->command_history_head=(uint8_t)((i+1u)%4u);if(m->command_history_count<4)m->command_history_count++;}
+#endif
+ return accepted;
 }
 static bool enable(DM_Controller *m,uint32_t now){
  if(m->manual_cancel||!m->prepared||!m->mode_verified||m->mode_uncertain||m->mode!=DM_NATIVE_MODE)return false;
  DM_Frame f={.id=DM_ControlId(m->config.motor_id,DM_NATIVE_MODE),.len=8};memset(f.data,255,8);f.data[7]=0xfc;m->enabled_at=now;
- if(m->trial_run_ms)m->trial_window_active=true;
+ if((m->trial_run_ms&&(!m->point_hold||RC_YAW_COMMISSIONING))||(RC_YAW_COMMISSIONING&&RC_YAW_HIGH_SPEED_OPERATION))m->trial_window_active=true;
  return submit(m,&f,now);
 }
 static void begin_proof(DM_Controller *m,uint8_t phase,uint32_t now){
@@ -128,19 +152,48 @@ static void finish_disabled(DM_Controller *m,uint32_t now){
  state(m,DM_DONE,now);
 }
 static void begin(DM_Controller *m,uint32_t now,bool only){
- DM_Config c=m->config;DM_Send send=m->send;void *user=m->user;uint32_t pending=m->trial_pending_ms;DM_Init(m,c,send,user);
+ DM_Config c=m->config;DM_Send send=m->send;void *user=m->user;uint32_t pending=m->trial_pending_ms;
+ YP_Plan plan=m->point_plan;bool point=m->point_pending,hold=m->point_hold;DM_Init(m,c,send,user);
+ if(point){m->point_plan=plan;m->point_pending=only;m->point_active=!only;m->point_hold=hold;}
  if(only)m->trial_pending_ms=pending;else m->trial_run_ms=pending;
  m->prepare_only=only;m->armed=!only;m->now=m->last_poll=m->run_at=now;m->last_tx=now-DM_PERIOD_MS;m->phase=PH_READ;
  state(m,DM_PRECHECK,now);
 }
-bool DM_Arm(DM_Controller *m){if(!m||(RC_YAW_HIGH_SPEED_TRIAL&&m->trial_pending_ms!=DM_HIGH_TRIAL_RUN_MS)||!config_ok(m)||(m->state!=DM_IDLE&&m->state!=DM_DONE))return false;m->armed=true;return true;}
-bool DM_Start(DM_Controller *m,uint32_t now){if(!m||!m->armed||(RC_YAW_HIGH_SPEED_TRIAL&&m->trial_pending_ms!=DM_HIGH_TRIAL_RUN_MS)||!config_ok(m)||(m->state!=DM_IDLE&&m->state!=DM_DONE))return false;begin(m,now,false);m->intent_latched=true;return true;}
+static bool pending_valid(const DM_Controller *m){
+ if(m->point_pending)return RC_YAW_NATIVE_SPEED_SERVO&&DM_HIGH_SPEED_ENABLED&&m->point_plan.duration_ms==m->trial_pending_ms&&
+   m->trial_pending_ms>0&&m->trial_pending_ms<=1000&&isfinite(m->point_plan.delta)&&fabsf(m->point_plan.delta)<=.25f&&m->point_plan.delta!=0;
+ return DM_HIGH_SPEED_ENABLED?m->trial_pending_ms==DM_HIGH_TRIAL_RUN_MS:(m->trial_pending_ms==250||m->trial_pending_ms==500);
+}
+bool DM_TrialIntentValid(const DM_Controller *m,uint32_t run){
+ if(!m||!run)return false;
+ if(m->trial_pending_ms==run&&pending_valid(m))return m->state==DM_DONE&&m->prepared&&m->mode_verified&&!m->mode_uncertain;
+ if(m->trial_run_ms!=run||(!DM_Active(m)&&m->state!=DM_DONE))return false;
+ if(m->point_active)return m->point_plan.duration_ms==run&&run<=1000;
+ return DM_HIGH_SPEED_ENABLED?run==DM_HIGH_TRIAL_RUN_MS:(run==250||run==500);
+}
+bool DM_Arm(DM_Controller *m){if(!m||((RC_YAW_HIGH_SPEED_TRIAL||m->trial_pending_ms||m->point_pending)&&!pending_valid(m))||!config_ok(m)||(m->state!=DM_IDLE&&m->state!=DM_DONE))return false;m->armed=true;return true;}
+static bool start_intent(DM_Controller *m,uint32_t now,bool leased){
+ if(!m||!m->armed||((RC_YAW_HIGH_SPEED_TRIAL||m->trial_pending_ms||m->point_pending)&&!pending_valid(m))||!config_ok(m)||(m->state!=DM_IDLE&&m->state!=DM_DONE))return false;
+ if(m->point_hold&&!leased){m->armed=false;return false;}
+ begin(m,now,false);m->manual=leased;if(leased)m->manual_ms=now;m->intent_latched=true;return true;
+}
+bool DM_Start(DM_Controller *m,uint32_t now){return start_intent(m,now,false);}
 bool DM_Prepare(DM_Controller *m,uint32_t now){if(!m||m->armed||!config_ok(m)||(m->state!=DM_IDLE&&m->state!=DM_DONE))return false;begin(m,now,true);return true;}
 bool DM_SetManualTrial(DM_Controller *m,uint32_t run_ms,uint32_t now){
- if(!m||(RC_YAW_HIGH_SPEED_TRIAL?run_ms!=DM_HIGH_TRIAL_RUN_MS:(run_ms!=250u&&run_ms!=500u))||m->state!=DM_DONE||m->armed||m->fault!=DM_OK||
+ if(!m||(DM_HIGH_SPEED_ENABLED?run_ms!=DM_HIGH_TRIAL_RUN_MS:(run_ms!=250u&&run_ms!=500u))||m->state!=DM_DONE||m->armed||m->fault!=DM_OK||
     !m->prepared||m->mode!=DM_NATIVE_MODE||!m->mode_verified||m->mode_uncertain||!m->have_feedback||
     m->feedback.status!=0||fabsf(m->feedback.velocity)>=.01f||(uint32_t)(now-m->last_rx)>=DM_FEEDBACK_MS)return false;
- m->trial_pending_ms=run_ms;return true;
+ m->trial_pending_ms=run_ms;m->point_pending=m->point_active=m->point_hold=m->point_arrived=false;m->point_plan=(YP_Plan){0};return true;
+}
+bool DM_SetPointTrial(DM_Controller *m,float delta,uint32_t now){
+ YP_Plan plan;
+ if(!RC_YAW_NATIVE_SPEED_SERVO||!DM_HIGH_SPEED_ENABLED||!isfinite(delta)||delta==0||fabsf(delta)>.25f||
+    !YP_Create(&plan,delta,.5f,1.875f,20)||plan.duration_ms>1000||!DM_SetManualTrial(m,DM_HIGH_TRIAL_RUN_MS,now))return false;
+ m->point_plan=plan;m->point_pending=true;m->trial_pending_ms=plan.duration_ms;return true;
+}
+bool DM_SetPointHold(DM_Controller *m,float delta,uint32_t now){
+ if(!RC_YAW_HIGH_SPEED_OPERATION||!DM_SetPointTrial(m,delta,now))return false;
+ m->point_hold=true;return true;
 }
 static bool trial_deadline(DM_Controller *m,uint32_t now){
  if(m->trial_window_active&&(uint32_t)(now-m->enabled_at)>=DM_TRIAL_ENABLE_MS){
@@ -148,7 +201,7 @@ static bool trial_deadline(DM_Controller *m,uint32_t now){
  }
  return false;
 }
-#if RC_YAW_HIGH_SPEED_TRIAL
+#if DM_HIGH_SPEED_ENABLED
 static bool high_trial_reference(DM_Controller *m,uint32_t now){
  float rate=m->native_accel*1000.0f/m->gear_ratio;
  if(!isfinite(rate)||rate<=0){DM_Emergency(m,DM_BAD_CONFIG,now);return false;}
@@ -162,7 +215,12 @@ static bool high_trial_reference(DM_Controller *m,uint32_t now){
 #endif
 static void trial_run_complete(DM_Controller *m,uint32_t now){
  if(m->trial_run_ms&&m->state==DM_RUNNING&&(uint32_t)(now-m->run_at)>=m->trial_run_ms){
-#if RC_YAW_HIGH_SPEED_TRIAL
+  if(m->point_active){
+   m->trial_dwell_complete=true;m->intent_latched=true;m->target_position=m->final_target=m->trial_origin+m->point_plan.delta;
+   m->command_velocity=0;m->stop_started=now;m->stop_budget_ms=DM_SETTLE_MS+DM_START_MS;
+   state(m,DM_SETTLING,now);return;
+  }
+#if DM_HIGH_SPEED_ENABLED
   if(!high_trial_reference(m,m->run_at+m->trial_run_ms))return;
 #endif
   m->trial_dwell_complete=true;DM_Stop(m,now);
@@ -198,14 +256,17 @@ static bool plan_writes(DM_Controller *m){
  case 0x16:m->wanted[i]=bits(1);break;
  case 3:m->wanted[i]=bits(fminf(m->current_limit,m->config.current_fraction));break;
  case 9:m->wanted[i]=DM_TIMEOUT_COUNTS;break;
- case 4:m->wanted[i]=bits(RC_YAW_HIGH_SPEED_TRIAL?DM_NATIVE_ACCEL_SETTING:fminf(m->native_accel,DM_NATIVE_ACCEL_SETTING));break;
- case 5:m->wanted[i]=bits(RC_YAW_HIGH_SPEED_TRIAL?-DM_NATIVE_ACCEL_SETTING:-fminf(-m->native_decel,DM_NATIVE_ACCEL_SETTING));break;
- case 6:m->wanted[i]=bits(RC_YAW_HIGH_SPEED_TRIAL?DM_NATIVE_MAX_SPEED_SETTING:fminf(m->native_max_speed,DM_NATIVE_MAX_SPEED_SETTING));break;
+ case 4:m->wanted[i]=bits(DM_HIGH_SPEED_ENABLED?DM_NATIVE_ACCEL_SETTING:fminf(m->native_accel,DM_NATIVE_ACCEL_SETTING));break;
+ case 5:m->wanted[i]=bits(DM_HIGH_SPEED_ENABLED?-DM_NATIVE_ACCEL_SETTING:-fminf(-m->native_decel,DM_NATIVE_ACCEL_SETTING));break;
+ case 6:m->wanted[i]=bits(DM_HIGH_SPEED_ENABLED?DM_NATIVE_MAX_SPEED_SETTING:fminf(m->native_max_speed,DM_NATIVE_MAX_SPEED_SETTING));break;
 #if RC_YAW_NATIVE_KI_TUNING
  case 0x1a:{float ki=(float)RC_YAW_NATIVE_KI_ASR;if(!isfinite(ki)||ki<0||ki>1e6f)return false;m->wanted[i]=bits(ki);break;}
 #endif
 #if RC_YAW_NATIVE_KP_TUNING
  case 0x19:{float kp=(float)RC_YAW_NATIVE_KP_ASR;if(!positive(kp,1e6f))return false;m->wanted[i]=bits(kp);break;}
+#endif
+#if RC_YAW_NATIVE_BW_TUNING
+ case 0x20:{float bandwidth=(float)RC_YAW_NATIVE_BW_HZ;if(!isfinite(bandwidth)||bandwidth<=0||bandwidth>=500)return false;m->wanted[i]=bits(bandwidth);break;}
 #endif
  case 0x0a:m->wanted[i]=DM_NATIVE_MODE;break;
  default:return false;
@@ -246,13 +307,13 @@ void DM_OnFrame(DM_Controller *m,const DM_Frame *f,uint32_t now){
   if(trial_deadline(m,now))return;
   /* RX can advance prime/enable before Poll. Expired manual intent must be
    * cancelled first, including at the exact 150ms boundary. */
-  if(m->manual&&!m->manual_cancel&&m->state<=DM_RUNNING&&(uint32_t)(now-m->manual_ms)>=150u){
+  if(m->manual&&!m->manual_cancel&&(m->state<=DM_RUNNING||m->state==DM_HOLDING||(m->point_hold&&m->state==DM_SETTLING))&&(uint32_t)(now-m->manual_ms)>=150u){
    DM_Stop(m,now);if(m->state==DM_FAULT)return;
   }
   trial_run_complete(m,now);
   if(m->waiting&&(uint32_t)(now-m->request_at)>=DM_PARAM_MS){DM_Emergency(m,DM_PARAMETER_TIMEOUT,now);return;}
   if((m->state==DM_WAIT_DISABLED||m->state==DM_WAIT_PRIMED||m->state==DM_WAIT_ENABLED||m->state==DM_WAIT_OFF)&&(uint32_t)(now-m->state_at)>=DM_START_MS){DM_Emergency(m,DM_NO_FEEDBACK,now);return;}
-  if(m->state>=DM_RUNNING&&m->state<=DM_SETTLING&&(!m->have_feedback||(uint32_t)(now-m->last_rx)>=DM_FEEDBACK_MS)){DM_Emergency(m,DM_NO_FEEDBACK,now);return;}
+  if(((m->state>=DM_RUNNING&&m->state<=DM_SETTLING)||m->state==DM_HOLDING)&&(!m->have_feedback||(uint32_t)(now-m->last_rx)>=DM_FEEDBACK_MS)){DM_Emergency(m,DM_NO_FEEDBACK,now);return;}
  }
  if(DM_IsParameterReply(m,f)){if(m->state==DM_PRECHECK)parameter(m,f,now);return;}
  if(m->state==DM_IDLE)return;
@@ -264,7 +325,7 @@ void DM_OnFrame(DM_Controller *m,const DM_Frame *f,uint32_t now){
  if(fb.mos_c>=65||fb.rotor_c>=65){DM_Emergency(m,DM_TOO_HOT,now);return;}
  if(fabsf(fb.velocity)>DM_RAW_SPEED_LIMIT_RAD_S){DM_Emergency(m,DM_TOO_FAST,now);return;}
  if(fabsf(fb.torque)>DM_TORQUE_LIMIT_NM){DM_Emergency(m,DM_OVER_TORQUE,now);return;}
- if(m->trial_run_ms&&m->prime_sent&&fabsf(fb.position-m->trial_origin)>DM_TRIAL_TRAVEL_RAD){DM_Emergency(m,DM_TOO_FAR,now);return;}
+ if((m->trial_run_ms||(RC_YAW_COMMISSIONING&&RC_YAW_HIGH_SPEED_OPERATION))&&m->prime_sent&&fabsf(fb.position-m->trial_origin)>DM_TRIAL_TRAVEL_RAD){DM_Emergency(m,DM_TOO_FAR,now);return;}
  if(m->state==DM_PRECHECK){if(fb.status!=0)DM_Emergency(m,DM_MOTOR_ERROR,now);return;}
  if(m->state==DM_WAIT_DISABLED||m->state==DM_WAIT_OFF){
   if(!proof(m,now))return;
@@ -272,8 +333,10 @@ void DM_OnFrame(DM_Controller *m,const DM_Frame *f,uint32_t now){
   if(m->phase==PH_PROVE_WRITE){m->phase=PH_WRITE;m->write_ack=false;state(m,DM_PRECHECK,now);}
   else {m->prepared=true;if(m->prepare_only){finish_disabled(m,now);return;}
    if(fabsf(fb.position)+DM_PMAX_MARGIN_RAD>=m->limits.pmax){DM_Emergency(m,DM_BAD_PARAMETER,now);return;}
+   if(m->point_active&&fabsf(fb.position+m->point_plan.delta)+DM_PMAX_MARGIN_RAD>=m->limits.pmax){DM_Emergency(m,DM_TOO_FAR,now);return;}
    m->target_position=m->final_target=fb.position;
-   if(m->trial_run_ms)m->trial_origin=fb.position;
+   if(m->point_active)m->final_target=fb.position+m->point_plan.delta;
+   if(m->trial_run_ms||(RC_YAW_COMMISSIONING&&RC_YAW_HIGH_SPEED_OPERATION))m->trial_origin=fb.position;
    m->prime_at=now;m->prime_sent=false;state(m,DM_WAIT_PRIMED,now);
    if(position_frame(m,m->target_position,.01f,now))m->prime_sent=true;}
   return;
@@ -296,22 +359,27 @@ void DM_OnFrame(DM_Controller *m,const DM_Frame *f,uint32_t now){
   if(fabsf(delta)>.25f){DM_Emergency(m,DM_SENSOR_JUMP,now);return;}m->travel+=fabsf(delta);
   if(!m->manual&&m->travel>2){DM_Emergency(m,DM_TOO_FAR,now);return;}}
  m->previous_position=fb.position;m->have_position=true;
- if(fabsf(m->target_position-fb.position)>DM_TRACK_RAD){DM_Emergency(m,DM_TRACKING,now);return;}
- if(m->state==DM_SETTLING){
+ if(DM_UsesPositionTarget(m)&&fabsf(m->target_position-fb.position)>DM_TRACK_RAD){DM_Emergency(m,DM_TRACKING,now);return;}
+ if(m->state==DM_SETTLING||m->state==DM_HOLDING){
 #if RC_YAW_NATIVE_SPEED_SERVO
   /* The position band requests zero through the same acceleration bound.
    * Stable proof begins only after the transmitted command has reached zero. */
-  if(fabsf(m->servo_velocity)>1e-6f){m->stable=false;return;}
+  if(fabsf(m->servo_velocity)>1e-6f){m->stable=false;m->point_arrived=false;return;}
 #endif
-  if(fabsf(fb.velocity)>=.01f||fabsf(m->final_target-fb.position)>m->settle_tolerance)m->stable=false;
+  if(fabsf(fb.velocity)>=.01f||(DM_UsesPositionTarget(m)&&fabsf(m->final_target-fb.position)>m->settle_tolerance)){m->stable=false;m->point_arrived=false;}
   else if(!m->stable){m->stable=true;m->stable_at=now;}
-  else if((uint32_t)(now-m->stable_at)>=DM_STABLE_MS){m->pre_disable_error=m->final_target-fb.position;begin_proof(m,PH_OFF,now);}
+  else if((uint32_t)(now-m->stable_at)>=DM_STABLE_MS){
+   m->pre_disable_error=m->final_target-fb.position;
+   if(m->point_active&&m->point_hold){if(m->state!=DM_HOLDING)state(m,DM_HOLDING,now);m->point_arrived=true;}
+   else begin_proof(m,PH_OFF,now);
+  }
  }
 }
 void DM_Stop(DM_Controller *m,uint32_t now){
  m->now=now;m->intent_latched=true;
+ if(m->state==DM_HOLDING||(m->point_hold&&m->state==DM_SETTLING)){m->point_arrived=false;m->manual_cancel=true;m->pre_disable_error=m->final_target-m->feedback.position;begin_proof(m,PH_OFF,now);return;}
  if(m->state==DM_RUNNING){
-  if(RC_YAW_HIGH_SPEED_TRIAL&&m->trial_run_ms==DM_HIGH_TRIAL_RUN_MS&&!m->trial_dwell_complete){DM_Emergency(m,DM_EMERGENCY,now);return;}
+  if(DM_HIGH_SPEED_ENABLED&&m->trial_run_ms&&!m->trial_dwell_complete){DM_Emergency(m,DM_EMERGENCY,now);return;}
   float decel=-m->native_decel*1000/m->gear_ratio;
   float duration=ceilf(1875*fabsf(m->command_velocity)/decel);
   if(!positive(decel,1e6f)||!isfinite(duration)||duration>2000){DM_Emergency(m,DM_STOP_TIMEOUT,now);return;}
@@ -325,7 +393,7 @@ void DM_Stop(DM_Controller *m,uint32_t now){
 bool DM_CancelManual(DM_Controller *m,uint32_t now){
  if(!m||!DM_Active(m))return false;
  m->manual_cancel=true;m->manual_velocity=0;m->intent_latched=true;
- if(m->state==DM_RUNNING){DM_Stop(m,now);return true;}
+ if(m->state==DM_RUNNING||m->state==DM_HOLDING||(m->point_hold&&m->state==DM_SETTLING)){DM_Stop(m,now);return true;}
  if(m->state==DM_STOPPING||m->state==DM_SETTLING||m->state==DM_WAIT_OFF)return true;
  m->waiting=false;
  if(limits_ok(m->limits)){begin_proof(m,PH_OFF,now);return true;}
@@ -339,13 +407,18 @@ bool DM_ManualJog(DM_Controller *m,float velocity,uint32_t now){
   if(m->state==DM_IDLE)return true;
   if(m->state<=DM_WAIT_ENABLED)return DM_CancelManual(m,now);
   DM_Stop(m,now);return true;}
- if(m->intent_latched&&m->state>=DM_STOPPING&&m->state<=DM_DONE)return true;
+ if(m->intent_latched&&m->state>=DM_STOPPING&&m->state<=DM_DONE&&!(m->point_hold&&m->state==DM_SETTLING))return true;
  if(m->state==DM_FAULT)return false;
- if(RC_YAW_HIGH_SPEED_TRIAL&&m->manual&&DM_Active(m)&&fabsf(velocity-m->config.velocity)>1e-6f){DM_Emergency(m,DM_BAD_CONFIG,now);return false;}
+#if RC_YAW_HIGH_SPEED_OPERATION
+ if(m->manual&&DM_Active(m)&&!m->trial_run_ms&&velocity*m->config.velocity<0){DM_Stop(m,now);return false;}
+#endif
+ if(DM_HIGH_SPEED_ENABLED&&m->trial_run_ms&&m->manual&&DM_Active(m)&&fabsf(velocity-m->config.velocity)>1e-6f){DM_Emergency(m,DM_BAD_CONFIG,now);return false;}
  if(m->manual_cancel&&DM_Active(m))return false;
  if(m->manual&&DM_Active(m)&&(uint32_t)(now-m->manual_ms)>=150){DM_Stop(m,now);return false;}
- if(m->state==DM_IDLE||m->state==DM_DONE){m->config.velocity=velocity;if(!DM_Arm(m)||!DM_Start(m,now))return false;m->manual=true;}
- if(!m->manual||m->state>DM_RUNNING)return false;
+ if(m->state==DM_IDLE||m->state==DM_DONE){
+  if(m->point_pending&&((velocity>0)!=(m->point_plan.delta>0)||fabsf(velocity)!=.5f))return false;
+  m->config.velocity=velocity;if(!DM_Arm(m)||!start_intent(m,now,true))return false;}
+ if(!m->manual||(m->state>DM_RUNNING&&m->state!=DM_HOLDING&&!(m->point_hold&&m->state==DM_SETTLING)))return false;
  m->manual_velocity=velocity;m->manual_ms=now;return true;
 }
 void DM_Poll(DM_Controller *m,uint32_t now){
@@ -354,7 +427,7 @@ void DM_Poll(DM_Controller *m,uint32_t now){
  if(m->state==DM_FAULT){if((uint32_t)(now-m->last_tx)>=20)(void)disable(m,now);m->last_poll=now;return;}
  if((uint32_t)(now-m->last_poll)>DM_MAX_GAP_MS){DM_Emergency(m,DM_LOOP_LATE,now);return;}m->last_poll=now;
  if(trial_deadline(m,now))return;
- if(m->manual&&!m->manual_cancel&&m->state<=DM_RUNNING&&(uint32_t)(now-m->manual_ms)>=150)DM_Stop(m,now);
+ if(m->manual&&!m->manual_cancel&&(m->state<=DM_RUNNING||m->state==DM_HOLDING||(m->point_hold&&m->state==DM_SETTLING))&&(uint32_t)(now-m->manual_ms)>=150)DM_Stop(m,now);
  if(m->state==DM_FAULT)return;
  trial_run_complete(m,now);
  if(m->state<=DM_WAIT_ENABLED&&(uint32_t)(now-m->run_at)>=2000){DM_Emergency(m,DM_PARAMETER_TIMEOUT,now);return;}
@@ -375,21 +448,33 @@ void DM_Poll(DM_Controller *m,uint32_t now){
  if((m->state==DM_STOPPING||m->state==DM_SETTLING)&&(uint32_t)(now-m->stop_started)>=m->stop_budget_ms){DM_Emergency(m,DM_STOP_TIMEOUT,now);return;}
  if((uint32_t)(now-m->last_tx)<DM_PERIOD_MS)return;
  if(m->state==DM_RUNNING){
-#if RC_YAW_HIGH_SPEED_TRIAL
-  if(!high_trial_reference(m,now))return;
+#if DM_HIGH_SPEED_ENABLED
+ if(m->trial_run_ms){
+  if(m->point_active){YP_Sample sample;if(!YP_Evaluate(&m->point_plan,now-m->run_at,&sample)){DM_Emergency(m,DM_BAD_CONFIG,now);return;}
+   m->target_position=m->trial_origin+sample.position;m->command_velocity=sample.velocity;m->target_at=now;
+  }else if(!high_trial_reference(m,now))return;
   if(fabsf(m->target_position)>=m->limits.pmax-DM_PMAX_MARGIN_RAD){DM_Emergency(m,DM_TOO_FAR,now);return;}
   (void)position_frame(m,m->target_position,fabsf(m->command_velocity),now);
-#else
+  return;
+ }
+#endif
   float goal=m->manual?m->manual_velocity:DM_ProfileVelocity(now-m->run_at,m->config.velocity);float cap=speed_cap(m);goal=fmaxf(-cap,fminf(cap,goal));
   if(!m->manual&&(uint32_t)(now-m->run_at)>=2u*DM_RAMP_MS+DM_HOLD_MS){DM_Stop(m,now);return;}
   float bound=m->limits.pmax-DM_PMAX_MARGIN_RAD;
   if((goal>0&&fmaxf(m->target_position,m->feedback.position)>=bound)||(goal<0&&fminf(m->target_position,m->feedback.position)<=-bound)){DM_Stop(m,now);return;}
   float elapsed=(float)(uint32_t)(now-m->target_at)*.001f;
-  float rate=(fabsf(goal)>fabsf(m->command_velocity)?m->native_accel:-m->native_decel)*1000/m->gear_ratio;
-  float next=m->command_velocity+fmaxf(-rate*elapsed,fminf(rate*elapsed,goal-m->command_velocity));
-  m->target_position+=.5f*(m->command_velocity+next)*elapsed;m->target_at=now;m->command_velocity=next;
-  (void)position_frame(m,m->target_position,fmaxf(.01f,fabsf(next)),now);
+  float next;
+#if RC_YAW_HIGH_SPEED_OPERATION
+  if(m->manual&&!m->trial_run_ms){VR_Output ref;
+   if(!VR_Advance(&m->remote_filter,goal,now-m->target_at,.08f,&ref)){DM_Emergency(m,DM_BAD_CONFIG,now);return;}
+   m->target_position+=ref.displacement;next=ref.velocity;
+  }else
 #endif
+  {float rate=(fabsf(goal)>fabsf(m->command_velocity)?m->native_accel:-m->native_decel)*1000/m->gear_ratio;
+   next=m->command_velocity+fmaxf(-rate*elapsed,fminf(rate*elapsed,goal-m->command_velocity));
+   m->target_position+=.5f*(m->command_velocity+next)*elapsed;}
+  m->target_at=now;m->command_velocity=next;
+  (void)position_frame(m,m->target_position,fmaxf(.01f,fabsf(next)),now);
  }else if(m->state==DM_STOPPING){
   float u=fminf(1,(float)(uint32_t)(now-m->stop_started)/(float)m->stop_duration_ms);
   float u2=u*u,u4=u2*u2;float integral=u-2.5f*u4+3*u4*u-u4*u2;
@@ -397,12 +482,12 @@ void DM_Poll(DM_Controller *m,uint32_t now){
   m->command_velocity=m->stop_velocity*(1-DM_Smooth(u));m->target_at=now;
   if(u>=1){m->target_position=m->final_target;m->command_velocity=0;state(m,DM_SETTLING,now);}
   (void)position_frame(m,m->target_position,fmaxf(.01f,fabsf(m->command_velocity)),now);
- }else if(m->state==DM_SETTLING)(void)position_frame(m,m->final_target,.02f,now);
+ }else if(m->state==DM_SETTLING||m->state==DM_HOLDING)(void)position_frame(m,m->final_target,.02f,now);
 }
 bool DM_Reset(DM_Controller *m){
  if(!m||(m->state!=DM_DONE&&m->state!=DM_FAULT))return false;
  if(m->state==DM_FAULT&&((uint32_t)(m->now-m->state_at)<300||(m->have_feedback&&(uint32_t)(m->now-m->last_rx)<DM_FEEDBACK_MS&&(m->feedback.status!=0||fabsf(m->feedback.velocity)>=.01f))))return false;
  DM_Config c=m->config;DM_Send send=m->send;void *user=m->user;DM_Init(m,c,send,user);return true;
 }
-const char *DM_StateName(DM_State s){static const char *const n[]={"IDLE","PRECHECK","WAIT_DISABLED","WAIT_PRIMED","WAIT_ENABLED","RUNNING","STOPPING","SETTLING","WAIT_OFF","DONE","FAULT"};return (unsigned)s<sizeof n/sizeof n[0]?n[s]:"INVALID";}
+const char *DM_StateName(DM_State s){static const char *const n[]={"IDLE","PRECHECK","WAIT_DISABLED","WAIT_PRIMED","WAIT_ENABLED","RUNNING","STOPPING","SETTLING","WAIT_OFF","DONE","FAULT","HOLDING"};return (unsigned)s<sizeof n/sizeof n[0]?n[s]:"INVALID";}
 const char *DM_FaultName(DM_Fault f){static const char *const n[]={"NONE","BAD_CONFIG","PARAMETER_TIMEOUT","BAD_PARAMETER","NO_FEEDBACK","MOTOR_ERROR","TOO_FAST","TOO_FAR","TOO_HOT","LOOP_LATE","TX_ERROR","EMERGENCY","SENSOR_JUMP","STOP_TIMEOUT","TRACKING","OVER_TORQUE"};return (unsigned)f<sizeof n/sizeof n[0]?n[f]:"INVALID";}
