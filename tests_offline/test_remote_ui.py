@@ -47,13 +47,49 @@ try:
         alive=True
         def __init__(self):
             self.writes=[]
-            self.mechanism_status=(time.monotonic(),'U,ok=1,ready=07,armed=0,fault=0,axis=255,token=00000000,seq=0000,neg=38,pos=38,busy=0')
+            self.mechanism_status=(time.monotonic(),'U,ok=1,ready=07,armed=0,fault=0,axis=255,token=00000000,seq=0000,neg=38,pos=38,busy=0,hold=07,vec=07')
         def _write(self,text):self.writes.append(text)
     fake=FakeBridge();app.bridge=fake
     app.mechanisms.tick()
+    assert app.mechanisms.parallel.axis_efforts==(1000,150,150)
     assert all(not b.instate(['disabled']) for pair in app.mechanisms.buttons[:3] for b in pair)
     assert all(b.instate(['disabled']) for pair in app.mechanisms.buttons[3:] for b in pair)
     assert not any(x.startswith(('UJ','UE','UA')) for x in fake.writes)
+    # Shared smooth sessions require all three prepared axes, even for one mouse axis.
+    panel=app.mechanisms
+    for partial in ('01','03','05','06'):
+        fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1].replace('ready=07','ready='+partial))
+        panel.tick()
+        assert all(b.instate(['disabled']) for pair in panel.buttons[:3] for b in pair)
+        assert 'ID5' in panel.summary.get() and 'ID6' in panel.summary.get()
+        assert all('准备' in label.cget('text') for label in panel.labels[:3])
+        fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1].replace('ready='+partial,'ready=07'))
+    fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1].replace('fault=0','fault=1'))
+    panel.tick()
+    assert '故障' in panel.summary.get()
+    assert all('故障' in label.cget('text') for label in panel.labels[:3])
+    fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1].replace('fault=1','fault=0'))
+    panel.tick()
+    assert all(not b.instate(['disabled']) for pair in panel.buttons[:3] for b in pair)
+    # A held yaw control must stay enabled while firmware reports busy.
+    panel=app.mechanisms;held=panel.buttons[0][1]
+    saved_hold=panel.check_hold;saved_keyboard=panel.check_keyboard
+    panel.press(0,1,held)
+    assert panel.mouse_session and panel.mouse_intent==(0,1000)
+    assert panel.parallel.phase=='arming'
+    panel.mouse_down=lambda:True
+    panel.check_keyboard=lambda now:None
+    panel.check_hold=lambda:None
+    fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1].replace('busy=0','busy=1').replace('token=00000000','token=00000001')+',va=1,vm=01')
+    panel.tick()
+    assert not held.instate(['disabled'])
+    assert '松手停' in panel.labels[0].cget('text')
+    assert all(b.instate(['disabled']) for b in panel.buttons[1])
+    panel.stop()
+    assert not panel.mouse_session and not panel.parallel.busy()
+    panel.check_hold=saved_hold;panel.check_keyboard=saved_keyboard
+    fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1].replace('busy=1','busy=0').replace('va=1','va=0').replace('vm=01','vm=00'))
+    panel.tick()
     app.mechanisms.enable_axis(1);assert fake.writes[-1]=='UE1\rU?\r'
     app.mechanisms.enable_axis(2)
     assert app.mechanisms.preparation.active

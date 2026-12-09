@@ -121,7 +121,7 @@ static uint32_t abort_mask;static CAN_FilterTypeDef filters[3];static unsigned f
 #include "can_bridge.h"
 static CanFrame_t last_frame;
 static CanFrame_t rx_queue[32];static unsigned rx_head,rx_tail;
-static CanFrame_t sent_frames[512];
+static CanFrame_t sent_frames[4096];
 static void write_register(uint32_t *reg,uint32_t value){
  assert(reg==&can2.TSR);unsigned mask=0;
  for(unsigned i=0;i<3;i++){
@@ -141,7 +141,7 @@ int HAL_CAN_AddTxMessage(CAN_HandleTypeDef *h,CAN_TxHeaderTypeDef *t,const uint8
  assert(h->Instance==CAN2);if(reject_stop&&t->IDE==CAN_ID_EXT&&d[0]==0xfe)return 1;
  for(unsigned i=0;i<3;i++)if(!(used_mailboxes&(1u<<i))){
   used_mailboxes|=1u<<i;*box=1u<<i;last_frame=(CanFrame_t){.id=t->IDE==CAN_ID_EXT?t->ExtId:t->StdId,.ext=t->IDE==CAN_ID_EXT,.rtr=t->RTR!=CAN_RTR_DATA,.dlc=(uint8_t)t->DLC};
-  memcpy(last_frame.data,d,t->DLC);assert(sends<512);sent_frames[sends++]=last_frame;return 0;
+  memcpy(last_frame.data,d,t->DLC);assert(sends<4096);sent_frames[sends++]=last_frame;return 0;
  }return 1;
 }
 int HAL_CAN_Init(CAN_HandleTypeDef *h){assert(h->Instance==CAN2);assert(h->Init.Prescaler==(RC_CAN2_COMMON_BITRATE==500000u?6u:3u));assert(h->Init.AutoRetransmission==ENABLE);init_count++;return fail_init?1:0;}
@@ -216,6 +216,92 @@ static void host_extension_config(uint8_t mode,uint16_t current,uint8_t flags){
 }
 static void host_extension_proof(void){host_extension_config(0,600,0);}
 #endif
+#ifdef TEST_DEPLOYED_CONFIG
+static void test_normal_yaw_release(void){
+ /* UI release -> MR/PV zero -> MP_StopAll; repeated stop must not turn
+  * a pre-enable cancellation into an emergency fault. */
+ for(unsigned path=0;path<2;path++)for(unsigned phase=DM_PRECHECK;phase<=DM_WAIT_ENABLED;phase++)for(unsigned step=0;step<=8;step+=8){
+  finish_all_tx();yaw.state=(DM_State)phase;yaw.manual=true;yaw.manual_cancel=false;
+  yaw.step=(uint8_t)step;yaw.fault=DM_OK;MP_SetParallelMonitor(path!=0);
+  assert(MP_Output(0,MR_YAW,0));MP_SetParallelMonitor(false);MP_StopAll();MP_StopAll();
+  assert(yaw.fault==DM_OK&&yaw.manual_cancel);
+  assert(yaw.state>=DM_PRECHECK&&yaw.state<=DM_WAIT_OFF);
+ }
+ MP_SetParallelMonitor(false);finish_all_tx();
+ DM_Config config=yaw.config;DM_Init(&yaw,config,yaw_send,0);
+}
+#endif
+static void test_yaw_trace(void){
+ /* Pure in-memory sessions, using the shipping RX dispatcher and DM controller. */
+ finish_all_tx();sends=0;inputs=0;port_fault=can2_fault=false;can2.ESR=0;
+ calibration_active=mode_waiting=mode_unverified=pid_unverified=pid_waiting=pid_write_waiting=false;
+ step_moving=step_stopping=step_enabling=servo_started=servo_stopping=0;
+ have_service=false;rx_head=rx_tail=0;MP_Init();
+ MP_YawTraceInfo info;MP_YawTraceEntry entry,copy;
+ assert(MP_GetYawTraceInfo(&info)&&info.count==0&&info.session==0);
+ assert(!MP_GetYawTraceEntry(0,&entry));
+ for(unsigned session=0;session<3;session++){
+  if(session==2){now=UINT32_MAX-15u;have_service=false;}
+  yaw.state=DM_DONE;yaw_probe_seen=true;yaw_probe_at=now;
+  assert(MP_Output(0,MR_YAW,1000));assert(yaw.state==DM_PRECHECK);
+  assert(!MP_GetYawTraceInfo(&info)&&!MP_GetYawTraceEntry(0,&entry));
+  /* Complete preflight in memory; this test exercises logging, not parameter IO. */
+  yaw.state=DM_RUNNING;yaw.limits=(DM_Limits){12.5f,10,10};
+  yaw.mode=2;yaw.mode_verified=true;yaw.mode_uncertain=false;yaw.gear_ratio=10;
+  yaw.native_accel=.004f;yaw.native_decel=-.004f;yaw.native_max_speed=1.2f;
+  yaw.have_feedback=true;yaw.feedback.status=1;yaw.feedback.velocity=0;
+  yaw.last_rx=yaw.last_poll=yaw.target_at=now;yaw.run_at=now;yaw.target_position=0;
+  yaw.have_position=false;
+  if(session==2)yaw.manual_velocity=0; /* Native overspeed must still fault. */
+  unsigned count=session==0?320:session==1?340:2;
+  uint32_t first=now+10;
+  for(unsigned i=0;i<count;i++){
+   finish_all_tx();now+=10;yaw.manual_ms=now;yaw.target_position=0;
+   /* A native position/velocity submission must be attached to the next RX sample. */
+   DM_Frame mit;assert(DM_PackPositionVelocity(1,.0001f*i,.1f,&mit));
+   assert(yaw_send(0,&mit));
+   unsigned vi=session==1&&i==70?2076:session==2&&i==0?2080:2048;
+   CanFrame_t fb={.id=RC_YAW_MASTER_ID,.dlc=8,.data={0x11,0x80,0,0,0x08,0,30,30}};
+   fb.data[3]=(uint8_t)(vi>>4);fb.data[4]=(uint8_t)((vi<<4)|8);
+   if(i==0){
+    /* Neither parameter writes to 7FF nor special enable/disable packets are movement targets. */
+    DM_Frame special={.id=1,.len=8,.data={255,255,255,255,255,255,255,0xfd}};
+    finish_all_tx();assert(yaw_send(0,&special));
+    DM_Frame parameter={.id=0x7ff,.len=8,.data={1,0,0x55,3,0,0,0,0}};
+    assert(yaw_send(0,&parameter));
+    /* Parameter replies must not count as shaft samples. */
+    enqueue((CanFrame_t){.id=RC_YAW_MASTER_ID,.dlc=8,.data={1,0,0x33,0x0a,1,0,0,0}});
+   }
+   enqueue(fb);MP_Service(now);
+   if(session==2)assert(yaw.state==DM_FAULT&&yaw.fault==DM_TOO_FAST);
+  }
+  yaw.state=session==2?DM_FAULT:DM_DONE;finish_all_tx();MP_Service(now+1);now++;
+  assert(MP_GetYawTraceInfo(&info)&&info.session==session+1&&info.frozen);
+  assert(info.count==(session==2?1:MP_YAW_TRACE_CAPACITY));
+  assert(info.total==(session==2?1:count));
+  assert(info.reason==(session==2?MP_YAW_TRACE_FAULT:MP_YAW_TRACE_DONE));
+  assert(info.triggered==(session==2));
+  assert(info.peak_velocity_urad_s>=(session==2?150000:session==1?130000:0));
+  if(session==2)assert(info.trigger_index==0&&info.post_left==20&&info.trigger_at==first);
+  assert(MP_GetYawTraceEntry(0,&entry)&&entry.at==first+(session==0?640:session==1?840:0));
+  assert(entry.tx_valid&&entry.tx_at==entry.at);
+  assert(entry.velocity_urad_s>(session==2?150000:2000)&&entry.velocity_urad_s<(session==2?160000:3000));
+  DM_Frame expected;assert(DM_PackPositionVelocity(1,.0001f*(session==0?64:session==1?84:0),.1f,&expected));
+  assert(entry.tx_id==0x101&&!memcmp(entry.tx,expected.data,8));
+  assert(entry.status==1&&entry.position_urad>0&&entry.position_urad<300);
+  copy=entry;assert(MP_GetYawTraceEntry(0,&entry)&&!memcmp(&entry,&copy,sizeof entry));
+  MP_YawTraceInfo saved=info;assert(!MP_GetYawTraceEntry(info.count,&entry));
+  enqueue((CanFrame_t){.id=RC_YAW_MASTER_ID,.dlc=8,.data={1,0x80,0,0x80,8,0,30,30}});
+  finish_all_tx();MP_Service(now+1);now++;
+  assert(MP_GetYawTraceInfo(&info)&&!memcmp(&info,&saved,sizeof info));
+  if(session==2){yaw.state_at=now-300u;yaw.now=now;yaw.feedback.status=0;}
+  assert(MP_Reset());assert(MP_GetYawTraceInfo(&info)&&info.session==saved.session&&info.total==saved.total);
+  assert(MP_Output(0,MR_YAW,0));assert(MP_GetYawTraceInfo(&info)&&info.session==saved.session&&info.total==saved.total);
+  inputs=RC_YAW_POS_PIN;assert(!MP_Output(0,MR_YAW,1000));inputs=0;
+  assert(MP_GetYawTraceInfo(&info)&&info.session==saved.session&&info.total==saved.total);
+ }
+ puts("PASS yaw trace: oldest-first 256 ring, immediate overspeed fault freeze, stop freeze, new-session reset, immutable stopped reads");
+}
 int main(void){
  MP_Init();assert(sends==0&&can1_sends==0&&pwm_pins_enabled==0&&TIM4->CCER==0);
 #ifdef TEST_DEPLOYED_CONFIG
@@ -313,7 +399,8 @@ int main(void){
   assert(sent_frames[j].ext||sent_frames[j].id==0x7ff); /* no MIT motion before precheck */
  }
  assert(precheck_sent);
- assert(MP_Output(0,MR_YAW,0));assert(yaw.state==DM_FAULT);
+ assert(MP_Output(0,MR_YAW,0));assert(yaw.fault==DM_OK&&yaw.manual_cancel);
+ test_normal_yaw_release();
  assert(!MP_Output(0,MR_GRIPPER,250));assert(pwm_pins_enabled==0);
  /* Real scheduler cadence must populate the 250ms position observer window. */
  XO_Reset(&extend_observer);
@@ -800,7 +887,8 @@ int main(void){
  /* Recovery may rebuild disabled yaw proof while PID remains unverified. */
  pid_unverified=true;pid_expected_ki=18;pid_write_waiting=false;
  for(unsigned i=0;i<4;i++){wheel_at[i]=now;wheel_rpm[i]=0;}wheel_seen=15;
- assert(MP_Busy());assert(MP_VerifyYawStopped(now));assert(yaw.manual_cancel&&DM_Active(&yaw));
+ assert(MP_Busy());assert(MP_VerifyYawStopped(now));assert(yaw.prepare_only&&DM_Active(&yaw));
  assert(pid_unverified); /* A static probe alone must not authorize motion. */
+ test_yaw_trace();
  puts("PASS shared CAN2: X units/IDs, filters, reply isolation, owner aborts, stop retries, TX errors, gaps, overflow, bus-off; servo regression");return 0;
 }

@@ -34,6 +34,7 @@ class SlcanBridge:
         self.sensor_supported = False
         self.mechanism_status = None
         self.mechanism_diagnostics = None
+        self.mechanism_fault = None
         self.mechanism_config = None
         self.mechanism_info = None
         self.mechanism_mode = None
@@ -111,7 +112,7 @@ class SlcanBridge:
                 self.mechanism_rejection = self.mechanism_status
             return
         typed = {'UT,':'mechanism_diagnostics', 'UC,':'mechanism_config',
-                 'UI,':'mechanism_info', 'UM,':'mechanism_mode'}
+                 'UI,':'mechanism_info', 'UM,':'mechanism_mode', 'UF,':'mechanism_fault'}
         name = typed.get(line[:3])
         if name is not None:
             setattr(self, name, (time.monotonic(), line))

@@ -14,6 +14,54 @@
 /* Sole CAN2 owner: standard DM frames and extended ZDT X frames share hardware. */
 static CAN_HandleTypeDef mechanism_can2;
 static DM_Controller yaw;
+static bool yaw_read_waiting,yaw_read_cooling,yaw_read_valid;
+static uint8_t yaw_read_reg;static uint32_t yaw_read_requested,yaw_read_raw,yaw_read_at;
+
+_Static_assert(sizeof(MP_YawTraceEntry)==40,"Yaw trace RAM budget");
+static MP_YawTraceEntry yaw_trace[MP_YAW_TRACE_CAPACITY];
+static MP_YawTraceInfo yaw_trace_info;
+static unsigned yaw_trace_head;
+static uint32_t yaw_trace_trigger_total,yaw_trace_tx_at;
+static uint8_t yaw_trace_tx[8];
+static uint16_t yaw_trace_tx_id;
+static bool yaw_trace_active,yaw_trace_tx_valid;
+static int32_t yaw_micro(float value){return (int32_t)(value*1000000.0f);}
+static void yaw_trace_begin(void){
+ uint32_t session=yaw_trace_info.session+1u;
+ memset(&yaw_trace_info,0,sizeof yaw_trace_info);yaw_trace_info.session=session;
+ yaw_trace_info.trigger_index=65535;yaw_trace_head=0;yaw_trace_active=true;
+ yaw_trace_tx_valid=false;yaw_trace_tx_at=0;memset(yaw_trace_tx,0,sizeof yaw_trace_tx);
+}
+static void yaw_trace_finish(void){
+ if(yaw_trace_active&&(yaw.state==DM_DONE||yaw.state==DM_FAULT)){
+  yaw_trace_active=false;yaw_trace_info.frozen=1;
+  yaw_trace_info.reason=yaw.state==DM_DONE?MP_YAW_TRACE_DONE:MP_YAW_TRACE_FAULT;
+ }
+}
+static void yaw_trace_feedback(const DM_Frame *f,uint32_t now){
+ if(!yaw_trace_active||yaw.state==DM_IDLE||yaw.state==DM_PRECHECK)return;
+ /* Mirror DM's parameter demultiplexing: these eight-byte replies are not
+  * shaft feedback, even when they share its CAN ID. */
+ if(DM_IsParameterReply(&yaw,f))return;
+ DM_Feedback fb;
+ if(!DM_DecodeFeedback(f,yaw.config.motor_id,yaw.config.master_id,yaw.limits,&fb))return;
+ MP_YawTraceEntry *e=&yaw_trace[yaw_trace_head];memset(e,0,sizeof *e);
+ e->at=now;e->tx_at=yaw_trace_tx_at;e->position_urad=yaw_micro(fb.position);
+ e->velocity_urad_s=yaw_micro(fb.velocity);e->torque_unm=yaw_micro(fb.torque);
+ if(abs(e->velocity_urad_s)>yaw_trace_info.peak_velocity_urad_s)
+  yaw_trace_info.peak_velocity_urad_s=abs(e->velocity_urad_s);
+ e->target_urad=yaw_micro(yaw.target_position);e->command_urad_s=yaw_micro(yaw.command_velocity);
+ memcpy(e->tx,yaw_trace_tx,8);e->tx_valid=yaw_trace_tx_valid;e->status=fb.status;e->tx_id=yaw_trace_tx_id;
+ yaw_trace_head=(yaw_trace_head+1u)%MP_YAW_TRACE_CAPACITY;
+ if(yaw_trace_info.count<MP_YAW_TRACE_CAPACITY)yaw_trace_info.count++;
+ yaw_trace_info.total++;
+ if(!yaw_trace_info.triggered&&fabsf(fb.velocity)>DM_RAW_SPEED_LIMIT_RAD_S){
+  yaw_trace_info.triggered=1;yaw_trace_info.trigger_at=now;
+  yaw_trace_trigger_total=yaw_trace_info.total;yaw_trace_info.post_left=MP_YAW_TRACE_POST;
+ }else if(yaw_trace_info.triggered&&yaw_trace_info.post_left&&!--yaw_trace_info.post_left){
+  yaw_trace_active=false;yaw_trace_info.frozen=1;yaw_trace_info.reason=MP_YAW_TRACE_POST_DONE;
+ }
+}
 static bool can2_ready,pwm_ready,port_fault,can2_fault;
 static uint8_t can_fault_code,can_fault_owner,can_fault_command,step_stop_sent;static uint32_t can_fault_tick,can_fault_esr,can_fault_tsr,can_fault_age,last_priority_tx;static bool have_priority_tx;
 static bool pending[3];static uint32_t pending_at[3];static uint8_t pending_owner[3],pending_command[3];
@@ -169,7 +217,12 @@ static bool yaw_send(void *context,const DM_Frame *f){
  bool stop=f->len==8 && f->data[7]==0xfd;
  for(unsigned i=0;i<7 && stop;i++)stop=f->data[i]==0xff;
  CanFrame_t frame={.id=f->id,.dlc=f->len};memcpy(frame.data,f->data,f->len);
- return can2_send(&frame,1,stop);
+ bool sent=can2_send(&frame,1,stop);
+ if(sent&&yaw_trace_active&&f->id==DM_ControlId(yaw.config.motor_id,DM_NATIVE_MODE)&&f->len==(RC_YAW_NATIVE_SPEED_SERVO?4:8)){
+  bool special=true;for(unsigned i=0;i<7;i++)if(f->data[i]!=0xff)special=false;
+  if(!special){memset(yaw_trace_tx,0,8);memcpy(yaw_trace_tx,f->data,f->len);yaw_trace_tx_at=HAL_GetTick();yaw_trace_tx_valid=true;yaw_trace_tx_id=f->id;}
+ }
+ return sent;
 }
 static bool step_stop(unsigned i){
  CanFrame_t f={.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=4,.data={0xfe,0x98,0,0x6b}};
@@ -234,9 +287,12 @@ static bool init_pwm(void){
 }
 void MP_Init(void){
  /* Boot must never expose a previous session's cached feedback as live. */
+ memset(&yaw_trace_info,0,sizeof yaw_trace_info);yaw_trace_info.trigger_index=65535;
+ yaw_trace_active=yaw_trace_tx_valid=false;yaw_trace_head=0;
+ yaw_read_waiting=yaw_read_cooling=yaw_read_valid=false;
  diag_reset_tracking();
  memset(pos_waiting,0,sizeof pos_waiting);memset(pos_sent,0,sizeof pos_sent);memset(pos_request,0,sizeof pos_request);
- DM_Config c={RC_YAW_CAN_ID,RC_YAW_MASTER_ID,0.1f,10.0f,2.0f,0.10f,RC_YAW_24V_VARIANT_CONFIRMED!=0};DM_Init(&yaw,c,yaw_send,0);
+ DM_Config c={RC_YAW_CAN_ID,RC_YAW_MASTER_ID,0.1f,10.0f,1.0f,0.10f,RC_YAW_24V_VARIANT_CONFIRMED!=0};DM_Init(&yaw,c,yaw_send,0);
  uint16_t pins=0;for(unsigned a=0;a<6;a++)if(limits_valid(a))pins|=neg_pin[a]|pos_pin[a];
  if(pins){__HAL_RCC_GPIOE_CLK_ENABLE();GPIO_InitTypeDef g={0};g.Pin=pins;g.Mode=GPIO_MODE_INPUT;g.Pull=GPIO_PULLUP;HAL_GPIO_Init(RC_LIMIT_GPIO,&g);}
  can2_ready=init_can2();
@@ -304,9 +360,12 @@ bool MP_Output(void *context,unsigned axis,int16_t effort){
  if(effort && (!(MP_ReadyMask(now)&(1u<<axis)) || (effort<0 && (neg&(1u<<axis))) || (effort>0 && (pos&(1u<<axis)))))return false;
  if(axis==MR_YAW){
   if(!can2_ready||!yaw_configured())return effort==0;
-  if(!effort&&parallel_monitor&&yaw.manual&&yaw.state>=DM_PRECHECK&&yaw.state<=DM_WAIT_ENABLED)
+  if(!effort&&yaw.manual&&yaw.state>=DM_PRECHECK&&yaw.state<=DM_WAIT_ENABLED)
    return DM_CancelManual(&yaw,now);
-  return DM_ManualJog(&yaw,(float)effort*0.0001f,now);
+  bool new_session=effort&&(yaw.state==DM_IDLE||yaw.state==DM_DONE);
+  bool accepted=DM_ManualJog(&yaw,(float)effort*0.0001f,now);
+  if(accepted&&new_session&&yaw.state==DM_PRECHECK)yaw_trace_begin();
+  yaw_trace_finish();return accepted;
  }
  if(axis==MR_LIFT||axis==MR_EXTEND){
   unsigned i=axis-1;if(!step_configured(i))return effort==0;
@@ -370,9 +429,42 @@ void MP_GetCalibration(MP_CalibrationStatus *d,uint32_t now){
  d->quiet_ms=calibration_quiet?now-calibration_quiet_since:0;
 }
 bool MP_VerifyYawStopped(uint32_t now){
- if(calibration_active||mode_waiting||pid_waiting||pid_write_waiting||DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault()||!MP_ChassisStill(now))return false;
- if(!DM_ManualJog(&yaw,.0001f,now))return false;
- return DM_CancelManual(&yaw,now);
+ if(yaw_read_waiting||yaw_read_cooling||calibration_active||mode_waiting||pid_waiting||pid_write_waiting||DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault()||!MP_ChassisStill(now))return false;
+ return DM_Prepare(&yaw,now);
+}
+bool MP_QueryYawReadback(uint8_t reg,uint32_t now){
+ bool allowed=reg==4||reg==5||reg==6||reg==0x0a||reg==0x19||reg==0x1a||reg==0x1b||reg==0x1c||reg==0x1f||reg==0x20||reg==0x3c;
+ if(!allowed||MP_Busy()||MP_Fault()||step_moving||servo_started||!MP_ChassisStill(now)||
+    yaw.state!=DM_DONE||!yaw.have_feedback||yaw.feedback.status||fabsf(yaw.feedback.velocity)>=.01f||
+    (uint32_t)(now-yaw.last_rx)>=300u)return false;
+ DM_Frame query={.id=0x7ff,.len=4,.data={RC_YAW_CAN_ID,0,0x33,reg}};
+ if(!yaw_send(0,&query))return false;
+ yaw_read_reg=reg;yaw_read_requested=now;yaw_read_waiting=yaw_read_cooling=true;yaw_read_valid=false;return true;
+}
+bool MP_GetYawReadback(uint8_t *reg,uint32_t *raw,uint32_t *at,uint32_t now){
+ if(!reg||!raw||!at)return false;
+ *reg=yaw_read_reg;*raw=yaw_read_raw;*at=yaw_read_at;
+ return yaw_read_valid&&(uint32_t)(now-yaw_read_at)<1000u;
+}
+uint32_t MP_YawRequiredTrialRun(void){return RC_YAW_HIGH_SPEED_TRIAL?DM_HIGH_TRIAL_RUN_MS:0;}
+uint8_t MP_YawControlMode(void){return DM_NATIVE_MODE;}
+uint32_t MP_YawTrialLimit(void){return DM_TRIAL_ENABLE_MS;}
+uint32_t MP_YawTrialPendingMs(uint32_t now){
+ if(MP_Busy()||MP_Fault()||yaw.state!=DM_DONE||yaw.armed||!yaw.prepared||!yaw.mode_verified||yaw.mode_uncertain||yaw.mode!=DM_NATIVE_MODE||
+    !yaw.have_feedback||yaw.feedback.status||fabsf(yaw.feedback.velocity)>=.01f||(uint32_t)(now-yaw.last_rx)>=300u)return 0;
+ return (RC_YAW_HIGH_SPEED_TRIAL?yaw.trial_pending_ms==DM_HIGH_TRIAL_RUN_MS:(yaw.trial_pending_ms==250||yaw.trial_pending_ms==500))?yaw.trial_pending_ms:0;
+}
+bool MP_YawTrialIntentValid(uint32_t run_ms){
+ if(RC_YAW_HIGH_SPEED_TRIAL?run_ms!=DM_HIGH_TRIAL_RUN_MS:(run_ms!=250&&run_ms!=500))return false;
+ if(yaw.trial_pending_ms==run_ms)return yaw.state==DM_DONE&&yaw.prepared&&yaw.mode_verified&&!yaw.mode_uncertain;
+ return yaw.trial_run_ms==run_ms&&(DM_Active(&yaw)||yaw.state==DM_DONE);
+}
+bool MP_SetYawTrial(uint32_t run_ms,uint32_t now){
+ if(MP_Busy()||MP_Fault()||step_moving||servo_started||!MP_ChassisStill(now))return false;
+ if(diag_speed_valid!=3||diag_speed_rpm10[0]||diag_speed_rpm10[1]||
+    stationary_samples[0]<2||stationary_samples[1]<2||
+    (uint32_t)(now-diag_speed_at[0])>=200u||(uint32_t)(now-diag_speed_at[1])>=200u)return false;
+ return DM_SetManualTrial(&yaw,run_ms,now);
 }
 static bool extend_settings_allowed(bool require_encoder,uint32_t now){
  if(calibration_active||mode_waiting||pid_waiting||pid_write_waiting||pid_unverified||
@@ -591,15 +683,32 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
 }
 void MP_SetParallelMonitor(bool enabled){parallel_monitor=enabled;if(!enabled){step_reference_active=0;XT_Reset(&extend_tracker);}}
 uint8_t MP_StoppedMask(uint32_t now){
- uint8_t result=(yaw.state==DM_IDLE||yaw.state==DM_DONE)?1u:0u;
+ uint8_t result=yaw.state==DM_DONE&&yaw.have_feedback&&yaw.feedback.status==0&&
+  fabsf(yaw.feedback.velocity)<.01f&&(uint32_t)(now-yaw.last_rx)<300u?1u:0u;
  for(unsigned i=0;i<2;i++)if((step_prepared&(1u<<i))&&!((step_moving|step_stopping|step_enabling)&(1u<<i)) &&
   (step_seen&(1u<<i))&&(uint32_t)(now-step_at[i])<300u)result|=(uint8_t)(1u<<(i+1));
  return result;
 }
-bool MP_Busy(void){return mode_waiting||mode_unverified||calibration_active||pid_unverified||pid_waiting||pid_write_waiting||DM_Active(&yaw)||step_stopping!=0||step_enabling!=0||servo_stopping!=0;}
+bool MP_Busy(void){return yaw_read_waiting||yaw_read_cooling||mode_waiting||mode_unverified||calibration_active||pid_unverified||pid_waiting||pid_write_waiting||DM_Active(&yaw)||step_stopping!=0||step_enabling!=0||servo_stopping!=0;}
 bool MP_Fault(void){return port_fault||can2_fault||yaw.state==DM_FAULT;}
+static bool yaw_trace_readable(void){
+ return !MP_Busy()&&!step_moving&&!servo_started;
+}
+bool MP_GetYawTraceInfo(MP_YawTraceInfo *info){
+ if(!info||!yaw_trace_readable())return false;
+ *info=yaw_trace_info;info->trigger_index=65535;
+ uint32_t age=info->total-yaw_trace_trigger_total;
+ if(info->triggered&&age<info->count)info->trigger_index=(uint16_t)(info->count-1u-age);
+ return true;
+}
+bool MP_GetYawTraceEntry(unsigned index,MP_YawTraceEntry *entry){
+ if(!entry||!yaw_trace_readable()||index>=yaw_trace_info.count)return false;
+ *entry=yaw_trace[(yaw_trace_head+MP_YAW_TRACE_CAPACITY-yaw_trace_info.count+index)%MP_YAW_TRACE_CAPACITY];
+ return true;
+}
 bool MP_Reset(void){
- if(calibration_active||mode_waiting||pid_write_waiting)return false;
+ yaw_trace_finish(); /* Preserve a completed session even before the next poll. */
+ if(yaw_read_waiting||yaw_read_cooling||calibration_active||mode_waiting||pid_write_waiting)return false;
  pid_waiting=pid_sent=pid_valid=pid_write_ack=config_valid=info_valid=system_valid=false;
  extend_open_verified=extend_x_verified=false;
  stationary_samples[0]=stationary_samples[1]=0;step_reference_active=0;XT_Reset(&extend_tracker);
@@ -619,6 +728,7 @@ bool MP_Reset(void){
  memset(speed_waiting,0,sizeof speed_waiting);memset(speed_sent,0,sizeof speed_sent);
  memset(pos_waiting,0,sizeof pos_waiting);memset(pos_sent,0,sizeof pos_sent);
  diag_reset_tracking(); /* A successful reset invalidates all cached feedback. */
+ yaw_read_valid=false;
  port_fault=false;fault_reason=fault_axis=0;fault_speed=fault_command=0;
  if(yaw.state==DM_FAULT||yaw.state==DM_DONE)return DM_Reset(&yaw);
  return true;
@@ -632,9 +742,18 @@ void MP_StopAll(void){
  uint8_t preparing=step_enabling;
  step_enabling=step_enable_sent=0;
  uint32_t now=HAL_GetTick();
- if(can2_ready&&DM_Active(&yaw))DM_Stop(&yaw,now);
+ if(can2_ready&&DM_Active(&yaw)){
+  /* Stop/cancel is also used for ordinary mouse release and focus loss. */
+  if(yaw.manual&&yaw.state>=DM_PRECHECK&&yaw.state<=DM_WAIT_ENABLED)
+   (void)DM_CancelManual(&yaw,now);
+  else DM_Stop(&yaw,now);
+ }
+ /* US after a completed run is an explicit zero/new-intent boundary.
+  * An ignored late nonzero renewal alone must never authorize another run. */
+ if(yaw.state==DM_DONE)(void)DM_ManualJog(&yaw,0,now);
  for(unsigned i=0;i<2;i++)if((step_moving|preparing)&(1u<<i))(void)MP_Output(0,i+1,0);
  for(unsigned i=0;i<3;i++)if(servo_started&(1u<<i))(void)MP_Output(0,i+3,0);
+ yaw_trace_finish();
 }
 bool MP_EnableAxis(unsigned axis,uint32_t now){
  if(axis!=MR_LIFT&&axis!=MR_EXTEND)return false;
@@ -649,6 +768,10 @@ bool MP_EnableAxis(unsigned axis,uint32_t now){
  if(!MP_Output(0,axis,0))return false;
  step_enabling|=(uint8_t)(1u<<i);step_enable_sent&=(uint8_t)~(1u<<i);enable_started[i]=now;
  return true;
+}
+void MP_EmergencyStop(uint32_t now){
+ DM_Emergency(&yaw,DM_EMERGENCY,now);
+ MP_StopAll();
 }
 static void calibration_progress(uint32_t now){
  if(!calibration_active)return;
@@ -679,6 +802,9 @@ static void invalidate_extend_preparation(uint32_t now){
  }
 }
 void MP_Service(uint32_t now){
+ if(yaw_read_waiting&&(uint32_t)(now-yaw_read_requested)>=100u)yaw_read_waiting=false;
+ if(yaw_read_cooling&&(uint32_t)(now-yaw_read_requested)>=150u)yaw_read_cooling=false;
+
  for(unsigned i=0;i<3;i++)if((servo_stopping&(1u<<i))&&(uint32_t)(now-servo_stop_at[i])>=100u){
   /* Commissioning requires verifying signal-loss stops this specific servo. */
   TIM4->CCER&=~(1u<<(4*i));GPIO_InitTypeDef g={0};g.Pin=GPIO_PIN_12<<i;g.Mode=GPIO_MODE_INPUT;g.Pull=GPIO_PULLDOWN;HAL_GPIO_Init(GPIOD,&g);
@@ -711,6 +837,7 @@ void MP_Service(uint32_t now){
   MP_StopAll();
  }
  invalidate_extend_preparation(now);
+ yaw_trace_finish(); /* An earlier limit/bus fault precedes queued RX. */
  /* Dispatch before emitting new queries, so old queued frames cannot answer a new request. */
  for(unsigned i=0;i<8&&HAL_CAN_GetRxFifoFillLevel(&mechanism_can2,CAN_RX_FIFO0);i++){
   CAN_RxHeaderTypeDef h;CanFrame_t f={0};if(HAL_CAN_GetRxMessage(&mechanism_can2,CAN_RX_FIFO0,&h,f.data)!=HAL_OK){can_fault(6);break;}
@@ -718,8 +845,12 @@ void MP_Service(uint32_t now){
   f.id=h.IDE==CAN_ID_EXT?h.ExtId:h.StdId;f.ext=h.IDE==CAN_ID_EXT;f.dlc=(uint8_t)h.DLC;
   if(f.ext){pid_receive(&f,now);step_receive(&f,now);}
   else if(yaw_configured()&&f.id==RC_YAW_MASTER_ID&&f.dlc==8){
-   if(yaw_probe_waiting&&(uint32_t)(now-yaw_probe_tx)<100u&&f.data[0]==RC_YAW_CAN_ID&&f.data[1]==0&&f.data[2]==0x33&&f.data[3]==0x0a&&f.data[4]==1&&f.data[5]==0&&f.data[6]==0&&f.data[7]==0){yaw_probe_seen=true;yaw_probe_at=now;yaw_probe_waiting=false;}
-   DM_Frame dm={.id=(uint16_t)f.id,.len=8};memcpy(dm.data,f.data,8);DM_OnFrame(&yaw,&dm,now);
+   if(yaw_probe_waiting&&(uint32_t)(now-yaw_probe_tx)<100u&&f.data[0]==RC_YAW_CAN_ID&&f.data[1]==0&&f.data[2]==0x33&&f.data[3]==0x0a&&f.data[4]>=1&&f.data[4]<=4&&f.data[5]==0&&f.data[6]==0&&f.data[7]==0){yaw_probe_seen=true;yaw_probe_at=now;yaw_probe_waiting=false;}
+   if(yaw_read_waiting&&(uint32_t)(now-yaw_read_requested)<100u&&f.data[0]==RC_YAW_CAN_ID&&f.data[1]==0&&f.data[2]==0x33&&f.data[3]==yaw_read_reg){
+    memcpy(&yaw_read_raw,f.data+4,4);yaw_read_at=now;yaw_read_valid=true;yaw_read_waiting=false;
+   }
+   DM_Frame dm={.id=(uint16_t)f.id,.len=8};memcpy(dm.data,f.data,8);
+   yaw_trace_feedback(&dm,now);DM_OnFrame(&yaw,&dm,now);yaw_trace_finish();
    if(yaw.state==DM_DONE&&yaw.have_feedback&&yaw.last_rx==now&&yaw.feedback.status==0&&fabsf(yaw.feedback.velocity)<.05f){yaw_probe_seen=true;yaw_probe_at=now;}
   }
  }
@@ -733,6 +864,7 @@ void MP_Service(uint32_t now){
  if(port_fault){step_prepared=0;MP_StopAll();}
  calibration_progress(now);
  DM_Poll(&yaw,now);
+ yaw_trace_finish();
  for(unsigned i=0;i<2;i++)if(step_stopping&(1u<<i)){
   if((uint32_t)(now-stop_started[i])>=500u)port_fault=true;
   if((uint32_t)(now-stop_retry[i])>=50u){
@@ -761,10 +893,10 @@ void MP_Service(uint32_t now){
     (!have_priority_tx||(uint32_t)(now-last_priority_tx)>=2u)&&
     (uint32_t)(now-last_query)>=(monitor?10u:25u)){
   last_query=now;
-  if(yaw_configured()&&!DM_Active(&yaw)&&yaw.state!=DM_FAULT&&(uint32_t)(now-yaw_probe_tx)>=200u&&HAL_CAN_GetTxMailboxesFreeLevel(&mechanism_can2)>1u){
+  if(yaw_configured()&&!yaw_read_waiting&&!DM_Active(&yaw)&&yaw.state!=DM_FAULT&&(uint32_t)(now-yaw_probe_tx)>=200u&&HAL_CAN_GetTxMailboxesFreeLevel(&mechanism_can2)>1u){
    DM_Frame read={.id=0x7ff,.len=4,.data={RC_YAW_CAN_ID,0,0x33,0x0a}};
-   if(yaw.state==DM_DONE&&yaw.have_feedback){
-    DM_Frame stopped={.id=RC_YAW_CAN_ID,.len=8,.data={255,255,255,255,255,255,255,253}};
+   if(yaw.state==DM_DONE&&yaw.have_feedback&&yaw.mode>=1&&yaw.mode<=4&&!yaw.mode_uncertain){
+    DM_Frame stopped={.id=DM_ControlId(RC_YAW_CAN_ID,yaw.mode),.len=8,.data={255,255,255,255,255,255,255,253}};
     if(yaw_send(0,&stopped))yaw_probe_tx=now;
    }else if(yaw_send(0,&read)){yaw_probe_tx=now;yaw_probe_waiting=true;}
   }else{
@@ -805,12 +937,32 @@ void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
   d->pos_at[i]=diag_pos_at[i];
  }
  d->yaw_state=(uint8_t)yaw.state;d->yaw_fault=(uint8_t)yaw.fault;d->yaw_fault_velocity_mrad_s=milli(yaw.fault_velocity);
+ d->yaw_mode=yaw.mode;d->yaw_mode_verified=yaw.mode_verified?1u:0u;
+ d->yaw_target_urad=yaw_micro(yaw.target_position);
+ d->yaw_error_urad=yaw.have_feedback?yaw_micro(yaw.target_position-yaw.feedback.position):0;
+ d->yaw_hold_error_urad=yaw_micro(yaw.pre_disable_error);
+ d->yaw_off_error_urad=yaw_micro(yaw.post_disable_error);
  d->yaw_have_feedback=yaw.have_feedback?1u:0u;
+ d->yaw_target_mrad=milli(yaw.target_position);
+ d->yaw_peak_urad_s=yaw_trace_info.peak_velocity_urad_s;
+ d->yaw_command_mrad_s=milli(yaw.command_velocity);
+ d->yaw_error_mrad=yaw.have_feedback?milli(yaw.target_position-yaw.feedback.position):0;
  if(yaw.have_feedback){
   d->yaw_position_mrad=milli(yaw.feedback.position);
   d->yaw_velocity_mrad_s=milli(yaw.feedback.velocity);
   d->yaw_torque_mnm=milli(yaw.feedback.torque);
  }
+ d->yaw_command_limit=DM_COMMAND_LIMIT_RAD_S;d->yaw_raw_speed_limit=DM_RAW_SPEED_LIMIT_RAD_S;d->yaw_trial_travel_limit=DM_TRIAL_TRAVEL_RAD;
+ d->yaw_gear_ratio=yaw.gear_ratio;d->yaw_native_accel=yaw.native_accel;d->yaw_native_decel=yaw.native_decel;
+ d->yaw_native_max_speed=yaw.native_max_speed;
+ d->yaw_speed_kp=yaw.native_speed_kp;d->yaw_speed_ki=yaw.native_speed_ki;
+ d->yaw_position_kp=yaw.native_position_kp;d->yaw_position_ki=yaw.native_position_ki;
+ d->yaw_damping=yaw.native_damping;d->yaw_filter_bw=yaw.native_filter_bw;
+ d->yaw_stop_duration_ms=yaw.stop_duration_ms;d->yaw_stop_budget_ms=yaw.stop_budget_ms;
+ d->yaw_trial_pending_ms=yaw.trial_pending_ms;d->yaw_trial_run_ms=yaw.trial_run_ms;
+ d->yaw_trial_window_active=yaw.trial_window_active?1u:0u;d->yaw_trial_limit_ms=DM_TRIAL_ENABLE_MS;
+ d->yaw_run_at=yaw.run_at;d->yaw_enabled_at=yaw.enabled_at;
+ d->yaw_trial_stop_at=yaw.stop_started;d->yaw_trial_dwell_complete=yaw.trial_dwell_complete?1u:0u;
  d->yaw_last_rx=yaw.last_rx;
  d->yaw_supply_uv_mv=isfinite(yaw.supply_uv)&&yaw.supply_uv>0&&yaw.supply_uv<1000?milli(yaw.supply_uv):-1;
  d->yaw_supply_mv=isfinite(yaw.supply_voltage)&&yaw.supply_voltage>0&&yaw.supply_voltage<1000?milli(yaw.supply_voltage):-1;

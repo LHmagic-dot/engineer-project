@@ -24,6 +24,7 @@ int main(void){
  }
  assert(zero_seen&&sent[0]<-240&&s.active==5);
  PV_Poll(&s,s.last_command+150,7,7);assert(s.fault&&!s.armed);
+ assert(s.fault_reason==PV_LOOP_LATE&&s.fault_at==s.last_command+150&&s.fault_axis==255);
  for(unsigned i=0;i<3;i++)assert(sent[i]==0);
  /* A filter step is monotone and its continuous derivatives bounded. */
  PV_Filter f={0};float prev=0;
@@ -38,20 +39,48 @@ int main(void){
  fail=true;
  for(uint32_t t=1000;t<1120&&s.armed;t+=10){if(t%40==0)assert(PV_Command(&s,++seq,targets,t));PV_Poll(&s,t,7,7);}
  assert(s.fault&&!s.armed&&s.pending_stop==7);fail=false;PV_Poll(&s,1130,7,7);
+ assert(s.fault_reason==PV_OUTPUT_BLOCKED&&s.fault_axis<3);
  assert(!s.pending_stop&&sent[0]==0&&sent[1]==0&&sent[2]==0);
+ assert(PV_Reset(&s)&&s.fault_reason==PV_FAULT_NONE&&s.fault_at==0&&s.fault_axis==255);
+ PV_Init(&s,output,0);assert(PV_Arm(&s,0,7));
+ {int16_t high[3]={1000,250,-250};assert(PV_Command(&s,1,high,0));
+  high[0]=-1000;assert(PV_Command(&s,2,high,1));
+  high[0]=1001;assert(!PV_Command(&s,3,high,2));
+  high[0]=250;high[1]=251;assert(!PV_Command(&s,3,high,2));
+  high[1]=250;high[2]=-251;assert(!PV_Command(&s,3,high,2));}
+ PV_Stop(&s,3);assert(!s.fault);assert(PV_Reset(&s));
+ assert(PV_Arm(&s,10,7));
+ {int16_t one[3]={250,0,0};assert(PV_Command(&s,1,one,10));}
+ PV_Poll(&s,20,6,7);assert(s.fault_reason==PV_NOT_READY&&s.fault_axis==0&&s.fault_at==20);
+ PV_Poll(&s,1000,7,7);assert(s.fault_at==20);assert(PV_Reset(&s));
+ assert(PV_Arm(&s,1000,7));s.last_poll=1140;PV_Poll(&s,1150,7,7);
+ assert(s.fault_reason==PV_COMMAND_TIMEOUT&&s.fault_at==1150);
+ /* At 0.1 rad/s yaw must release naturally within 1.1s so bounded native
+  * settling is observable without a hard stop truncating the final target. */
+ PV_Init(&s,output,0);assert(PV_Arm(&s,0,7));seq=0;
+ int16_t yaw_only[3]={1000,0,0};
+ for(uint32_t t=0;t<3000;t+=5){if(t%40==0){assert(PV_Command(&s,++seq,yaw_only,t));}PV_Poll(&s,t,7,7);}
+ assert(sent[0]>=999);yaw_only[0]=0;unsigned release_ms=0;
+ for(uint32_t t=3000;t<=4100;t+=5){
+  if(t%40==0){assert(PV_Command(&s,++seq,yaw_only,t));}PV_Poll(&s,t,7,7);
+  if(sent[0]==0&&!release_ms)release_ms=t-3000;
+ }
+ assert(release_ms>0&&release_ms<=1100&&!s.fault);
  /* Reference metrics use the shipped C filter, not a second implementation. */
  for(unsigned axis=0;axis<3;axis++){
-  float tau=axis==2?.12f:.16f,scale=axis==0?.0001f:.01f;
+  float tau=axis==0?.08f:axis==2?.12f:.16f,scale=axis==0?.0001f:.01f;
   PV_Filter g={0};float peak_a=0,peak_j=0;unsigned t95=0;
   for(unsigned ms=1;ms<=3000;ms++){
-   PV_FilterStep(&g,250,.001f,tau);
+   float target=axis==0?1000:250;
+   PV_FilterStep(&g,target,.001f,tau);
    float a=fabsf((g.x2-g.x3)/tau)*scale;
    float j=fabsf((g.x1-2*g.x2+g.x3)/(tau*tau))*scale;
    if(a>peak_a)peak_a=a;
    if(j>peak_j)peak_j=j;
-   if(!t95&&g.x3>=237.5f)t95=ms;
+   if(!t95&&g.x3>=(axis==0?950:237.5f))t95=ms;
   }
-  printf("METRIC axis=%u tau_s=%.2f target=%.4f peak_accel=%.6f peak_jerk=%.6f t95_ms=%u stop_reference_travel=%.6f\n",axis,tau,250*scale,peak_a,peak_j,t95,3*tau*250*scale);
+  if(axis==0)assert(peak_a<.4f&&t95<=510);
+  printf("METRIC axis=%u tau_s=%.2f target=%.4f peak_accel=%.6f peak_jerk=%.6f t95_ms=%u stop_reference_travel=%.6f\n",axis,tau,(axis==0?1000:250)*scale,peak_a,peak_j,t95,3*tau*(axis==0?1000:250)*scale);
  }
  puts("PASS parallel: three axes, independent stop, reversal proof, wrap, watchdog, smooth derivatives");return 0;
 }

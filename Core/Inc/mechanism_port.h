@@ -19,12 +19,42 @@ typedef struct {
  uint16_t extension_current_ma;
  uint32_t extension_current_at;
  uint8_t yaw_state,yaw_fault,yaw_have_feedback;
+ uint8_t yaw_mode,yaw_mode_verified;
+ int32_t yaw_target_urad,yaw_error_urad,yaw_hold_error_urad,yaw_off_error_urad;
  int32_t yaw_position_mrad,yaw_velocity_mrad_s,yaw_torque_mnm,yaw_fault_velocity_mrad_s;
+ int32_t yaw_target_mrad,yaw_command_mrad_s,yaw_error_mrad;
+ int32_t yaw_peak_urad_s;
+ float yaw_command_limit,yaw_raw_speed_limit,yaw_trial_travel_limit;
+ float yaw_gear_ratio,yaw_native_accel,yaw_native_decel,yaw_native_max_speed;
+ float yaw_speed_kp,yaw_speed_ki,yaw_position_kp,yaw_position_ki,yaw_damping,yaw_filter_bw;
+ uint32_t yaw_stop_duration_ms,yaw_stop_budget_ms;
+ uint32_t yaw_trial_pending_ms,yaw_trial_run_ms,yaw_trial_limit_ms,yaw_run_at,yaw_enabled_at;
+ uint8_t yaw_trial_window_active,yaw_trial_dwell_complete;
+ uint32_t yaw_trial_stop_at;
  uint32_t yaw_last_rx;
  int32_t yaw_supply_uv_mv,yaw_supply_mv; /* -1 if unavailable/non-finite */
  uint8_t yaw_parameter_register;
  uint32_t yaw_parameter_bits,yaw_parameter_at;
 } MP_Diagnostics;
+enum { MP_YAW_TRACE_CAPACITY=256, MP_YAW_TRACE_POST=20 };
+typedef enum { MP_YAW_TRACE_NONE,MP_YAW_TRACE_POST_DONE,MP_YAW_TRACE_DONE,MP_YAW_TRACE_FAULT } MP_YawTraceFreeze;
+/* Micro-units: rad, rad/s, Nm multiplied by 1000000. tx_at is successful
+ * mailbox submission, not TXOK or motor execution. Snapshot precedes RX handling. */
+typedef struct {
+ uint32_t at,tx_at;
+ int32_t position_urad,velocity_urad_s,torque_unm,target_urad,command_urad_s;
+ uint8_t tx[8],tx_valid,status;
+ uint16_t tx_id;
+} MP_YawTraceEntry;
+typedef struct {
+ uint32_t session,total,trigger_at;
+ int32_t peak_velocity_urad_s;
+ uint16_t count,trigger_index;
+ uint8_t triggered,post_left,frozen,reason;
+} MP_YawTraceInfo;
+/* Oldest-first indices; stopped-only, immutable reads. UR does not erase data. */
+bool MP_GetYawTraceInfo(MP_YawTraceInfo *info);
+bool MP_GetYawTraceEntry(unsigned index,MP_YawTraceEntry *entry);
 /* Temporary one-shot unloaded service, removed after the calibration session. */
 typedef struct {
  uint8_t state,active,tx_complete,ack,health_flags,zero_samples;
@@ -43,6 +73,14 @@ bool MP_Output(void *context,unsigned axis,int16_t effort);
 bool MP_ChassisStill(uint32_t now);
 bool MP_ChassisStoppedSince(uint32_t now,uint32_t since);
 bool MP_VerifyYawStopped(uint32_t now);
+bool MP_SetYawTrial(uint32_t run_ms,uint32_t now);
+uint32_t MP_YawTrialLimit(void);
+uint8_t MP_YawControlMode(void);
+uint32_t MP_YawRequiredTrialRun(void);
+bool MP_QueryYawReadback(uint8_t reg,uint32_t now);
+bool MP_GetYawReadback(uint8_t *reg,uint32_t *raw,uint32_t *at,uint32_t now);
+uint32_t MP_YawTrialPendingMs(uint32_t now);
+bool MP_YawTrialIntentValid(uint32_t run_ms);
 bool MP_SetExtendMode(bool closed,uint32_t now);
 bool MP_SetExtendRigidity(uint16_t coefficient,uint32_t now);
 unsigned MP_GetModeWriteState(void);
@@ -64,6 +102,7 @@ bool MP_Busy(void);
 bool MP_Fault(void);
 bool MP_Reset(void);
 void MP_StopAll(void);
+void MP_EmergencyStop(uint32_t now);
 /* Explicit operator preparation: stop confirmation precedes stepper enable. */
 bool MP_EnableAxis(unsigned axis,uint32_t now);
 #endif

@@ -11,6 +11,10 @@ def parse_status(line):
         result={k:int(raw[k],16 if k in ('ready','token','seq','neg','pos') else 10) for k in keys}
         result['hold']=int(raw.get('hold','0'),16)
         result['xhost']=int(raw.get('xhost','0'),10)
+        result['yprobe']=int(raw.get('yprobe','0'),10)
+        result['ymax']=int(raw.get('ymax','1000'),10)
+        if result['ymax'] not in (1000,5000):return None
+        if not 0<=result['yprobe']<=300:return None
         if result['xhost'] not in (0,1):return None
         if not 0<=result['hold']<=7:return None
         for key in ('vec','vs','vm'):
@@ -29,8 +33,9 @@ def parse_status(line):
         return None
 
 class ManualClient:
-    def __init__(self,write):
+    def __init__(self,write,allow_probe=False):
         self.write=write
+        self.allow_probe=allow_probe
         self.status=None
         self.status_at=-1000.0
         self.intent=None
@@ -47,6 +52,10 @@ class ManualClient:
             return
         self.status=status
         self.status_at=now
+        if self.intent is not None and self.intent[0]==0 and abs(self.intent[1])>status['ymax']:
+            self.release();return
+        if status['yprobe'] and not self.allow_probe:
+            self.release();return
         if (self.intent is not None and self.continuous and not status['hold']&(1<<self.intent[0])) or (self.phase=='jogging' and status['token']!=self.token):
             self.release()
         if not status['ok'] or status['fault']:
@@ -66,10 +75,10 @@ class ManualClient:
     def press(self,axis,direction,now,effort=250):
         if self.intent is not None or axis not in range(6) or direction not in (-1,1):
             return False
-        if not isinstance(effort,int) or not 1<=effort<=1000:
+        if not isinstance(effort,int) or not 1<=effort<=(self.status.get('ymax',1000) if axis==0 and self.status else 1000):
             return False
         s=self.status
-        if s is None or now-self.status_at>=.5 or s['fault'] or s['busy'] or s['va'] or not s['ready']&(1<<axis):
+        if s is None or now-self.status_at>=.5 or s['yprobe'] and not self.allow_probe or s['fault'] or s['busy'] or s['va'] or not s['ready']&(1<<axis):
             return False
         if s['neg' if direction<0 else 'pos']&(1<<axis):
             return False

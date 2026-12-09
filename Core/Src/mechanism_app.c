@@ -4,29 +4,76 @@
 #include "mechanism_port.h"
 #include "uart_io.h"
 #include <stdio.h>
+#include <string.h>
 #include "board_CAN2_1M_X35_ID5_X28_ID6_DM4310_MANUAL_JOG.h"
 #ifndef RC_EXTEND_HOST_TRACKING_ENABLED
 #define RC_EXTEND_HOST_TRACKING_ENABLED 1
 #endif
+#ifndef RC_YAW_COMMISSIONING
+#define RC_YAW_COMMISSIONING 0
+#endif
+static uint32_t trial_session_run;
 static PV_State parallel;
 static MR_State state;static uint32_t token,last_wheel_command;static bool wheel_command_seen;
 static bool wheel_stop_pending,fault_handled;
 static uint32_t wheel_stop_started,wheel_stop_retry;
+/* Diagnostics do not participate in motion admission. Preserve the first cause
+ * until a fully successful UR, even if stop retries produce secondary faults. */
+static bool app_fault_recorded;static const char *app_fault_source="NONE",*app_fault_reason="NONE";
+static uint8_t app_fault_axis=255;static uint32_t app_fault_at;
+static void clear_fault_diagnostic(void){app_fault_recorded=false;app_fault_source=app_fault_reason="NONE";app_fault_axis=255;app_fault_at=0;}
+static void record_fault(const char *source,const char *reason,unsigned axis,uint32_t now){
+ if(!app_fault_recorded){app_fault_recorded=true;app_fault_source=source;app_fault_reason=reason;app_fault_axis=(uint8_t)axis;app_fault_at=now;}
+}
+static void record_module_faults(void){
+ if(parallel.fault_reason!=PV_FAULT_NONE)record_fault("PV",PV_FaultName(parallel.fault_reason),parallel.fault_axis,parallel.fault_at);
+ if(state.fault_reason!=MR_FAULT_NONE)record_fault("MR",MR_FaultName(state.fault_reason),state.fault_axis,state.fault_at);
+}
+static void report_fault_diagnostic(void){
+ char out[320];
+ (void)snprintf(out,sizeof out,"UF,source=%s,reason=%s,axis=%u,at=%lu,mr=%s,ma=%u,mt=%lu,pv=%s,pa=%u,pt=%lu\r",
+  app_fault_source,app_fault_reason,(unsigned)app_fault_axis,(unsigned long)app_fault_at,
+  MR_FaultName(state.fault_reason),(unsigned)state.fault_axis,(unsigned long)state.fault_at,
+  PV_FaultName(parallel.fault_reason),(unsigned)parallel.fault_axis,(unsigned long)parallel.fault_at);
+ Uart1_Puts(out);
+}
 static bool hex(const char *p,unsigned n,uint32_t *value){
  uint32_t v=0;for(unsigned i=0;i<n;i++){unsigned d;char c=p[i];if(c>='0'&&c<='9')d=(unsigned)(c-'0');else if(c>='A'&&c<='F')d=(unsigned)(c-'A'+10);else return false;v=(v<<4)|d;}*value=v;return true;
 }
+static void report_yaw_trace(const char *s,unsigned n){
+ uint32_t index=0;bool metadata=n==3&&s[2]=='?';char out[320];
+ if(!metadata&&!(n==4&&hex(s+2,2,&index))){Uart1_Puts("UY,ok=0,reason=COMMAND\r");return;}
+ MP_YawTraceInfo info;
+ if(state.armed||parallel.armed||state.stop_pending_mask||wheel_stop_pending||!MP_GetYawTraceInfo(&info)){
+  Uart1_Puts("UY,ok=0,reason=RUNNING\r");return;
+ }
+ if(metadata){
+  (void)snprintf(out,sizeof out,"UY,ok=1,session=%lu,count=%u,total=%lu,trigger=%u,ti=%u,tt=%lu,post=%u,frozen=%u,reason=%u,peak=%ld\r",
+   (unsigned long)info.session,(unsigned)info.count,(unsigned long)info.total,(unsigned)info.triggered,
+   (unsigned)info.trigger_index,(unsigned long)info.trigger_at,(unsigned)info.post_left,(unsigned)info.frozen,(unsigned)info.reason,(long)info.peak_velocity_urad_s);
+ }else{
+  MP_YawTraceEntry e;
+  if(index>=MP_YAW_TRACE_CAPACITY||!MP_GetYawTraceEntry(index,&e)){Uart1_Puts("UY,ok=0,reason=RANGE\r");return;}
+  (void)snprintf(out,sizeof out,"UY,ok=1,i=%02X,t=%lu,p=%ld,v=%ld,tau=%ld,ref=%ld,cmd=%ld,txt=%lu,txv=%u,status=%u,id=%03X,tx=%02X%02X%02X%02X%02X%02X%02X%02X\r",
+   (unsigned)index,(unsigned long)e.at,(long)e.position_urad,(long)e.velocity_urad_s,(long)e.torque_unm,
+   (long)e.target_urad,(long)e.command_urad_s,(unsigned long)e.tx_at,(unsigned)e.tx_valid,(unsigned)e.status,(unsigned)e.tx_id,
+   e.tx[0],e.tx[1],e.tx[2],e.tx[3],e.tx[4],e.tx[5],e.tx[6],e.tx[7]);
+ }
+ /* One bounded reply through the existing nonblocking UART TX ring. */
+ Uart1_Puts(out);
+}
 static void report(bool ok){
- char out[184];uint8_t neg,pos;MP_Limits(&neg,&pos);
- (void)snprintf(out,sizeof out,"U,ok=%u,ready=%02X,armed=%u,fault=%u,axis=%u,token=%08lX,seq=%04X,neg=%02X,pos=%02X,busy=%u,hold=07,vec=07,va=%u,vs=%04X,vm=%02X,xhost=%u\r",ok,MP_ReadyMask(HAL_GetTick()),state.armed,state.fault||MP_Fault(),state.active_axis,(unsigned long)token,state.last_sequence,neg,pos,MP_Busy(),parallel.armed,parallel.sequence,parallel.active,(unsigned)RC_EXTEND_HOST_TRACKING_ENABLED);Uart1_Puts(out);
+ char out[240];uint8_t neg,pos;MP_Limits(&neg,&pos);
+ (void)snprintf(out,sizeof out,"U,ok=%u,ready=%02X,armed=%u,fault=%u,axis=%u,token=%08lX,seq=%04X,neg=%02X,pos=%02X,busy=%u,hold=07,vec=07,va=%u,vs=%04X,vm=%02X,xhost=%u,yprobe=%u,yctrl=%u,ymax=%u\r",ok,MP_ReadyMask(HAL_GetTick()),state.armed,state.fault||MP_Fault(),state.active_axis,(unsigned long)token,state.last_sequence,neg,pos,MP_Busy(),parallel.armed,parallel.sequence,parallel.active,(unsigned)RC_EXTEND_HOST_TRACKING_ENABLED,(unsigned)RC_YAW_COMMISSIONING,(unsigned)MP_YawControlMode(),(unsigned)MR_YAW_MAX_EFFORT);Uart1_Puts(out);
 }
 static void report_diagnostics(void){
  MP_Diagnostics d;MP_GetDiagnostics(&d,HAL_GetTick());
- char out[640];
+ char out[768];
  (void)snprintf(out,sizeof out,
   "UT,pf=%u,cf=%u,stop=%02X,z0=%u,z1=%u,sv=%02X,pv=%02X,s0=%d,s1=%d,st0=%lu,st1=%lu,"
   "pm0=%lu,pn0=%u,pt0=%lu,pm1=%lu,pn1=%u,pt1=%lu,"
   "ys=%u,yf=%u,yv=%u,yp=%ld,yvel=%ld,yt=%ld,yrx=%lu,"
-  "yuv=%ld,ybus=%ld,yreg=%u,yraw=%lu,ypt=%lu,fr=%u,fa=%u,fs=%d,fc=%d,yfv=%ld,sm=%u,sc0=%d,sc1=%d,se0=%ld,se1=%ld,cr=%u,co=%u,cc=%u,ca=%lu,ct=%lu,iv=%u,ima=%u,it=%lu,ov=%u,os1=%d,ot1=%lu\r",
+  "yuv=%ld,ybus=%ld,yreg=%u,yraw=%lu,ypt=%lu,fr=%u,fa=%u,fs=%d,fc=%d,yfv=%ld,sm=%u,sc0=%d,sc1=%d,se0=%ld,se1=%ld,cr=%u,co=%u,cc=%u,ca=%lu,ct=%lu,iv=%u,ima=%u,it=%lu,ov=%u,os1=%d,ot1=%lu,yref=%ld,ycmd=%ld,yerr=%ld,ypeak=%ld,yprobe=%u,ymode=%u,ymv=%u,yrefu=%ld,yerru=%ld,yhold=%ld,yoff=%ld\r",
   (unsigned)d.port_fault,(unsigned)d.can2_fault,(unsigned)d.step_stopping,
   (unsigned)d.zero_samples[0],(unsigned)d.zero_samples[1],
   (unsigned)d.speed_valid,(unsigned)d.pos_valid,
@@ -38,26 +85,52 @@ static void report_diagnostics(void){
   (long)d.yaw_position_mrad,(long)d.yaw_velocity_mrad_s,(long)d.yaw_torque_mnm,
   (unsigned long)d.yaw_last_rx,(long)d.yaw_supply_uv_mv,(long)d.yaw_supply_mv,
   (unsigned)d.yaw_parameter_register,(unsigned long)d.yaw_parameter_bits,(unsigned long)d.yaw_parameter_at,d.fault_reason,d.fault_axis,d.fault_speed,d.fault_command,(long)d.yaw_fault_velocity_mrad_s,d.position_loop_mask,d.command_rpm10[0],d.command_rpm10[1],(long)d.position_error_mdeg[0],(long)d.position_error_mdeg[1],d.can_fault_code,d.can_fault_owner,d.can_fault_command,(unsigned long)d.can_fault_age,(unsigned long)d.can_fault_tick,
-  (unsigned)d.extension_current_valid,(unsigned)d.extension_current_ma,(unsigned long)d.extension_current_at,(unsigned)d.extension_speed_observed_valid,(int)d.extension_speed_observed_rpm10,(unsigned long)d.extension_speed_observed_at);
+  (unsigned)d.extension_current_valid,(unsigned)d.extension_current_ma,(unsigned long)d.extension_current_at,(unsigned)d.extension_speed_observed_valid,(int)d.extension_speed_observed_rpm10,(unsigned long)d.extension_speed_observed_at,
+  (long)d.yaw_target_mrad,(long)d.yaw_command_mrad_s,(long)d.yaw_error_mrad,(long)d.yaw_peak_urad_s,(unsigned)RC_YAW_COMMISSIONING,(unsigned)d.yaw_mode,(unsigned)d.yaw_mode_verified,(long)d.yaw_target_urad,(long)d.yaw_error_urad,(long)d.yaw_hold_error_urad,(long)d.yaw_off_error_urad);
  Uart1_Puts(out);
 }
-void Mechanism_Init(void){MP_Init();MR_Config c={0,150,2000,MP_Output,0};MR_Init(&state,c);PV_Init(&parallel,MP_Output,0);}
-void Mechanism_Stop(void){PV_Stop(&parallel,HAL_GetTick());MP_SetParallelMonitor(false);MR_Stop(&state,HAL_GetTick());MP_StopAll();}
+static uint32_t native_bits(float value){uint32_t bits;memcpy(&bits,&value,sizeof bits);return bits;}
+static void report_yaw_native(void){
+ MP_Diagnostics d;MP_GetDiagnostics(&d,HAL_GetTick());char out[512];
+ /* Floats as IEEE754 bits avoid loss of tiny ACC values and integer overflow. */
+ (void)snprintf(out,sizeof out,"UN,mode=%u,verified=%u,gr=%08lX,acc=%08lX,dec=%08lX,max=%08lX,skp=%08lX,ski=%08lX,pkp=%08lX,pki=%08lX,damp=%08lX,bw=%08lX,brake=%lu,budget=%lu,pending=%lu,trial=%lu,limit=%lu,active=%u,run_at=%lu,enable_at=%lu,now=%lu,dwell=%u,stop_at=%lu,vcap=%08lX,rawcap=%08lX,legcap=%08lX\r",
+  d.yaw_mode,d.yaw_mode_verified,(unsigned long)native_bits(d.yaw_gear_ratio),
+  (unsigned long)native_bits(d.yaw_native_accel),(unsigned long)native_bits(d.yaw_native_decel),(unsigned long)native_bits(d.yaw_native_max_speed),
+  (unsigned long)native_bits(d.yaw_speed_kp),(unsigned long)native_bits(d.yaw_speed_ki),(unsigned long)native_bits(d.yaw_position_kp),(unsigned long)native_bits(d.yaw_position_ki),
+  (unsigned long)native_bits(d.yaw_damping),(unsigned long)native_bits(d.yaw_filter_bw),
+  (unsigned long)d.yaw_stop_duration_ms,(unsigned long)d.yaw_stop_budget_ms,
+  (unsigned long)d.yaw_trial_pending_ms,(unsigned long)d.yaw_trial_run_ms,(unsigned long)d.yaw_trial_limit_ms,(unsigned)d.yaw_trial_window_active,
+  (unsigned long)d.yaw_run_at,(unsigned long)d.yaw_enabled_at,(unsigned long)HAL_GetTick(),(unsigned)d.yaw_trial_dwell_complete,(unsigned long)d.yaw_trial_stop_at,(unsigned long)native_bits(d.yaw_command_limit),(unsigned long)native_bits(d.yaw_raw_speed_limit),(unsigned long)native_bits(d.yaw_trial_travel_limit));
+ Uart1_Puts(out);
+}
+void Mechanism_Init(void){trial_session_run=0;MP_Init();MR_Config c={0,150,2000,MP_Output,0};MR_Init(&state,c);PV_Init(&parallel,MP_Output,0);clear_fault_diagnostic();}
+void Mechanism_Stop(void){trial_session_run=0;PV_Stop(&parallel,HAL_GetTick());MP_SetParallelMonitor(false);MR_Stop(&state,HAL_GetTick());MP_StopAll();}
 void Mechanism_OnCan(const CanFrame_t *f){if((uint32_t)(HAL_GetTick()-f->received_ms)<300u)MP_OnCan(f,f->received_ms);}
 void Mechanism_Service(void){
- uint32_t now=HAL_GetTick();MP_Service(now);uint8_t neg,pos;MP_Limits(&neg,&pos);
+ uint32_t now=HAL_GetTick();record_module_faults();MP_Service(now);uint8_t neg,pos;MP_Limits(&neg,&pos);
+ if(MP_Fault())record_fault("APP","PORT_FAULT",255,now);
  if(parallel.armed){
-  bool unsafe=!MP_ChassisStill(now)||MP_Fault();
+  bool chassis_unsafe=!MP_ChassisStill(now),port_unsafe=MP_Fault();
+  bool unsafe=chassis_unsafe||port_unsafe;
+  if(chassis_unsafe)record_fault("APP","CHASSIS_FEEDBACK",255,now);
+  if(port_unsafe)record_fault("APP","PORT_FAULT",255,now);
   for(unsigned a=0;a<3;a++)if(parallel.active&(1u<<a))
-   if((parallel.direction[a]<0&&(neg&(1u<<a)))||(parallel.direction[a]>0&&(pos&(1u<<a))))unsafe=true;
+   if((parallel.direction[a]<0&&(neg&(1u<<a)))||(parallel.direction[a]>0&&(pos&(1u<<a)))){
+    record_fault("APP",parallel.direction[a]<0?"NEGATIVE_LIMIT":"POSITIVE_LIMIT",a,now);unsafe=true;
+   }
   if(unsafe){parallel.fault=true;PV_Stop(&parallel,now);}
  }
  PV_Poll(&parallel,now,MP_ReadyMask(now),MP_StoppedMask(now));
+ record_module_faults();
  if(parallel.fault){state.fault=true;MP_SetParallelMonitor(false);}
 
  if((state.armed||MP_Busy())&&(!MP_ChassisStill(now)||MP_Fault()||
-  (state.active_axis<6 && !(MP_ReadyMask(now)&(1u<<state.active_axis))))){state.fault=true;MR_Stop(&state,now);}
+  (state.active_axis<6 && !(MP_ReadyMask(now)&(1u<<state.active_axis))))){
+   record_fault("APP",!MP_ChassisStill(now)?"CHASSIS_FEEDBACK":(MP_Fault()?"PORT_FAULT":"NOT_READY"),state.active_axis,now);
+   state.fault=true;MR_Stop(&state,now);
+  }
  MR_Poll(&state,now,neg,pos);
+ record_module_faults();
  if(!state.fault)fault_handled=false;
  if(state.fault&&!fault_handled){fault_handled=true;wheel_stop_pending=true;wheel_stop_started=now;wheel_stop_retry=now-50u;MP_StopAll();}
  if(wheel_stop_pending){
@@ -67,8 +140,15 @@ void Mechanism_Service(void){
 }
 bool Mechanism_Command(const char *s,unsigned n){
  if(!n||s[0]!='U')return false;
+ /* A read/rejected read must neither service nor cancel the motion session. */
+ if(n>=2&&s[1]=='Y'){report_yaw_trace(s,n);return true;}
  uint32_t now=HAL_GetTick();bool ok=false;
+ /* Hard emergency preempts service so no pending motion is dispatched first. */
+ if(n==2&&s[1]=='X'){
+  record_fault("APP","EMERGENCY",255,now);MP_EmergencyStop(now);Mechanism_Stop();report(true);return true;
+ }
  Mechanism_Service();
+ if(n==3&&s[1]=='F'&&s[2]=='?'){report_fault_diagnostic();return true;}
  /* UT is a read-only diagnostic view: distinct prefix, no state or motion change. */
  if(n==3&&s[1]=='M'&&s[2]=='?'){
   char out[40];(void)snprintf(out,sizeof out,"UM,state=%u\r",MP_GetModeWriteState());Uart1_Puts(out);return true;
@@ -98,6 +178,21 @@ bool Mechanism_Command(const char *s,unsigned n){
   unsigned axis;uint32_t values[4],at;bool valid=MP_GetPid(&axis,values,&at);char out[180];
   (void)snprintf(out,sizeof out,"UX,axis=%u,valid=%u,ptkp=%lu,pbkp=%lu,vkp=%lu,vki=%lu,at=%lu,ack=%u,gate=%u\r",axis,valid,(unsigned long)values[0],(unsigned long)values[1],(unsigned long)values[2],(unsigned long)values[3],(unsigned long)at,MP_GetPidWriteAck(),MP_GetPidReject());Uart1_Puts(out);return true;
  }
+ if(n>=3&&s[1]=='N'&&s[2]=='R'){
+  uint32_t reg_value=0,raw=0,at=0;uint8_t reg=0;bool admitted=false,valid=false;
+  if(n==5&&hex(s+3,2,&reg_value)&&!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending)
+   admitted=MP_QueryYawReadback((uint8_t)reg_value,now);
+  if(n==4&&s[3]=='?')valid=MP_GetYawReadback(&reg,&raw,&at,now);
+  char out[112];(void)snprintf(out,sizeof out,"UNR,ok=%u,valid=%u,reg=%u,raw=%08lX,at=%lu\r",
+   admitted||(n==4&&s[3]=='?'),valid,reg,(unsigned long)raw,(unsigned long)at);Uart1_Puts(out);return true;
+ }
+ if(n>=2&&s[1]=='W'){
+  uint32_t duration=0;bool admitted=n==6&&hex(s+2,4,&duration)&&(RC_YAW_HIGH_SPEED_TRIAL?duration==MP_YawRequiredTrialRun():(duration==250||duration==500))&&
+   !state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_SetYawTrial(duration,now);
+  char out[88];(void)snprintf(out,sizeof out,"UW,ok=%u,run=%lu,limit=%lu\r",admitted,(unsigned long)duration,(unsigned long)MP_YawTrialLimit());
+  Uart1_Puts(out);return true;
+ }
+ if(n==3&&s[1]=='N'&&s[2]=='?'){report_yaw_native();return true;}
  if(n==2&&s[1]=='T'){report_diagnostics();return true;}
  if(n==2&&s[1]=='?')ok=true;
  else if(n==4&&s[1]=='K'&&(s[2]=='1'||s[2]=='2')&&s[3]=='0'){
@@ -123,7 +218,10 @@ bool Mechanism_Command(const char *s,unsigned n){
    CanBridge_SaveWheelPidPreset5();
  }
  else if(n==2&&s[1]=='S'){Mechanism_Stop();ok=true;}
- else if(n==2&&s[1]=='R')ok=!wheel_stop_pending&&MP_ChassisStill(now)&&MP_Reset()&&MR_Reset(&state)&&PV_Reset(&parallel);
+ else if(n==2&&s[1]=='R'){
+  ok=!wheel_stop_pending&&MP_ChassisStill(now)&&MP_Reset()&&MR_Reset(&state)&&PV_Reset(&parallel);
+  if(ok)clear_fault_diagnostic();
+ }
  else if(n==5&&s[1]=='I'&&(s[4]=='1'||s[4]=='2')){
   uint32_t opcode;
   ok=hex(s+2,2,&opcode)&&!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending&&MP_QueryMotorInfo((unsigned)(s[4]-'0'),opcode,now);
@@ -138,7 +236,7 @@ bool Mechanism_Command(const char *s,unsigned n){
    (!wheel_command_seen||(uint32_t)(now-last_wheel_command)>=300u)&&MP_EnableAxis((unsigned)(s[2]-'0'),now);
  }
  else if(n==2&&s[1]=='B'){
-  if(!state.armed&&!state.fault&&!MP_Busy()&&!wheel_stop_pending&&MP_ChassisStill(now)&&
+  if(!RC_YAW_HIGH_SPEED_TRIAL&&!state.armed&&!state.fault&&!MP_Busy()&&!wheel_stop_pending&&!MP_YawTrialPendingMs(now)&&MP_ChassisStill(now)&&
    (!wheel_command_seen||(uint32_t)(now-last_wheel_command)>=300u)){
    ok=PV_Arm(&parallel,now,MP_ReadyMask(now));
    if(ok){token++;if(!token)token++;MP_SetParallelMonitor(true);}
@@ -146,22 +244,25 @@ bool Mechanism_Command(const char *s,unsigned n){
  }else if(n==29&&s[1]=='V'){
   uint32_t t=0,seq=0,v[3]={0};int16_t values[3];bool valid=hex(s+2,8,&t)&&hex(s+10,4,&seq)&&t==token;
   for(unsigned a=0;a<3;a++){
-   unsigned at=14+5*a;valid=valid&&(s[at]=='+'||s[at]=='-')&&hex(s+at+1,4,&v[a])&&v[a]<=250;
+   unsigned at=14+5*a;valid=valid&&(s[at]=='+'||s[at]=='-')&&hex(s+at+1,4,&v[a])&&v[a]<=(a==MR_YAW?1000u:250u);
    values[a]=valid?(int16_t)(s[at]=='-'?-(int)v[a]:(int)v[a]):0;
   }
   if(valid)ok=PV_Command(&parallel,(uint16_t)seq,values,now);
  }
- else if(n==2&&s[1]=='A'&&!parallel.armed){
+ else if((n==2||(n==3&&s[2]=='W'))&&s[1]=='A'&&!parallel.armed){
+  bool require_trial=n==3;uint32_t pending=MP_YawTrialPendingMs(now);
   state.cfg.ready_mask=MP_ReadyMask(now);
-  if(!MP_Busy()&&MP_ChassisStill(now)&&(!wheel_command_seen||(uint32_t)(now-last_wheel_command)>=300u)){
-   ok=MR_Arm(&state,now);if(ok){token++;if(!token)token++;}
+  if((!RC_YAW_HIGH_SPEED_TRIAL||require_trial)&&(require_trial?pending!=0:pending==0)&&!MP_Busy()&&MP_ChassisStill(now)&&(!wheel_command_seen||(uint32_t)(now-last_wheel_command)>=300u)){
+   ok=MR_Arm(&state,now);if(ok){trial_session_run=require_trial?pending:0;token++;if(!token)token++;}
   }
  }else if(n==20&&!parallel.armed&&(s[1]=='J'||s[1]=='H')){
   uint32_t t,seq,a,e;
-  if(hex(s+2,8,&t)&&hex(s+10,4,&seq)&&hex(s+14,1,&a)&&(s[15]=='+'||s[15]=='-')&&hex(s+16,4,&e)&&e<=1000&&t==token)
+  if(hex(s+2,8,&t)&&hex(s+10,4,&seq)&&hex(s+14,1,&a)&&(s[15]=='+'||s[15]=='-')&&hex(s+16,4,&e)&&e<=(a==MR_YAW?MR_YAW_MAX_EFFORT:1000u)&&t==token&&
+     (!trial_session_run||(a==MR_YAW&&MP_YawTrialIntentValid(trial_session_run))))
    ok=(s[1]=='H'?MR_Hold:MR_Jog)(&state,(uint16_t)seq,a,(int16_t)(s[15]=='-'?-(int)e:(int)e),now);
  }
  if(!ok&&(state.armed||parallel.armed))Mechanism_Stop();
+ record_module_faults();
  report(ok);return true;
 }
 bool Mechanism_AllowRaw(const CanFrame_t *f){

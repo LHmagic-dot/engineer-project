@@ -403,7 +403,7 @@ class BridgeCacheTests(unittest.TestCase):
         b=x42s.SlcanBridge.__new__(x42s.SlcanBridge)
         b._replies=[];b._reply_cv=threading.Condition();b._recorder=None
         for prefix,name in (('UT','mechanism_diagnostics'),('UC','mechanism_config'),
-                            ('UI','mechanism_info'),('UM','mechanism_mode')):
+                            ('UI','mechanism_info'),('UM','mechanism_mode'),('UF','mechanism_fault')):
             line=f'{prefix},state=2'
             with patch('x42s.time.monotonic',return_value=12.5):b._handle_line(line)
             self.assertEqual(getattr(b,name,None),(12.5,line))

@@ -1,9 +1,9 @@
-param([string]$Gcc='gcc.exe',[string]$Python='python.exe')
+param([string]$Gcc='gcc',[string]$Python='python')
 $ErrorActionPreference='Stop'
 $root=$PSScriptRoot
 $out=Join-Path $root 'cmake-build-debug\host_tests'
 [IO.Directory]::CreateDirectory($out)|Out-Null
-$env:PATH=(Split-Path -Parent (Get-Command $Gcc -CommandType Application -ErrorAction Stop | Select-Object -First 1 -ExpandProperty Source))+';'+$env:PATH
+if (Test-Path -LiteralPath $Gcc -PathType Leaf) { $env:PATH=(Split-Path -Parent (Resolve-Path -LiteralPath $Gcc).Path)+';'+$env:PATH }
 $env:PYTHONPATH=(Join-Path $root 'pc_remote')+';'+(Join-Path $root 'tests_offline')
 $env:PYTHONIOENCODING='utf-8';$env:PYTHONDONTWRITEBYTECODE='1';$env:TMP=$out;$env:TEMP=$out
 Push-Location $root
@@ -16,10 +16,20 @@ try{
  @{name='mechanism';sources=@('tests_offline/test_mechanism_remote.c','Core/Src/mechanism_remote.c','Core/Src/actuator_frames.c')},
   @{name='mechanism_protocol';sources=@('tests_offline/test_mechanism_app.c','Core/Src/mechanism_remote.c','Core/Src/mechanism_parallel.c')},
   @{name='mechanism_port';sources=@('tests_offline/test_mechanism_port.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/actuator_frames.c','Core/Src/x_step_tracker.c','Core/Src/x_step_observer.c')},
+  @{name='mechanism_stop_integration';sources=@('tests_offline/test_mechanism_stop_integration.c','Core/Src/mechanism_remote.c','Core/Src/mechanism_parallel.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/actuator_frames.c','Core/Src/x_step_tracker.c','Core/Src/x_step_observer.c')},
   @{name='deployed_1m_manual_jog';sources=@('-DTEST_DEPLOYED_CONFIG','tests_offline/test_mechanism_port.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/actuator_frames.c','Core/Src/x_step_tracker.c','Core/Src/x_step_observer.c')},
   @{name='mechanism_port_500k';sources=@('-DRC_CAN2_COMMON_BITRATE=500000u','tests_offline/test_mechanism_port.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/actuator_frames.c','Core/Src/x_step_tracker.c','Core/Src/x_step_observer.c')},
   @{name='mechanism_port_bitrate_unconfirmed';sources=@('-DRC_CAN2_COMMON_BITRATE=0u','tests_offline/test_mechanism_port.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/actuator_frames.c','Core/Src/x_step_tracker.c','Core/Src/x_step_observer.c')},
   @{name='dm_j4310_yaw';sources=@('tests_offline/test_dm_j4310_yaw_guard.c','Core/Src/dm_j4310_yaw_guard.c')},
+ @{name='dm_j4310_yaw_ki001';sources=@('-DRC_YAW_NATIVE_KI_TUNING=1','-DRC_YAW_NATIVE_KI_ASR=0.001f','tests_offline/test_dm_j4310_yaw_guard.c','Core/Src/dm_j4310_yaw_guard.c')},
+ @{name='dm_j4310_yaw_kp_only';sources=@('-DRC_YAW_NATIVE_KP_TUNING=1','-DRC_YAW_NATIVE_KP_ASR=0.00744f','tests_offline/test_dm_j4310_yaw_guard.c','Core/Src/dm_j4310_yaw_guard.c')},
+ @{name='dm_j4310_yaw_kp2';sources=@('-DRC_YAW_NATIVE_KP_TUNING=1','-DRC_YAW_NATIVE_KP_ASR=0.00744f','-DRC_YAW_NATIVE_KI_TUNING=1','-DRC_YAW_NATIVE_KI_ASR=0.002f','tests_offline/test_dm_j4310_yaw_guard.c','Core/Src/dm_j4310_yaw_guard.c')},
+ @{name='yaw_native_speed';sources=@('-DRC_YAW_NATIVE_SPEED_SERVO=1','-DRC_YAW_NATIVE_KP_TUNING=1','-DRC_YAW_NATIVE_KP_ASR=0.00744f','-DRC_YAW_NATIVE_KI_TUNING=1','-DRC_YAW_NATIVE_KI_ASR=0.002f','tests_offline/test_yaw_native_speed.c','Core/Src/dm_j4310_yaw_guard.c')},
+ @{name='yaw_native_speed_port';sources=@('-DRC_YAW_NATIVE_SPEED_SERVO=1','tests_offline/test_yaw_native_speed_port.c','Core/Src/mechanism_remote.c','Core/Src/mechanism_parallel.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/actuator_frames.c','Core/Src/x_step_tracker.c','Core/Src/x_step_observer.c')},
+ @{name='yaw_native_speed_p_only';sources=@('-DRC_YAW_NATIVE_SPEED_SERVO=1','-DRC_YAW_NATIVE_KP_TUNING=1','-DRC_YAW_NATIVE_KP_ASR=0.00744f','-DRC_YAW_NATIVE_KI_TUNING=1','-DRC_YAW_NATIVE_KI_ASR=0.0f','tests_offline/test_yaw_native_speed.c','Core/Src/dm_j4310_yaw_guard.c')},
+ @{name='yaw_native_high';sources=@('-DRC_YAW_NATIVE_SPEED_SERVO=1','-DRC_YAW_HIGH_SPEED_TRIAL=1','tests_offline/test_yaw_native_high.c','Core/Src/dm_j4310_yaw_guard.c')},
+ @{name='mechanism_high_protocol';sources=@('-DRC_YAW_NATIVE_SPEED_SERVO=1','-DRC_YAW_HIGH_SPEED_TRIAL=1','-DRC_YAW_COMMAND_MAX_EFFORT=5000','tests_offline/test_mechanism_high_protocol.c','Core/Src/mechanism_remote.c','Core/Src/mechanism_parallel.c')},
+ @{name='yaw_native_high_port';sources=@('-DRC_YAW_NATIVE_SPEED_SERVO=1','-DRC_YAW_HIGH_SPEED_TRIAL=1','-DRC_YAW_COMMAND_MAX_EFFORT=5000','tests_offline/test_yaw_native_high_port.c','Core/Src/mechanism_remote.c','Core/Src/mechanism_parallel.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/actuator_frames.c','Core/Src/x_step_tracker.c','Core/Src/x_step_observer.c')},
  @{name='nav';sources=@('tests_offline/test_nav.c','Core/Src/nav_core.c','Core/Src/nav_bus.c')},
  @{name='nav_can';sources=@('tests_offline/test_nav_can.c')},
  @{name='pi_link';sources=@('tests_offline/test_pi_link.c')},
@@ -27,15 +37,18 @@ try{
  @{name='screen_recovery';sources=@('tests_offline/test_tjc6_recovery.c','Core/Src/tjc6_ui.c','Core/Src/tjc6_wire.c')}
  )
  foreach($case in $cases){
+  if ($case.name -eq 'screen_recovery' -and -not (Test-Path -LiteralPath 'Core/Src/tjc6_screen.c')) { Write-Output 'screen_recovery: NOT RUN (local display driver absent)'; continue }
   $exe=Join-Path $out ($case.name+'.exe')
   & $Gcc @(@('-std=c11','-O2','-Wall','-Wextra','-Werror','-ICore/Inc')+$case.sources+@('-lm','-o',$exe))
   if($LASTEXITCODE -ne 0){throw "Compile failed: $($case.name)"}
   & $exe
   if($LASTEXITCODE -ne 0){throw "Test failed: $($case.name)"}
  }
- foreach($test in @('test_extension_prepare.py','test_parallel_client.py','test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
+ foreach($test in @('test_yaw_validation.py','test_extension_prepare.py','test_parallel_client.py','test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
+  if ($test -eq 'test_yaw_validation.py' -and ((-not (Test-Path -LiteralPath 'tests_offline/test_yaw_validation.py')) -or (-not (Test-Path -LiteralPath 'validation_hardware_20261204/validate_yaw_repair_20261209.py')))) { Write-Output 'test_yaw_validation.py: NOT RUN (local bench fixture absent)'; continue }
   & $Python -B (Join-Path 'tests_offline' $test)
   if($LASTEXITCODE -ne 0){throw "Python test failed: $test"}
  }
- Write-Output 'PASS: offline tests only; no serial, flash or hardware access.'
+ Write-Output 'PASS: executed offline tests; see NOT RUN entries for excluded coverage. No hardware access.'
 }finally{Pop-Location}
+

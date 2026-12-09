@@ -2,12 +2,15 @@
 #define MECHANISM_PARALLEL_H
 #include "mechanism_remote.h"
 typedef struct {float x1,x2,x3;} PV_Filter;
+typedef enum {PV_FAULT_NONE,PV_COMMAND_TIMEOUT,PV_LOOP_LATE,PV_NOT_READY,PV_OUTPUT_BLOCKED} PV_FaultReason;
 typedef struct {
  MR_Output output;void *context;bool armed,fault,have_sequence;
  uint8_t active,phase[3],cursor,pending_stop;int16_t target[3];int8_t direction[3];
  PV_Filter filter[3];uint16_t sequence;uint32_t last_command,last_poll,last_dispatch;
  uint32_t blocked_at;bool blocked;
+ PV_FaultReason fault_reason;uint8_t fault_axis;uint32_t fault_at;
 } PV_State;
+const char *PV_FaultName(PV_FaultReason);
 float PV_FilterStep(PV_Filter *,float,float,float);
 void PV_Init(PV_State *,MR_Output,void *);
 bool PV_Arm(PV_State *,uint32_t,uint8_t);

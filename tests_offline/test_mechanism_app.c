@@ -6,7 +6,7 @@
 #include <assert.h>
 #include "mechanism_port.h"
 static uint32_t clock_ms;static uint8_t ready=0x3f,negative,positive;static bool busy,faulted,still=true;
-static int output_effort;static unsigned output_calls;static char reply[200];
+static int output_effort;static unsigned output_calls;static char reply[512];
 static unsigned wheel_stops,pid_calls,last_ki,calibration_calls,mode_calls,rigidity_calls,extend_pid_calls;static bool pid_submit=true;
 bool CanBridge_SetWheelKi(uint8_t ki){pid_calls++;last_ki=ki;return pid_submit;}
 bool CanBridge_SetWheelPidPreset(uint8_t preset){pid_calls++;last_ki=preset;return pid_submit;}
@@ -44,6 +44,25 @@ uint8_t MP_StoppedMask(uint32_t now){(void)now;return 7;}
 bool MP_Busy(void){return busy;} bool MP_Fault(void){return faulted;}
 bool MP_Reset(void){return !busy&&!faulted;}
 void MP_StopAll(void){}
+void MP_EmergencyStop(uint32_t now){(void)now;faulted=true;}
+static unsigned trace_reads;
+bool MP_GetYawTraceInfo(MP_YawTraceInfo *d){trace_reads++;if(busy)return false;*d=(MP_YawTraceInfo){.session=2,.total=70,.trigger_at=1234,.count=64,.triggered=1,.trigger_index=43,.frozen=1,.reason=MP_YAW_TRACE_POST_DONE};return true;}
+bool MP_GetYawTraceEntry(unsigned i,MP_YawTraceEntry *d){if(busy||i>=64)return false;*d=(MP_YawTraceEntry){.at=1234+i,.tx_at=1230,.position_urad=-1234567,.velocity_urad_s=156000,.torque_unm=-144000,.target_urad=-1237567,.command_urad_s=92000,.tx={0,1,2,3,0xfc,0xfd,0xfe,0xff},.tx_valid=1,.status=1,.tx_id=0x101};return true;}
+bool MP_QueryYawReadback(uint8_t r,uint32_t now){(void)r;(void)now;return false;}
+bool MP_GetYawReadback(uint8_t *r,uint32_t *raw,uint32_t *at,uint32_t now){(void)now;*r=0;*raw=*at=0;return false;}
+uint32_t MP_YawRequiredTrialRun(void){
+#if RC_YAW_HIGH_SPEED_TRIAL
+ return 625;
+#else
+ return 0;
+#endif
+}
+uint8_t MP_YawControlMode(void){return 2;}
+uint32_t MP_YawTrialLimit(void){return 1800;}
+static unsigned trial_calls,trial_run,trial_pending;
+uint32_t MP_YawTrialPendingMs(uint32_t now){(void)now;return !busy&&!faulted&&still?trial_pending:0;}
+bool MP_YawTrialIntentValid(uint32_t run){return trial_pending==run&&run!=0;}
+bool MP_SetYawTrial(uint32_t run,uint32_t now){(void)now;trial_calls++;trial_run=run;if(!busy&&!faulted&&still){trial_pending=run;return true;}return false;}
 static unsigned diagnostics_calls;
 void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t t){
  (void)t;diagnostics_calls++;memset(d,0,sizeof(*d));
@@ -65,6 +84,17 @@ static CanFrame_t heartbeat(unsigned addr){
 }
 int main(void){
  Mechanism_Init();assert(output_calls==0);
+ command("UY?");assert(strncmp(reply,"UY,ok=1,",8)==0);
+ assert(strstr(reply,"session=2,count=64,total=70")&&strstr(reply,"trigger=1,ti=43,tt=1234,post=0,frozen=1,reason=1"));
+ {unsigned outs=output_calls,stops=wheel_stops;command("UY00");assert(strstr(reply,"i=00,t=1234,p=-1234567,v=156000,tau=-144000,ref=-1237567,cmd=92000")&&strstr(reply,"id=101,tx=00010203FCFDFEFF"));
+  command("UY3F");assert(strstr(reply,"i=3F,t=1297"));command("UY40");assert(strstr(reply,"UY,ok=0,reason=RANGE"));
+  command("UY0g");assert(strstr(reply,"UY,ok=0,reason=COMMAND"));
+  unsigned reads=trace_reads;busy=true;command("UY?");assert(strstr(reply,"UY,ok=0,reason=RUNNING"));busy=false;
+  state.armed=true;command("UY00");assert(strstr(reply,"UY,ok=0,reason=RUNNING")&&state.armed);state.armed=false;
+  parallel.armed=true;command("UY?");assert(strstr(reply,"UY,ok=0,reason=RUNNING")&&parallel.armed);parallel.armed=false;
+  assert(output_calls==outs&&wheel_stops==stops&&trace_reads==reads+1);
+ }
+ command("UF?");assert(strstr(reply,"UF,source=NONE,reason=NONE,axis=255,at=0"));
  /* Heartbeat-only timeout configuration is accepted read-like on all four wheels while idle. */
  for(unsigned addr=1;addr<=4;addr++){CanFrame_t h=heartbeat(addr);assert(Mechanism_AllowRaw(&h));}
  {CanFrame_t h=heartbeat(1);h.dlc=7;assert(!Mechanism_AllowRaw(&h));} /* wrong size */
@@ -101,6 +131,18 @@ int main(void){
  assert(strstr(reply,"pf=0")&&strstr(reply,"cf=0")&&strstr(reply,"sv=01")&&strstr(reply,"s0=-37"));
  assert(strstr(reply,"ys=7")&&strstr(reply,"yp=-1234")&&strstr(reply,"yrx=777"));
  assert(diagnostics_calls==1&&output_calls==0&&wheel_stops==0&&!state.armed);
+ command("UN?");assert(strstr(reply,"UN,mode=0,verified=0")&&strstr(reply,"gr=00000000"));
+ assert(output_calls==0&&wheel_stops==0&&!state.armed);
+ command("UW00FA");assert(strstr(reply,"UW,ok=1,run=250,limit=1800")&&trial_calls==1&&trial_run==250);
+ command("UW01F4");assert(strstr(reply,"UW,ok=1,run=500")&&trial_calls==2&&trial_run==500);
+ command("UW0001");assert(strstr(reply,"UW,ok=0")&&trial_calls==2);
+ /* Losing staged RAM before trial-arm must not fall back to ordinary motion. */
+ trial_pending=0;command("UAW");assert(strstr(reply,"ok=0")&&!state.armed);
+
+ assert(output_calls==0&&wheel_stops==0&&!state.armed);
+ command("UNR19");assert(strstr(reply,"UNR,ok=0,valid=0"));
+ command("UNR?");assert(strstr(reply,"UNR,ok=1,valid=0"));
+ assert(output_calls==0&&wheel_stops==0&&!state.armed);
  /* The completed one-shot calibration must not be exposed after an MCU reset. */
  command("UZ2");assert(calibration_calls==0&&strstr(reply,"ok=0"));
  const char *temporary_writes[]={"UF2","UGL","UGB","UQ2H","UQ2B","UQ2P","UQ2F","UQ2N"};
@@ -128,6 +170,7 @@ int main(void){
  still=false;command("UP5S");assert(pid_calls==8);still=true;
  busy=true;command("UP5S");assert(pid_calls==8);busy=false;
  faulted=true;command("UP5S");assert(pid_calls==8);faulted=false;
+ command("UR"); /* Clear diagnostics from the deliberately injected idle port faults. */
  command("UE1");assert(enabled_axis==1&&!state.armed);
  still=false;command("UE2");assert(enabled_axis==1);still=true;
  ready=0;command("UA");assert(!state.armed);ready=0x3f;
@@ -136,7 +179,10 @@ int main(void){
  {unsigned calls=pid_calls;assert(state.armed);command("UP5S");assert(pid_calls==calls&&!state.armed);state.armed=true;command("UK10");assert(pid_calls==calls&&!state.armed);state.armed=true;}
  /* Diagnostics are read-only and must not disturb an armed session. */
  {unsigned outs=output_calls;command("UT");assert(strncmp(reply,"UT,",3)==0);
-  assert(diagnostics_calls==2&&state.armed&&output_calls==outs&&wheel_stops==0);}
+  assert(diagnostics_calls==3&&state.armed&&output_calls==outs&&wheel_stops==0);
+  command("UF?");assert(strncmp(reply,"UF,",3)==0&&state.armed&&output_calls==outs&&wheel_stops==0);}
+ {unsigned trials=trial_calls,outs=output_calls;command("UW00FA");
+  assert(strstr(reply,"UW,ok=0")&&trial_calls==trials&&state.armed&&output_calls==outs);}
  command("UJ0000000100011+00FA");assert(output_effort==250);
  CanFrame_t f={.id=0x100,.ext=1,.dlc=7,.data={0xf6,0,0,20,5,0,0x6b}};
  assert(!Mechanism_AllowRaw(&f));f.id=0x500;assert(!Mechanism_AllowRaw(&f));
@@ -145,8 +191,11 @@ int main(void){
  command("UJ0000000100021+00FA");assert(!state.armed&&output_effort==0);
  command("UA");command("UJ0000000300012-00FA");assert(output_effort==-250);
  negative=1u<<MR_EXTEND;Mechanism_Service();assert(state.fault&&!state.armed&&output_effort==0);
+ command("UF?");assert(strstr(reply,"source=MR,reason=NEGATIVE_LIMIT,axis=2,at=0"));
+ faulted=true;clock_ms=1;command("UF?");assert(strstr(reply,"reason=NEGATIVE_LIMIT,axis=2,at=0"));faulted=false;clock_ms=0;
  assert(wheel_stops==1);
  negative=0;command("UR");assert(state.fault);clock_ms=100;command("UR");assert(!state.fault);
+ command("UF?");assert(strstr(reply,"source=NONE,reason=NONE,axis=255,at=0"));
  f.id=0x100;assert(Mechanism_AllowRaw(&f));command("UA");assert(!state.armed);
  clock_ms=400;command("UA");assert(state.armed);
  command("US");assert(!state.armed);command("UA");command("UJ0000000500010+00FA");
@@ -189,6 +238,41 @@ int main(void){
  assert(!parallel.armed); /* replay disarms every parallel axis */
  clock_ms+=1000;command("UB");assert(parallel.armed);command("UA");assert(!parallel.armed&&!state.armed);
  command("UB");assert(parallel.armed);still=false;Mechanism_Service();assert(!parallel.armed&&state.fault);still=true;
+ command("UF?");assert(strstr(reply,"source=APP,reason=CHASSIS_FEEDBACK,axis=255"));
+ clock_ms+=1000;command("UR");command("UF?");assert(strstr(reply,"source=NONE,reason=NONE"));
+ /* Yaw alone accepts the new 0.1rad/s request; stepper limits remain unchanged. */
+ command("UB");assert(parallel.armed);
+ {char v[40];snprintf(v,sizeof v,"UV%08lX0001+03E8+00FA-00FA",(unsigned long)token);command(v);
+  assert(parallel.armed&&parallel.target[0]==1000&&parallel.target[1]==250&&parallel.target[2]==-250);
+  snprintf(v,sizeof v,"UV%08lX0002-03E8+00FA-00FA",(unsigned long)token);command(v);assert(parallel.target[0]==-1000);
+  snprintf(v,sizeof v,"UV%08lX0003+03E9+00FA-00FA",(unsigned long)token);command(v);assert(!parallel.armed&&strstr(reply,"ok=0"));
+  command("UB");snprintf(v,sizeof v,"UV%08lX0001-03E9+0000+0000",(unsigned long)token);command(v);assert(!parallel.armed&&strstr(reply,"ok=0"));
+  command("UB");snprintf(v,sizeof v,"UV%08lX0001+00FA+00FB+0000",(unsigned long)token);command(v);assert(!parallel.armed&&strstr(reply,"ok=0"));}
+ command("UB");assert(parallel.armed);faulted=true;Mechanism_Service();
+ command("UF?");assert(strstr(reply,"source=APP,reason=PORT_FAULT"));faulted=false;
+ clock_ms+=1000;command("UR");command("UB");assert(parallel.armed);
+ {char v[40];snprintf(v,sizeof v,"UV%08lX0001+00FA+0000+0000",(unsigned long)token);command(v);}
+ clock_ms+=10;Mechanism_Service();ready&=(uint8_t)~1u;clock_ms+=10;Mechanism_Service();
+ command("UF?");assert(strstr(reply,"source=PV,reason=NOT_READY,axis=0"));ready=0x3f;
+ clock_ms+=1000;command("UR");command("UA");assert(state.armed);
+ {char h[32];snprintf(h,sizeof h,"UH%08lX00011+00FA",(unsigned long)token);command(h);}
+ ready&=(uint8_t)~2u;clock_ms+=10;Mechanism_Service();
+ command("UF?");assert(strstr(reply,"source=APP,reason=NOT_READY,axis=1"));ready=0x3f;
+ clock_ms+=1000;command("UR");command("UB");assert(parallel.armed);
+ {char v[40];snprintf(v,sizeof v,"UV%08lX0001+0000-00FA+0000",(unsigned long)token);command(v);}
+ clock_ms+=10;Mechanism_Service();negative=2u;clock_ms+=10;Mechanism_Service();
+ command("UF?");assert(strstr(reply,"source=APP,reason=NEGATIVE_LIMIT,axis=1"));negative=0;
+ clock_ms+=1000;command("UR");command("UW00FA");
+ command("UA");assert(!state.armed&&strstr(reply,"ok=0"));
+ command("UAW");assert(state.armed);
+ {unsigned outs=output_calls;char h[32];trial_pending=0;
+  snprintf(h,sizeof h,"UH%08lX00010+00FA",(unsigned long)token);command(h);
+  assert(!state.armed&&strstr(reply,"ok=0")&&output_calls==outs);}
+ command("UW00FA");command("UAW");assert(state.armed);
+ {unsigned outs=output_calls;char h[32];
+  snprintf(h,sizeof h,"UH%08lX00011+00FA",(unsigned long)token);command(h);
+  assert(!state.armed&&strstr(reply,"ok=0")&&output_calls==outs);}
+ trial_pending=0;
  puts("PASS real mechanism protocol: ready gates, tokens, replay, limits, wheel interlock, timeout");
  return 0;
 }

@@ -13,6 +13,9 @@ int main(void){
   for(unsigned t=0;t<=10000;t+=40)assert(MR_Hold(&h,(uint16_t)(t/40+1),a,250,t));
   assert(h.armed&&!h.fault);MR_Poll(&h,10149,0,0);assert(h.armed);
   MR_Poll(&h,10150,0,0);assert(h.fault&&!h.armed&&effort==0);
+  assert(h.fault_reason==MR_COMMAND_TIMEOUT&&h.fault_at==10150&&h.fault_axis==a);
+  MR_Poll(&h,10200,0,0);assert(h.fault_at==10150);assert(MR_Reset(&h));
+  assert(h.fault_reason==MR_FAULT_NONE&&h.fault_at==0&&h.fault_axis==255);
  }
  {MR_State h;MR_Config cfg={0x3f,150,2000,output,0};MR_Init(&h,cfg);assert(MR_Arm(&h,0));
   assert(!MR_Hold(&h,1,MR_GRIPPER,250,0));assert(MR_Hold(&h,1,MR_LIFT,250,0));
@@ -29,20 +32,27 @@ int main(void){
  assert(!MR_Jog(&s,3,MR_LIFT,100,152));assert(MR_Reset(&s));
  assert(MR_Arm(&s,160));assert(MR_Jog(&s,65535,MR_LIFT,100,161));
  assert(MR_Jog(&s,0,MR_LIFT,100,162));MR_Poll(&s,163,0,1u<<MR_LIFT);assert(s.fault && effort==0);
+ assert(s.fault_reason==MR_POSITIVE_LIMIT&&s.fault_axis==MR_LIFT&&s.fault_at==163);
  assert(MR_Reset(&s));assert(MR_Arm(&s,200));assert(MR_Jog(&s,1,MR_LIFT,-100,201));
  MR_Poll(&s,202,0,1u<<MR_LIFT);assert(s.armed);MR_Poll(&s,203,1u<<MR_LIFT,0);assert(s.fault);
+ assert(s.fault_reason==MR_NEGATIVE_LIMIT&&s.fault_at==203);
  assert(MR_Reset(&s));assert(MR_Arm(&s,300));assert(MR_Jog(&s,1,MR_TRIM,100,301));
  fail=true;MR_Stop(&s,302);assert(s.fault && s.stop_pending_mask);assert(!MR_Reset(&s));
+ assert(s.fault_reason==MR_STOP_OUTPUT_FAILED&&s.fault_axis==MR_TRIM&&s.fault_at==302);
  fail=false;MR_Poll(&s,303,0,0);assert(!s.stop_pending_mask);assert(MR_Reset(&s));
  assert(MR_Arm(&s,400));assert(MR_Jog(&s,1,MR_GRIPPER,200,401));
  assert(!MR_Jog(&s,2,MR_GRIPPER,200,551));assert(s.fault && effort==0);
  assert(MR_Reset(&s));assert(MR_Arm(&s,600));assert(MR_Jog(&s,1,MR_GRIPPER,200,601));
  for(unsigned t=701,n=2;t<2601;t+=100,n++)assert(MR_Jog(&s,(uint16_t)n,MR_GRIPPER,200,t));
  MR_Poll(&s,2601,0,0);assert(s.fault && effort==0);
+ assert(s.fault_reason==MR_JOG_TIMEOUT&&s.fault_at==2601);
  assert(MR_Reset(&s));assert(MR_Arm(&s,0xfffffff0u));assert(MR_Jog(&s,1,MR_TRIM,100,0xfffffff1u));
  MR_Poll(&s,0x20,0,0);assert(s.armed);MR_Poll(&s,0x87,0,0);assert(s.fault);
  assert(MR_Reset(&s));assert(MR_Arm(&s,10));assert(MR_Jog(&s,1,MR_TRIM,100,11));
  assert(MR_Jog(&s,2,MR_TRIM,0,12));assert(!s.armed && effort==0);
+ assert(s.fault_reason==MR_FAULT_NONE);assert(MR_Arm(&s,20));fail=true;
+ assert(!MR_Hold(&s,1,MR_YAW,250,21));
+ assert(s.fault_reason==MR_OUTPUT_FAILED&&s.fault_axis==MR_YAW&&s.fault_at==21);fail=false;MR_Poll(&s,22,0,0);assert(MR_Reset(&s));
  MR_Config invalid={0,150,2000,output,0};MR_Init(&s,invalid);assert(!MR_Arm(&s,0));
  invalid.ready_mask=0x3f;invalid.command_timeout_ms=0;MR_Init(&s,invalid);assert(!MR_Arm(&s,0));
  uint8_t bytes[8];assert(AF_ZdtXSpeed(-25,50,bytes));

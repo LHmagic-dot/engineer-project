@@ -6,6 +6,18 @@ class ClientTest(unittest.TestCase):
         self.sent=[]
         self.c=ManualClient(self.sent.append)
         self.c.receive('U,ok=1,ready=3F,armed=0,fault=0,axis=255,token=00000000,seq=0000,neg=00,pos=00,busy=0',0)
+    def test_explicit_high_yaw_capability_preserves_old_limits(self):
+        self.assertFalse(self.c.press(0,1,0,5000))
+        line='U,ok=1,ready=07,armed=0,fault=0,axis=255,token=00000000,seq=0000,neg=00,pos=00,busy=0,hold=07,yprobe=1,ymax=5000'
+        self.c=ManualClient(self.sent.append,allow_probe=True);self.c.receive(line,0)
+        self.assertFalse(self.c.press(1,1,0,5000))
+        self.assertFalse(self.c.press(0,1,0,5001))
+        self.assertTrue(self.c.press(0,1,0,5000))
+        self.c.receive(line.replace('ymax=5000','ymax=1000'),.01)
+        self.assertIsNone(self.c.intent)
+        self.assertEqual(self.sent[-1],'US\r')
+        self.assertIsNone(parse_status(line.replace('ymax=5000','ymax=9999')))
+
     def test_no_output_at_construction(self):
         self.assertEqual(self.sent,[])
     def test_handshake_and_release(self):

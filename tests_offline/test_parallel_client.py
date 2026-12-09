@@ -65,6 +65,55 @@ class ParallelTest(unittest.TestCase):
         self.ack(.14);self.sample((1,),True,.15);self.c.tick(.18)
         self.assertEqual(self.sent[-1],'UV000000010004+0000-00FA+0000\r')
 
+    def test_per_axis_profile_latches_direction_and_releases_independently(self):
+        from parallel_client import ParallelClient
+        self.c=ParallelClient(self.sent.append,lambda:self.starts.append('chassis stopped'),axis_efforts=(250,150,150))
+        self.c.receive(status(),0)
+        self.arm((0,1,2))
+        self.assertEqual(self.sent[-1],'UV000000010001+00FA+0096+0096\r')
+        self.ack(.04)
+        self.sample((0,1),now=.05);self.c.tick(.08)
+        self.assertEqual(self.sent[-1],'UV000000010002+00FA+0096+0000\r')
+        self.ack(.09)
+        self.sample((0,1,2),True,.1);self.c.tick(.13)
+        self.assertEqual(self.sent[-1],'UV000000010003+00FA+0096-0096\r')
+        self.ack(.14);self.sample((0,1,2),False,.15);self.c.tick(.18)
+        self.assertTrue(self.sent[-1].endswith('+00FA+0096-0096\r'))
+
+    def test_yaw_high_profile_keeps_stepper_limits(self):
+        from parallel_client import ParallelClient
+        self.c=ParallelClient(self.sent.append,lambda:self.starts.append('chassis stopped'),axis_efforts=(1000,150,150))
+        self.c.receive(status(),0);self.arm((0,1,2))
+        self.assertEqual(self.sent[-1],'UV000000010001+03E8+0096+0096\r')
+
+    def test_invalid_per_axis_profile_rejected(self):
+        from parallel_client import ParallelClient
+        for profile in ((),(1,2),(1,2,3,4),(0,150,150),(1001,150,150),(1000,251,150),(1000,150,251),(True,150,150),(250,1.5,150)):
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                ParallelClient(self.sent.append,lambda:None,axis_efforts=profile)
+
+    def test_default_clients_refuse_probe_firmware(self):
+        self.c.receive(status(yprobe=100),0)
+        self.sample();self.sample((0,),now=.01)
+        self.assertEqual(self.sent,[])
+        self.assertFalse(self.c.busy())
+        from mechanism_client import ManualClient
+        ordinary=ManualClient(self.sent.append)
+        ordinary.receive(status(yprobe=100),0)
+        self.assertFalse(ordinary.press(0,1,.01))
+        diagnostic=ManualClient(self.sent.append,allow_probe=True)
+        diagnostic.receive(status(yprobe=100),0)
+        self.assertTrue(diagnostic.press(0,1,.01,effort=1))
+
+    def test_explicit_diagnostic_parallel_client_can_start_probe(self):
+        from parallel_client import ParallelClient
+        c=ParallelClient(self.sent.append,lambda:None,axis_efforts=(1000,150,150),allow_probe=True)
+        c.receive(status(yprobe=200),0)
+        c.sample(set(),False,0);c.sample({0},False,.01)
+        self.assertEqual(self.sent,['UB\r'])
+        c.receive(status(1,1,yprobe=200),.02);c.tick(.03)
+        self.assertEqual(self.sent[-1],'UV000000010001+03E8+0000+0000\r')
+
     def test_all_seven_nonempty_key_combinations(self):
         for mask in range(1,8):
             with self.subTest(mask=mask):
@@ -156,6 +205,15 @@ class ParallelTest(unittest.TestCase):
         self.c.receive(status(1,1,self.c.sequence,ready='06',vm='03',fault=1),.19)
         self.assertEqual(self.sent[-1],'US\r')
 
+    def test_pre_arm_requires_all_three_axes_ready_even_for_one_key(self):
+        for ready in ('01','03','05','06'):
+            with self.subTest(ready=ready):
+                self.setUp();self.c.receive(status(ready=ready),0)
+                self.sample();self.sample((0,),now=.01)
+                self.assertNotIn('UB\r',self.sent)
+                self.assertEqual(self.starts,[])
+                self.assertFalse(self.c.busy())
+
     def test_vm_cannot_substitute_readiness_before_session(self):
         self.c.receive(status(ready='06',vm='01'),0)
         self.sample();self.sample((0,),now=.01)
@@ -203,6 +261,159 @@ class PanelKeyboardTest(unittest.TestCase):
         self.p.keyboard_eligible=lambda:True
         self.assertTrue(hasattr(self.p,'parallel'), 'parallel panel integration missing')
         self.p.parallel.receive(status(),0)
+
+    def test_mouse_uses_same_axis_speed_profile(self):
+        from unittest.mock import patch
+        class Button:
+            def instate(self,states):return False
+        self.p.client.receive(status(),0)
+        with patch('mechanism_panel.time.monotonic',return_value=.01):
+            self.p.press(0,1,Button())
+        self.assertEqual(self.p.mouse_intent,(0,1000))
+        self.assertIsNone(self.p.client.intent)
+        self.assertEqual(self.p.parallel.values,[1000,0,0])
+        self.assertEqual(self.app.bridge.writes[-1],'UB\r')
+        self.p.parallel.receive(status(1,1),.02)
+        with patch('mechanism_panel.time.monotonic',return_value=.03):self.p.release()
+        self.assertEqual(self.p.parallel.values,[0,0,0])
+        self.assertTrue(self.p.parallel.busy())
+        self.assertTrue(self.p.mouse_session)
+
+    def test_mouse_blocks_axis_keys_but_space_still_stops(self):
+        self.p.mouse_session=True;self.p.mouse_intent=(0,1000)
+        self.p.parallel.phase='active';self.p.parallel.values=[1000,0,0]
+        self.down={ord('K')};self.p.check_keyboard(.02)
+        self.assertEqual(self.p.parallel.values,[1000,0,0])
+        self.down.add(32);self.p.check_keyboard(.03)
+        self.assertFalse(self.p.mouse_session)
+        self.assertIsNone(self.p.mouse_intent)
+        self.assertFalse(self.p.parallel.busy())
+
+    def test_mouse_precheck_release_cancels_and_requires_new_press(self):
+        from unittest.mock import patch
+        class Button:
+            def instate(self,states):return False
+        with patch('mechanism_panel.time.monotonic',return_value=.01):self.p.press(0,1,Button())
+        self.assertTrue(self.p.mouse_session)
+        with patch('mechanism_panel.time.monotonic',return_value=.03):self.p.release()
+        self.assertFalse(self.p.parallel.busy())
+        self.assertEqual(self.app.bridge.writes[-1],'US\r')
+        self.p.parallel.receive(status(1,1),.04)
+        self.assertFalse(self.p.parallel.busy())
+
+    def test_mouse_refuses_partial_preparation_and_explains_required_axes(self):
+        from unittest.mock import patch
+        class Button:
+            def instate(self,states):return False
+        for ready in ('01','03','05','06'):
+            with self.subTest(ready=ready):
+                self.setUp()
+                self.p.client.receive(status(ready=ready),0)
+                self.p.parallel.receive(status(ready=ready),0)
+                with patch('mechanism_panel.time.monotonic',return_value=.01):
+                    self.p.press(0,1,Button())
+                self.assertNotIn('UB\r',self.app.bridge.writes)
+                self.assertFalse(self.p.mouse_session)
+                self.assertTrue(any('ID5' in event and 'ID6' in event for event in self.app.events))
+
+    def mouse_tail(self):
+        from unittest.mock import patch
+        class Button:
+            def instate(self,states):return False
+        class Window:
+            focused=True
+            def winfo_exists(self):return True
+            def focus_displayof(self):return self if self.focused else None
+            def winfo_toplevel(self):return self
+        self.p.window=Window();self.p.foreground=lambda w:True
+        self.p.client.receive(status(),0)
+        with patch('mechanism_panel.time.monotonic',return_value=.01):
+            self.p.press(0,1,Button())
+        self.p.parallel.receive(status(1,1,vm='01',busy=1),.02)
+        self.p.parallel.tick(.03)
+        self.p.parallel.receive(status(1,1,seq=1,vm='01',busy=1),.04)
+        with patch('mechanism_panel.time.monotonic',return_value=.05):self.p.release()
+        self.assertTrue(self.p.mouse_session)
+        self.assertIsNone(self.p.mouse_intent)
+
+    def test_mouse_tail_stops_on_focus_or_foreground_loss_without_focusout_event(self):
+        for loss in ('focus','foreground','window'):
+            with self.subTest(loss=loss):
+                self.setUp();self.mouse_tail()
+                if loss=='focus':self.p.window.focused=False
+                elif loss=='foreground':self.p.foreground=lambda w:False
+                else:self.p.window=None
+                self.p.check_hold()
+                self.assertFalse(self.p.mouse_session)
+                self.assertFalse(self.p.parallel.busy())
+                self.assertEqual(self.app.bridge.writes[-1],'US\r')
+
+    def test_lost_mouse_release_event_stops_held_smooth_session(self):
+        self.mouse_tail()
+        self.p.mouse_intent=(0,1000);self.p.held_button=object()
+        self.p.mouse_down=lambda:False
+        self.p.check_hold()
+        self.assertFalse(self.p.mouse_session)
+        self.assertFalse(self.p.parallel.busy())
+        self.assertEqual(self.app.bridge.writes[-1],'US\r')
+
+    def test_mouse_tail_keeps_smoothing_without_polling_released_mouse_button(self):
+        self.mouse_tail()
+        before=len(self.app.bridge.writes)
+        self.p.mouse_down=lambda:self.fail('tail must not require the released button')
+        self.p.check_hold()
+        self.assertTrue(self.p.mouse_session)
+        self.assertTrue(self.p.parallel.busy())
+        self.assertEqual(len(self.app.bridge.writes),before)
+
+    def test_fault_requests_reason_once_and_logs_reply(self):
+        from unittest.mock import patch
+        self.app.bridge.mechanism_status=(1,status(fault=1))
+        with patch('mechanism_panel.time.monotonic',return_value=1):self.p.tick()
+        self.assertIn('UF?\r',self.app.bridge.writes)
+        self.app.bridge.mechanism_fault=(1.01,'UF,source=PV,reason=LEASE_EXPIRED,axis=255,at=123')
+        with patch('mechanism_panel.time.monotonic',return_value=1.02):self.p.tick()
+        self.assertEqual(self.app.bridge.writes.count('UF?\r'),1)
+        self.assertTrue(any('LEASE_EXPIRED' in text for text in self.app.events))
+
+    def test_driver_speed_fault_shows_detail_without_hiding_primary_reason(self):
+        from unittest.mock import patch
+        self.app.bridge.mechanism_status=(1,status(fault=1))
+        with patch('mechanism_panel.time.monotonic',return_value=1):self.p.tick()
+        self.app.bridge.mechanism_fault=(1.01,'UF,source=APP,reason=PORT_FAULT,axis=255,at=123')
+        self.app.bridge.mechanism_diagnostics=(1.01,'UT,pf=0,cf=0,ys=10,yf=6,yfv=-261,ypeak=261050')
+        with patch('mechanism_panel.time.monotonic',return_value=1.02):self.p.tick()
+        self.assertIn('0.261',self.p.fault_text)
+        self.assertTrue(any('yf=6' in x for x in self.app.events))
+
+    def test_supply_parameter_fault_shows_measured_voltage(self):
+        from unittest.mock import patch
+        self.app.bridge.mechanism_status=(1,status(fault=1))
+        with patch('mechanism_panel.time.monotonic',return_value=1):self.p.tick()
+        self.app.bridge.mechanism_fault=(1.01,'UF,source=APP,reason=PORT_FAULT,axis=255,at=123')
+        self.app.bridge.mechanism_diagnostics=(1.01,'UT,pf=0,cf=0,ys=10,yf=3,yreg=60,ybus=15615,yuv=15000')
+        with patch('mechanism_panel.time.monotonic',return_value=1.02):self.p.tick()
+        self.assertIn('15.6',self.p.fault_text)
+        self.assertIn('供电',self.p.fault_text)
+        self.assertIn('15.0',self.p.fault_text)
+
+    def test_primary_lease_fault_is_not_replaced_by_secondary_driver_fault(self):
+        from unittest.mock import patch
+        self.app.bridge.mechanism_status=(1,status(fault=1))
+        with patch('mechanism_panel.time.monotonic',return_value=1):self.p.tick()
+        self.app.bridge.mechanism_fault=(1.01,'UF,source=PV,reason=COMMAND_TIMEOUT,axis=255,at=123')
+        self.app.bridge.mechanism_diagnostics=(1.01,'UT,pf=0,cf=0,ys=10,yf=6,yfv=-261,ypeak=261050')
+        with patch('mechanism_panel.time.monotonic',return_value=1.02):self.p.tick()
+        self.assertNotIn('0.261',self.p.fault_text)
+        self.assertFalse(any('yf=6' in x for x in self.app.events))
+
+    def test_missing_fault_reply_is_retried_without_reset(self):
+        from unittest.mock import patch
+        self.app.bridge.mechanism_status=(1,status(fault=1))
+        with patch('mechanism_panel.time.monotonic',return_value=1):self.p.tick()
+        with patch('mechanism_panel.time.monotonic',return_value=1.6):self.p.tick()
+        self.assertEqual(self.app.bridge.writes.count('UF?\r'),2)
+        self.assertFalse(any('UR' in text for text in self.app.bridge.writes))
 
     def test_keyboard_start_orders_chassis_stop_before_ub(self):
         self.p.check_keyboard(0)
@@ -255,6 +466,14 @@ class PanelKeyboardTest(unittest.TestCase):
             focused.kind=kind;self.assertFalse(MechanismPanel.keyboard_eligible(self.p))
         focused.kind='TButton';self.p.foreground=lambda w:False
         self.assertFalse(MechanismPanel.keyboard_eligible(self.p))
+
+    def test_explicit_emergency_disables_before_ordinary_cleanup(self):
+        now=__import__('time').monotonic()
+        self.p.client.status={'armed':0,'va':1,'busy':1}
+        self.p.client.status_at=now
+        self.p.emergency_stop()
+        self.assertEqual(self.app.bridge.writes[-2:],['UX\r','US\r'])
+        self.assertFalse(self.p.parallel.busy())
 
     def test_space_escape_clear_session_and_mouse_intent_blocks_keyboard(self):
         for stop_key in (32,27):

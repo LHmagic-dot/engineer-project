@@ -32,6 +32,21 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
 
 # Core project settings
 project(${CMAKE_PROJECT_NAME})
+set(RC_YAW_NATIVE_PROFILE "factory" CACHE STRING "Native commissioning profile: factory, ki001, ki002, kp2, baseline, speed, speed_p_only or speed_high")
+if(NOT RC_YAW_NATIVE_PROFILE MATCHES "^(factory|ki001|ki002|kp2|baseline|speed|speed_p_only|speed_high)$")
+    message(FATAL_ERROR "Unknown native profile")
+endif()
+if(RC_YAW_NATIVE_PROFILE MATCHES "^speed")
+    set(RC_YAW_CONTROL_MODE "3" CACHE STRING "Selected native control mode" FORCE)
+else()
+    set(RC_YAW_CONTROL_MODE "2" CACHE STRING "Selected native control mode" FORCE)
+endif()
+# Reject stale experimental caches: shipping firmware uses native position/velocity.
+foreach(_old RC_YAW_BREAKAWAY_CAP_MNM RC_YAW_HOST_SPEED_CAP_MNM)
+    if(DEFINED ${_old} AND NOT "${${_old}}" STREQUAL "0")
+        message(FATAL_ERROR "Superseded MIT experiment cache; use the normal native build")
+    endif()
+endforeach()
 message("Build type: " ${CMAKE_BUILD_TYPE})
 
 # Enable CMake support for ASM and C languages
@@ -73,6 +88,22 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_i2c.c
 )
 
+if(RC_YAW_NATIVE_PROFILE STREQUAL "ki001")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.001f)
+elseif(RC_YAW_NATIVE_PROFILE STREQUAL "ki002")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.002f)
+elseif(RC_YAW_NATIVE_PROFILE STREQUAL "kp2")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.002f RC_YAW_NATIVE_KP_TUNING=1 RC_YAW_NATIVE_KP_ASR=0.00744f)
+elseif(RC_YAW_NATIVE_PROFILE STREQUAL "baseline")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.002f RC_YAW_NATIVE_KP_TUNING=1 RC_YAW_NATIVE_KP_ASR=0.00372f)
+elseif(RC_YAW_NATIVE_PROFILE STREQUAL "speed")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.002f RC_YAW_NATIVE_KP_TUNING=1 RC_YAW_NATIVE_KP_ASR=0.00744f RC_YAW_NATIVE_SPEED_SERVO=1)
+elseif(RC_YAW_NATIVE_PROFILE STREQUAL "speed_p_only")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.0f RC_YAW_NATIVE_KP_TUNING=1 RC_YAW_NATIVE_KP_ASR=0.00744f RC_YAW_NATIVE_SPEED_SERVO=1)
+elseif(RC_YAW_NATIVE_PROFILE STREQUAL "speed_high")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_YAW_NATIVE_KI_TUNING=1 RC_YAW_NATIVE_KI_ASR=0.002f RC_YAW_NATIVE_KP_TUNING=1 RC_YAW_NATIVE_KP_ASR=0.00744f RC_YAW_NATIVE_SPEED_SERVO=1 RC_YAW_HIGH_SPEED_TRIAL=1 RC_YAW_COMMAND_MAX_EFFORT=5000)
+endif()
+
 # The localization adapter owns I2C1 without modifying CubeMX-generated config.
 # Apply consistently to the executable and generated HAL driver targets.
 target_compile_definitions(stm32cubemx INTERFACE HAL_I2C_MODULE_ENABLED)
@@ -87,6 +118,8 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
+    RC_YAW_NATIVE_POSITION_VELOCITY=1
+    RC_YAW_COMMISSIONING=1
     # Add user defined symbols
 )
 

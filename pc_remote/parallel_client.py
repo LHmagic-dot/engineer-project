@@ -3,12 +3,19 @@ from mechanism_client import parse_status
 
 
 class ParallelClient:
-    def __init__(self, write, before_start, effort=250):
+    def __init__(self, write, before_start, effort=250, axis_efforts=None, allow_probe=False):
         if type(effort) is not int or not 1 <= effort <= 250:
             raise ValueError('parallel effort must be an integer from 1 to 250')
+        self.allow_probe=allow_probe
         self.write = write
         self.before_start = before_start
         self.effort = effort
+        if axis_efforts is not None:
+            if (not isinstance(axis_efforts,(tuple,list)) or len(axis_efforts)!=3 or
+                    any(type(v) is not int or not 1<=v<=(1000 if a==0 else 250) for a,v in enumerate(axis_efforts))):
+                raise ValueError('axis efforts require yaw 1..1000 and steppers 1..250')
+            axis_efforts=tuple(axis_efforts)
+        self.axis_efforts=axis_efforts
         self.status = None
         self.status_at = -1000.0
         self.phase = 'idle'
@@ -61,7 +68,7 @@ class ParallelClient:
                 or self.phase == 'arming' and now - self.arm_at >= .3):
             self.cancel()
             return
-        if not s['ok'] or s['fault'] or s['vec'] != 7 or s['armed'] or not self.safe_values(s):
+        if not s['ok'] or s['fault'] or (s['yprobe'] and not self.allow_probe) or s['vec'] != 7 or s['armed'] or not self.safe_values(s):
             self.cancel()
             return
         if self.phase == 'arming':
@@ -95,14 +102,16 @@ class ParallelClient:
             if axis not in keys:
                 self.values[axis] = 0
             elif axis in new_keys:
-                self.values[axis] = -self.effort if shift else self.effort
+                effort=self.effort if self.axis_efforts is None else self.axis_efforts[axis]
+                self.values[axis] = -effort if shift else effort
         if self.phase == 'arming' and not keys:
             self.cancel()
             return
         if not self.busy() and new_keys:
             s = self.status
             if (s is None or now - self.status_at >= .5 or not s['ok'] or s['fault']
-                    or s['busy'] or s['armed'] or s['va'] or s['vec'] != 7 or not self.safe_values(s)):
+                    or s['busy'] or s['armed'] or s['va'] or (s['yprobe'] and not self.allow_probe) or s['vec'] != 7
+                    or s['ready'] & 7 != 7 or not self.safe_values(s)):
                 self.cancel(send=False)
                 return
             # This callback locks/stops the chassis before UB. It may also call
@@ -125,7 +134,7 @@ class ParallelClient:
         if not self.busy():
             return
         s = self.status
-        if (s is None or now - self.status_at >= .5 or s['fault']
+        if (s is None or now - self.status_at >= .5 or s['fault'] or (s['yprobe'] and not self.allow_probe)
                 or self.last_tick is not None and now - self.last_tick >= .12
                 or self.in_flight and now - self.last_send >= .12):
             self.cancel()

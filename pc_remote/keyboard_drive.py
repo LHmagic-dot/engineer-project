@@ -507,7 +507,10 @@ class App:
     def emergency_stop(self, reason=None):
         if hasattr(self, 'mechanisms'):
             try:
-                self.mechanisms.stop()
+                if reason and reason.startswith('切换到机构'):
+                    self.mechanisms.stop()
+                else:
+                    getattr(self.mechanisms,'emergency_stop',self.mechanisms.stop)()
             except OSError:
                 pass
         '立即停车并锁定。reason 为空 = 操作者按了空格 / Esc / 急停按钮；\n        否则是平滑模式自动触发或手动锁定的原因，这时不抢输入焦点。'
