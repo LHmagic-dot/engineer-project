@@ -9,6 +9,9 @@ $env:PYTHONIOENCODING='utf-8';$env:PYTHONDONTWRITEBYTECODE='1';$env:TMP=$out;$en
 Push-Location $root
 try{
  $cases=@(
+ @{name='competition_task';sources=@('tests_offline/test_competition_task.c','Core/Src/competition_task.c')}
+ @{name='pi_task';sources=@('tests_offline/test_pi_task.c','Core/Src/competition_task.c')}
+ @{name='pi_dma';sources=@('tests_offline/test_pi_dma.c')}
  @{name='yaw_point_hold_bound';sources=@('-DRC_YAW_NATIVE_SPEED_SERVO=1','-DRC_YAW_HIGH_SPEED_OPERATION=1','-DRC_YAW_TELEOP_VELOCITY=1','-DRC_YAW_POINT_DELAY_MS=18','-DRC_YAW_COMMISSIONING=1','tests_offline/test_yaw_point_hold_bound.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/yaw_point_plan.c','Core/Src/velocity_reference.c')},
  @{name='yaw_hold_limit';sources=@('-DRC_YAW_NATIVE_SPEED_SERVO=1','-DRC_YAW_HIGH_SPEED_OPERATION=1','-DRC_YAW_TELEOP_VELOCITY=1','tests_offline/test_yaw_hold_limit.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/yaw_point_plan.c','Core/Src/velocity_reference.c','Core/Src/actuator_frames.c','Core/Src/x_step_tracker.c','Core/Src/x_step_observer.c')},
  @{name='yaw_point_hold';sources=@('-DRC_YAW_NATIVE_SPEED_SERVO=1','-DRC_YAW_HIGH_SPEED_OPERATION=1','-DRC_YAW_TELEOP_VELOCITY=1','-DRC_YAW_POINT_DELAY_MS=18','tests_offline/test_yaw_point_hold.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/yaw_point_plan.c','Core/Src/velocity_reference.c')},

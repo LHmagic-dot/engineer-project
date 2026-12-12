@@ -37,6 +37,8 @@ bool CanBridge_Open(void);
 /** 关闭通道：先补发停止帧，再停 CAN */
 void CanBridge_Close(void);
 bool CanBridge_IsOpen(void);
+/** Bits 1..4: expired wheel commands. Nonzero F6 blocked until close/open. */
+uint8_t CanBridge_WheelTimeoutMask(void);
 
 /** 把帧放入发送队列；队列满返回 false */
 bool CanBridge_Send(const CanFrame_t *f);

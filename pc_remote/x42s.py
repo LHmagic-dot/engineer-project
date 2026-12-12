@@ -28,6 +28,7 @@ class SlcanBridge:
         self._replies = []          # non-frame response lines (V..., E..., F...)
         self._reply_cv = threading.Condition()
         self.on_frame = None        # callback(ext_id: int, data: bytes)
+        self.wheel_timeout = False
         self.tx_acks = 0
         self.errors = 0
         self.telemetry = TelemetryStore()
@@ -52,6 +53,8 @@ class SlcanBridge:
         with self._wlock:
             try:
                 accepted = self.ser.write(data)
+                if accepted != len(data):
+                    raise OSError(f'串口写入不完整 {accepted}/{len(data)}')
             except (serial.SerialException, OSError) as exc:
                 self._record('tx_error', {'ascii':text,'error':str(exc)})
                 raise
@@ -103,6 +106,9 @@ class SlcanBridge:
     def _handle_line(self, line):
         self._record('rx_line', {'line':line})
         line = line.strip()
+        if line == 'W,TIMEOUT':
+            self.wheel_timeout = True
+            return
         if line.startswith(('L2 ', 'L ')) and not line.startswith('L RESET'):
             if not self.telemetry.accept(line):
                 self.errors += 1
@@ -144,13 +150,13 @@ class SlcanBridge:
         with self._reply_cv:
             self._replies.clear()
         self._write(cmd + "\r")
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         with self._reply_cv:
             while True:
                 for i, line in enumerate(self._replies):
                     if line.startswith(prefix) if prefix else line == "":
                         return self._replies.pop(i)
-                left = deadline - time.time()
+                left = deadline - time.monotonic()
                 if left <= 0:
                     raise BridgeError(f"no reply to {cmd!r}")
                 self._reply_cv.wait(left)
@@ -165,10 +171,11 @@ class SlcanBridge:
         self._command("C", "")
         self._command("S6", "")
         errors_before = self.errors
-        self._write("O\r")
-        time.sleep(0.15)
+        self._command("O", "")
         if self.errors != errors_before:
             raise BridgeError("bridge refused to open CAN (HSE clock missing or bus stuck)")
+        # Prior connection's timeout is cleared only by the C/S6/O handshake.
+        self.wheel_timeout = False
         try:
             self.sensor_supported = self._command('L?', 'LNAV1', timeout=0.3) == 'LNAV1'
         except BridgeError:
@@ -326,7 +333,7 @@ class MotorController:
         than `timeout` seconds while a motor is commanded to move (UI frozen),
         the loop zeroes every target. Never called = never armed (motor_gui.py)."""
         self._deadman_timeout = timeout
-        self._last_feed = time.time()
+        self._last_feed = time.monotonic()
 
     def enable_all(self, on=True):
         for a in self.motors:
@@ -376,6 +383,8 @@ class MotorController:
         (calibrated/healthy); bit 7 is a power/marker flag and is ignored.
         status_m bit 0 must be enabled and the stall bits 0x0C must be clear.
         """
+        if getattr(self.bridge, 'wheel_timeout', False):
+            return "主控轮速指令超时，请确认停车后断开并重新连接"
         if now is None:
             now = time.monotonic()
         for addr, m in self.motors.items():
@@ -428,7 +437,7 @@ class MotorController:
         cycle = 0
         tripped = False
         while self._running and self.bridge.alive:
-            t0 = time.time()
+            t0 = time.monotonic()
             try:
                 with self._lock:
                     moving = any(m.target_rpm for m in self.motors.values())
@@ -466,7 +475,7 @@ class MotorController:
                 self.log(f"串口错误：{e}")
                 break
             cycle += 1
-            time.sleep(max(0.0, self.PERIOD - (time.time() - t0)))
+            time.sleep(max(0.0, self.PERIOD - (time.monotonic() - t0)))
 
     def close(self):
         """Stop the loop even when stopping/normal cleanup raises."""

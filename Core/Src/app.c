@@ -17,20 +17,40 @@
 #include "mechanism_app.h"
 #include "board_CAN2_1M_X35_ID5_X28_ID6_DM4310_MANUAL_JOG.h"
 
-/** 收到树莓派有效帧时的业务钩子。
- *  目前只做回 OK 和转发显示（在 pi_link 内完成），这里留作后续接入
- *  任务指令解析（例如把搬运指令转成车轮速度）。 */
+#include "competition_task.h"
+#include <stdio.h>
+
+_Static_assert((int)FRAME_DATA_LEN == TASK_CODE_LEN, "Pi payload size mismatch");
+static CompetitionTask preview;
+static uint32_t rejected;
+static bool last_valid;
+
 static void on_pi_frame(const uint8_t *data)
 {
-  char task[16];
-  for(unsigned i=0;i<15;i++)task[i]=(char)data[i];
-  task[15]=0;
-  (void)Tjc6_SetTask(task); /* Valid 15-character QR codes only; no motor action. */
-  /* USER CODE: 在此解析 15 字节载荷，下发电机指令等 */
+  last_valid = CompetitionTask_Parse(&preview, data, FRAME_DATA_LEN);
+  if (!last_valid) {
+    ++rejected;
+    return;
+  }
+  (void)Tjc6_SetTask(preview.code);
+}
+
+void App_ReportTask(void)
+{
+  char line[112];
+  (void)snprintf(line, sizeof line,
+      "Q,last_ok=%u,rejected=%lu,code=%s,stack=%u%u%u,auto=0\r",
+      (unsigned)last_valid, (unsigned long)rejected, preview.code[0] ? preview.code : "-",
+      (unsigned)preview.batch[1][0].storage_slot, (unsigned)preview.batch[1][1].storage_slot,
+      (unsigned)preview.batch[1][2].storage_slot);
+  Uart1_Puts(line);
 }
 
 void App_Init(void)
 {
+  preview = (CompetitionTask){0};
+  rejected = 0;
+  last_valid = false;
   UartIo_Init();
   CanBridge_Init();
   Slcan_Init();

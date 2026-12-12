@@ -6,7 +6,8 @@
 #include <string.h>
 #define __MAIN_H
 #define __CAN_H__
-typedef struct {int unused;} CAN_HandleTypeDef;
+typedef struct {uint32_t ESR, MSR;} FakeRegisters;
+typedef struct {FakeRegisters *Instance;} CAN_HandleTypeDef;
 typedef struct {int unused;} UART_HandleTypeDef;
 typedef struct {
  uint32_t FilterBank,FilterMode,FilterScale,FilterIdHigh,FilterIdLow,
@@ -35,7 +36,8 @@ typedef CAN_TxHeaderTypeDef CAN_RxHeaderTypeDef;
 CAN_HandleTypeDef hcan1;
 static uint32_t tick;static unsigned sent,observed,pending;
 static CanFrame_t sent_frames[100];
-uint32_t HAL_GetTick(void){return tick;}
+static bool advance_tick;
+uint32_t HAL_GetTick(void){return advance_tick ? tick++ : tick;}
 int HAL_CAN_ConfigFilter(CAN_HandleTypeDef *h,CAN_FilterTypeDef *f){(void)h;(void)f;return HAL_OK;}
 int HAL_CAN_Start(CAN_HandleTypeDef *h){(void)h;return HAL_OK;}
 int HAL_CAN_Stop(CAN_HandleTypeDef *h){(void)h;return HAL_OK;}
@@ -59,6 +61,95 @@ void NavIo_OnCanRx(uint32_t id,uint8_t ext,uint8_t rtr,uint8_t dlc,const uint8_t
 }
 #include "../Core/Src/can_bridge.c"
 #define check(x) do{if(!(x)){fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);return 1;}}while(0)
+#define CAN_ESR_EWGF 1u
+#define CAN_ESR_EPVF 2u
+#include "../Core/Src/slcan.c"
+static const char *input="";
+static char reply[512];
+static unsigned used, previews;
+static bool blocked;
+void App_ReportTask(void){previews++;}
+bool Mechanism_Command(const char *s,unsigned n){(void)s;(void)n;return false;}
+void Mechanism_Stop(void){}
+void Mechanism_OnCan(const CanFrame_t *f){(void)f;}
+bool Mechanism_AllowRaw(const CanFrame_t *f){(void)f;return true;}
+const PiLink_Stats_t *PiLink_Stats(void){static PiLink_Stats_t p;return &p;}
+const UartIo_Stats_t *UartIo_Stats(void){static UartIo_Stats_t u;return &u;}
+bool Uart1_ReadByte(uint8_t *b){if(!*input)return false;*b=(uint8_t)*input++;return true;}
+bool Uart1_Write(const void *p,uint32_t n){
+ if(blocked || n>=sizeof reply-used)return false;
+ memcpy(reply+used,p,n);used+=n;reply[used]=0;return true;
+}
+void Uart1_Puts(const char *s){(void)Uart1_Write(s,(uint32_t)strlen(s));}
+static void command(const char *s){input=s;used=0;reply[0]=0;Slcan_Service();}
+static int test_wire_timeout(void){
+ static FakeRegisters registers;
+ hcan1.Instance=&registers;
+ const char *speed="T000002007F60000140A006B\r";
+ tick=0;sent=0;CanBridge_Init();Slcan_Init();command("O\r");check(CanBridge_IsOpen());
+ command(speed);CanBridge_Service();check(sent==1 && sent_frames[0].data[0]==0xf6);
+ tick=499;command("Q?\rQ?X\r\rU?\r");check(previews==1);
+ tick=500;command("\r");CanBridge_Service();check(sent==2 && sent_frames[1].data[0]==0xfe);
+ blocked=true;command("");check(!used);blocked=false;command("");check(!strcmp(reply,"W,TIMEOUT\r"));
+ command("");check(!used);
+ command("E\r");check(strstr(reply,",WEXP=00000004,"));
+ command("Cjunk\rOjunk\r");check(CanBridge_WheelTimeoutMask()==4);
+ command(speed);CanBridge_Service();check(sent==2 && strstr(reply,"W,TIMEOUT"));
+ advance_tick=true;command("C\rS6\rO\r");advance_tick=false;
+ check(!CanBridge_WheelTimeoutMask() && !strcmp(reply,"\r\r\r"));
+ command(speed);CanBridge_Service();check(sent==3 && sent_frames[2].data[0]==0xf6);
+ puts("PASS: SLCAN expiry, backpressure retry, Q?, WEXP and explicit channel recovery");
+ return 0;
+}
+static int test_command_deadline(void){
+ /* Queries and other wheels are still alive when wheel 2 loses its stream. */
+ const CanFrame_t speed={.id=0x200,.ext=1,.dlc=7,.data={0xf6,0,0,20,10,0,0x6b}};
+ CanFrame_t other=speed;other.id=0x400;
+ const CanFrame_t query={.id=0x200,.ext=1,.dlc=2,.data={0x35,0x6b}};
+ CanFrame_t zero=speed;zero.data[3]=0;
+ tick=UINT32_MAX-250u;sent=0;CanBridge_Init();check(CanBridge_Open());
+ check(CanBridge_Send(&speed));check(CanBridge_Send(&other));CanBridge_Service();
+ tick+=499u;CanBridge_NoteHostActivity();check(CanBridge_Send(&query));check(CanBridge_Send(&other));
+ CanBridge_Service();check(sent==4 && !CanBridge_Stats()->failsafe_count);
+ tick++;CanBridge_NoteHostActivity();CanBridge_Service();CanBridge_Service();
+ check(CanBridge_Stats()->failsafe_count==1 && sent==6);
+ check(sent_frames[4].id==0x200 && sent_frames[5].id==0x400);
+ check(sent_frames[4].data[0]==0xfe && sent_frames[5].data[0]==0xfe);
+ check(CanBridge_WheelTimeoutMask()==4u);
+ check(CanBridge_Open() && !CanBridge_Send(&other)); /* idempotent O cannot clear */
+ check(CanBridge_Send(&query) && CanBridge_Send(&zero));CanBridge_Service();
+ /* The old queued command must never be dispatched on late service, even
+    when a newer zero is waiting behind it. */
+ CanBridge_Init();check(CanBridge_Open());sent=0;
+ check(CanBridge_Send(&speed));check(CanBridge_Send(&zero));
+ tick+=500;CanBridge_NoteHostActivity();CanBridge_Service();CanBridge_Service();
+ check(sent==1 && sent_frames[0].data[0]==0xfe);
+ /* Even a newer refresh must not release an aged queued frame. */
+ CanBridge_Init();check(CanBridge_Open());sent=0;
+ check(CanBridge_Send(&speed));tick+=450;check(CanBridge_Send(&speed));
+ tick+=50;CanBridge_NoteHostActivity();CanBridge_Service();
+ check(sent==1 && sent_frames[0].data[0]==0xfe && CanBridge_WheelTimeoutMask()==4);
+ /* A zero followed by a restart in the same queue keeps its own deadline. */
+ CanBridge_Init();check(CanBridge_Open());sent=0;
+ check(CanBridge_Send(&speed));check(CanBridge_Send(&zero));check(CanBridge_Send(&speed));
+ CanBridge_Service();tick+=499;CanBridge_NoteHostActivity();
+ CanFrame_t malformed=speed;malformed.data[6]=0;check(!CanBridge_Send(&malformed));
+ tick++;CanBridge_Service();
+ check(sent==4 && sent_frames[3].data[0]==0xfe);
+ /* A normal, dispatched zero cancels the lease. */
+ CanBridge_Init();check(CanBridge_Open());sent=0;
+ check(CanBridge_Send(&speed));CanBridge_Service();
+ tick+=450;check(CanBridge_Send(&speed));CanBridge_Service();
+ tick+=499;CanBridge_NoteHostActivity();check(CanBridge_Send(&zero));CanBridge_Service();
+ tick+=501;CanBridge_Service();check(sent==3 && !CanBridge_Stats()->failsafe_count);
+ /* A command arriving on the deadline cannot rehabilitate a stale queue. */
+ CanBridge_Init();check(CanBridge_Open());sent=0;
+ check(CanBridge_Send(&speed));tick+=500;CanBridge_NoteHostActivity();
+ check(!CanBridge_Send(&speed));CanBridge_Service();CanBridge_Service();
+ check(sent==1 && sent_frames[0].data[0]==0xfe);
+ puts("PASS: per-wheel command expiry, unrelated traffic, pending zero, late renewal and tick wrap");
+ return 0;
+}
 int main(void){
  tick=0;CanBridge_Init();check(!CanBridge_SendReadRequest(2));check(CanBridge_Open());
  check(!CanBridge_SendReadRequest(0));check(!CanBridge_SendReadRequest(5));
@@ -123,5 +214,7 @@ int main(void){
   const uint8_t expected[]={0xc3,1,0,0,0x57,0xe4,0,0,0,20,0,0x0f,0xa0,0,0x6b};
   check(used==sizeof expected&&memcmp(raw,expected,sizeof expected)==0);
  }
+ check(test_command_deadline()==0);
+ check(test_wire_timeout()==0);
  puts("nav CAN: passive observer, low-priority read requests and 500ms watchdog passed");return 0;
 }

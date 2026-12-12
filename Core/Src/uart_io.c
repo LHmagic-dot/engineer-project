@@ -136,7 +136,10 @@ const uint8_t *Pi_DmaBuffer(void) { return pi_dma_buf; }
 uint16_t Pi_DmaWritePos(void)
 {
   /* 循环 DMA 的 NDTR 是剩余计数，写入位置 = 总长 - 剩余 */
-  return (uint16_t)(PI_DMA_SIZE - __HAL_DMA_GET_COUNTER(huart2.hdmarx));
+  /* NDTR can read zero at reload. The consumer wraps modulo PI_DMA_SIZE
+     and would never reach a producer position equal to PI_DMA_SIZE. */
+  const uint32_t remaining = __HAL_DMA_GET_COUNTER(huart2.hdmarx);
+  return (uint16_t)((PI_DMA_SIZE - remaining) % PI_DMA_SIZE);
 }
 
 bool Pi_Write(const void *data, uint32_t len)

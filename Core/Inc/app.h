@@ -11,6 +11,10 @@
 extern "C" {
 #endif
 
+/* Q? reports the last valid preview and validity of the latest payload.
+ * Main loop only. Never authorizes motion or increments execution counts. */
+void App_ReportTask(void);
+
 /** 外设初始化完成后调用一次 */
 void App_Init(void);
 

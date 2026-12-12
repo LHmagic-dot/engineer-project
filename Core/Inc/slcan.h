@@ -9,6 +9,7 @@
   *   Tiiiiiiiildd..    发扩展帧                              -> "Z\r"
   *   tiiildd..         发标准帧                              -> "z\r"
   *   V / N / F         版本 / 序列号 / 状态标志
+  *   Q?                只读任务预览，last_ok 仅指最近一帧载荷，auto=0
   *   E                 扩展诊断（本固件自定义）
   *   空行              保活，不回复
   * 出错回一个 BEL(0x07)。收到的 CAN 帧上报为 "Tiiiiiiiildd..\r"。

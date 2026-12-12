@@ -5,6 +5,7 @@
   ******************************************************************************
   */
 #include "slcan.h"
+#include "app.h"
 #include "nav_io.h"
 #include "can.h"
 #include "can_bridge.h"
@@ -20,6 +21,7 @@
 static char line[LINE_MAX];
 static unsigned line_len;
 static bool line_overflow;
+static bool wheel_timeout_reported;
 
 static const char HEXCHARS[] = "0123456789ABCDEF";
 
@@ -89,6 +91,12 @@ static void handle_frame_cmd(const char *s, unsigned n)
     }
   }
 
+  if (CanBridge_WheelTimeoutMask() && f.ext && !f.rtr && f.dlc == 7u &&
+      f.data[0] == 0xf6u && (f.data[2] || f.data[3])) {
+    Uart1_Puts("W,TIMEOUT\r");
+    reply_bell();
+    return;
+  }
   if (!Mechanism_AllowRaw(&f) || !CanBridge_Send(&f)) { reply_bell(); return; }
   Uart1_Puts(ext ? "Z\r" : "z\r");
 }
@@ -108,6 +116,7 @@ static void handle_diag(void)
     { ",TXABORT=",    c->tx_abort },
     { ",TXQFULL=",    c->tx_queue_full },
     { ",RXOVF=",      c->rx_dropped },
+    { ",WEXP=",      CanBridge_WheelTimeoutMask() },
     { ",FAILSAFE=",   c->failsafe_count },
     { ",PI_FRAMES=",  p->frames },
     { ",PI_BAD=",     p->bad },
@@ -127,6 +136,7 @@ static void handle_diag(void)
   char *q = buf;
   for (unsigned i = 0; i < sizeof items / sizeof items[0]; i++) {
     size_t l = strlen(items[i].name);
+    if ((size_t)(q - buf) + l + 9u > sizeof buf) { reply_bell(); return; }
     memcpy(q, items[i].name, l);
     q = put_hex(q + l, items[i].v, 8);
   }
@@ -140,13 +150,17 @@ static void handle_line(const char *s, unsigned n)
   if (Mechanism_Command(s,n)) return;
 
   switch (s[0]) {
+  case 'Q':
+    if (n == 2u && s[1] == '?') App_ReportTask(); else reply_bell();
+    break;
   case 'S':
     if (n == 2 && s[1] == '6') Uart1_Puts("\r"); else reply_bell();
     break;
   case 'O':
-    if (CanBridge_Open()) Uart1_Puts("\r"); else reply_bell();
+    if (n == 1u && CanBridge_Open()) Uart1_Puts("\r"); else reply_bell();
     break;
   case 'C':
+    if (n != 1u) { reply_bell(); break; }
     Mechanism_Stop();
     CanBridge_Close();
     Uart1_Puts("\r");
@@ -182,6 +196,7 @@ void Slcan_Init(void)
 {
   line_len = 0;
   line_overflow = false;
+  wheel_timeout_reported = false;
 }
 
 void Slcan_Service(void)
@@ -200,6 +215,12 @@ void Slcan_Service(void)
       line_overflow = true;
     }
   }
+
+  /* Report asynchronously even if the PC is now only polling. Retry on
+   * backpressure. A rejected restart also reports the latched condition. */
+  if (!CanBridge_WheelTimeoutMask()) wheel_timeout_reported = false;
+  else if (!wheel_timeout_reported)
+    wheel_timeout_reported = Uart1_Write("W,TIMEOUT\r", sizeof("W,TIMEOUT\r") - 1u);
 
   /* 把收到的 CAN 帧上报给 PC；发送队列满时留到下一轮，不丢帧 */
   CanFrame_t f;

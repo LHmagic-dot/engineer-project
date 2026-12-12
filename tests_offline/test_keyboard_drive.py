@@ -109,6 +109,8 @@ def gui_app(clock):
     try:
         with fake_monotonic(clock):
             app = kd.App(root)
+            app.keys.focused = lambda: True
+            app.keys.actions = lambda: set()
             try:
                 yield app
             finally:
@@ -640,7 +642,11 @@ def test_gui_drives_motors():
             app._drive()
             assert br.speed_frames() == [], br.speed_frames()
 
-            app.toggle_arm()                       # 解锁
+            app.toggle_arm()                       # 已按下方向键时禁止解锁
+            assert not app.armed
+            held.clear()
+            app.toggle_arm()
+            held.add("forward")
             assert app.armed
             br.clear()
             app.tick()                             # 首拍只建立时间基准，输出 0
@@ -726,9 +732,10 @@ def test_embedded_imu_updates_while_driving():
             bridge.telemetry.accept(PACKET+' fe=0')
             app.bridge,app.ctrl=bridge,ctrl
             feed_healthy(ctrl)
-            app.keys.actions=lambda:{'forward'}
+            app.keys.actions=lambda:set()
             app.keys.focused=lambda:True
             app.toggle_arm()
+            app.keys.actions=lambda:{'forward'}
             assert app.armed
             bridge.clear()
             app.tick()                           # first planner tick establishes time
@@ -882,6 +889,72 @@ def test_gui_test_mode_uses_direct_speed_and_stops_on_loss():
         assert sorted(mid for mid, data in br.frames if data[:2] == b"\xfe\x98") == [1, 2, 3, 4]
 
 
+def test_timeout_report_requires_reconnect_and_short_writes_fail():
+    br, ctrl = make_ctrl()
+    feed_healthy(ctrl)
+    bridge = x42s.SlcanBridge.__new__(x42s.SlcanBridge)
+    bridge._handle_line("W,TIMEOUT")
+    br.wheel_timeout = bridge.wheel_timeout
+    assert "重新连接" in ctrl.drive_issue()
+    bridge._wlock = threading.Lock()
+    bridge.ser = type("Partial", (), {"write": lambda self, data: len(data)-1})()
+    try:
+        bridge._write("C\r")
+    except OSError:
+        pass
+    else:
+        raise AssertionError("short write accepted")
+
+
+def test_chassis_focus_guard_and_explicit_rearm():
+    from unittest.mock import patch
+    clock = FakeClock(730.0)
+    with gui_app(clock) as app:
+        br, ctrl = make_ctrl()
+        app.bridge, app.ctrl = br, ctrl
+        held = set()
+        app.keys.actions = lambda: set(held)
+        feed_healthy(ctrl)
+        app.toggle_arm()
+        assert app.armed
+        held.add("forward")
+        app.tick()
+        clock.advance(.2)
+        app.tick()
+        assert any(app.speeds.values())
+        br.clear()
+        app.keys.focused = lambda: False
+        app.tick()
+        assert not app.armed and not any(app.speeds.values())
+        assert sorted(i for i,d in br.frames if d == x42s.FRAME_STOP)==[1,2,3,4]
+        br.clear()
+        app.keys.focused = lambda: True
+        app.tick()
+        app.toggle_arm()
+        app.test_one("LF")
+        assert not app.armed and not app.test_wheel and not br.speed_frames()
+        held.clear()
+        app.test_one("LF")
+        app.tick()
+        assert app.test_wheel and any(app.speeds.values())
+        br.clear()
+        app.keys.focused = lambda: False
+        app.tick()
+        assert not app.test_wheel and not any(app.speeds.values())
+        assert len([d for _,d in br.frames if d == x42s.FRAME_STOP])==4
+        app.keys.focused = lambda: True
+        app.toggle_arm()
+        assert app.armed
+        with patch("keyboard_drive.typing_focus", return_value=True):
+            app.tick()
+            assert not app.armed
+        app.toggle_arm()
+        assert app.armed
+        br.clear()
+        app.toggle_arm()
+        assert not app.armed and len([d for _,d in br.frames if d == x42s.FRAME_STOP])==4
+
+
 def test_gui_stalled_tick_emergency_stops():
     clock = FakeClock(800.0)
     with gui_app(clock) as app:
@@ -946,6 +1019,7 @@ def test_gui_calibration_change_stops_and_locks_before_remapping():
         assert br.speed_frames() == []             # remap never emitted a speed frame
 
         feed_healthy(ctrl)
+        held.clear()
         app.test_one("LF")                         # test mode is calibration-sensitive too
         assert app.test_wheel is not None
         clock.advance(0.04)

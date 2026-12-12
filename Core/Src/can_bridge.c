@@ -35,6 +35,23 @@ static bool can_open;
 static uint32_t last_host_ms;
 static uint32_t motion_mask[8];     /* 每个 bit 对应一个电机地址 0..255 */
 static uint8_t status_latch;
+/* Addresses 1..4 use Emm F6, refreshed by the PC every 100 ms. Activity
+ * on the UART or another wheel is never a renewal. Main-loop ownership. */
+#define WHEEL_TIMEOUT_MS 500u
+static uint32_t wheel_at[4], queued_at[CTX_N];
+static uint8_t wheel_expired;
+static bool is_wheel_frame(const CanFrame_t *f)
+{
+  return f->ext && !f->rtr && !(f->id & 255u) && f->id >= 0x100u && f->id <= 0x400u;
+}
+
+static uint8_t moving_wheel(const CanFrame_t *f)
+{
+  if (!is_wheel_frame(f) ||
+      f->dlc != 7u || f->data[0] != ZDT_CMD_SPEED || f->data[1] > 1u ||
+      f->data[5] || f->data[6] != ZDT_CHECK || !(f->data[2] || f->data[3])) return 0;
+  return (uint8_t)(f->id >> 8);
+}
 static CanBridge_Stats_t stats;
 
 /* ------------------------------ 运动状态跟踪 ------------------------------ */
@@ -84,6 +101,7 @@ static bool ctx_push(const CanFrame_t *f)
 {
   uint16_t next = (uint16_t)((ctx_head + 1u) % CTX_N);
   if (next == ctx_tail) { stats.tx_queue_full++; return false; }
+  queued_at[ctx_head] = HAL_GetTick();
   ctx_q[ctx_head] = *f;
   ctx_observer[ctx_head] = false;
   ctx_head = next;
@@ -112,6 +130,41 @@ static void failsafe_stop_all(void)
   stats.failsafe_count++;
 }
 
+/* A missed deadline invalidates the whole chassis vector. Keep the fault
+ * latched until a real close/open, so a delayed PC refresh cannot restart it.
+ * The mask uses address bits, including bit 4 for wheel 4. */
+uint8_t CanBridge_WheelTimeoutMask(void) { return wheel_expired; }
+
+static void check_wheel_deadlines(void)
+{
+  uint32_t now = HAL_GetTick();
+  uint8_t late = 0;
+  for (unsigned a = 1; a <= 4; ++a)
+    if ((motion_mask[0] & (1u << a)) && (uint32_t)(now - wheel_at[a-1]) >= WHEEL_TIMEOUT_MS)
+      late |= (uint8_t)(1u << a);
+  if (ctx_head != ctx_tail && (uint32_t)(now - queued_at[ctx_tail]) >= WHEEL_TIMEOUT_MS) {
+    uint8_t a = moving_wheel(&ctx_q[ctx_tail]);
+    if (a) late |= (uint8_t)(1u << a);
+  }
+  if (late) {
+    wheel_expired |= late;
+    failsafe_stop_all();
+  }
+}
+
+/* Do not retire a moving wheel just because a zero has been queued behind
+ * it. After submitting a stop, preserve any later queued restart. */
+static void track_submission(const CanFrame_t *f)
+{
+  if (!is_wheel_frame(f)) return;
+  if (f->data[0] != ZDT_CMD_STOP && f->data[0] != ZDT_CMD_ENABLE &&
+      f->data[0] != ZDT_CMD_SPEED) return;
+  if (moving_wheel(f)) return;
+  for (unsigned i = (ctx_tail + 1u) % CTX_N; i != ctx_head; i = (i + 1u) % CTX_N)
+    if (ctx_q[i].id == f->id && moving_wheel(&ctx_q[i])) return;
+  motion_track(f);
+}
+
 /* --------------------------------- 接口 --------------------------------- */
 void CanBridge_Init(void)
 {
@@ -122,6 +175,7 @@ void CanBridge_Init(void)
   memset(&stats, 0, sizeof stats);
   can_open = false;
   status_latch = 0;
+  wheel_expired = 0;
   last_host_ms = HAL_GetTick();
 }
 
@@ -155,6 +209,7 @@ bool CanBridge_Open(void)
   ctx_head = ctx_tail = 0;
   crx_head = crx_tail = 0;
   memset(mb_busy, 0, sizeof mb_busy);
+  wheel_expired = 0;
   can_open = true;
   return true;
 }
@@ -228,8 +283,16 @@ bool CanBridge_SetWheelKi(uint8_t ki)
 bool CanBridge_Send(const CanFrame_t *f)
 {
   if (!can_open) return false;
+  check_wheel_deadlines();
+  /* Only the deployed Emm velocity format has a defined renewal contract. */
+  if (is_wheel_frame(f) && f->data[0] == ZDT_CMD_SPEED &&
+      (f->dlc != 7u || f->data[1] > 1u || f->data[5] || f->data[6] != ZDT_CHECK))
+    return false;
+  uint8_t a = moving_wheel(f);
+  if (a && wheel_expired) return false;
   if (!ctx_push(f)) { status_latch |= 0x02u; return false; }
-  motion_track(f);
+  if (a) wheel_at[a-1] = HAL_GetTick();
+  if (a || !is_wheel_frame(f) || f->data[0] == ZDT_CMD_POS) motion_track(f);
   return true;
 }
 bool CanBridge_PriorityStop(uint8_t address)
@@ -279,6 +342,7 @@ void CanBridge_Service(void)
 {
   if (!can_open) return;
 
+  check_wheel_deadlines();
   /* 邮箱超时：电机不应答时放弃该帧，不无限重试 */
   static const uint32_t MB[3] = { CAN_TX_MAILBOX0, CAN_TX_MAILBOX1, CAN_TX_MAILBOX2 };
   for (unsigned i = 0; i < 3; i++) {
@@ -295,6 +359,7 @@ void CanBridge_Service(void)
 
   /* 有空邮箱就继续发 */
   while (ctx_tail != ctx_head && HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) > 0u) {
+    check_wheel_deadlines();
     if (ctx_observer[ctx_tail] &&
         (uint32_t)(HAL_GetTick() - last_host_ms) >= HOST_TIMEOUT_MS) {
       ctx_tail=(uint16_t)((ctx_tail+1u)%CTX_N);
@@ -312,6 +377,7 @@ void CanBridge_Service(void)
     uint32_t mailbox = 0;
     if (HAL_CAN_AddTxMessage(&hcan1, &hdr, (uint8_t *)f->data, &mailbox) != HAL_OK) break;
 
+    track_submission(f);
     for (unsigned i = 0; i < 3; i++) {
       if (MB[i] == mailbox) { mb_busy[i] = true; mb_start[i] = HAL_GetTick(); mb_mailbox[i] = mailbox; }
     }

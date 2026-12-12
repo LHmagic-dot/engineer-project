@@ -67,6 +67,7 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # 应用层
     Core/Src/app.c
+    Core/Src/competition_task.c
     Core/Src/uart_io.c
     Core/Src/pi_link.c
     Core/Src/can_bridge.c
@@ -143,7 +144,7 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra"
 )
 
-set_source_files_properties(Core/Src/nav_core.c Core/Src/nav_io.c Core/Src/nav_bus.c
+set_source_files_properties(Core/Src/competition_task.c Core/Src/nav_core.c Core/Src/nav_io.c Core/Src/nav_bus.c
     PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-fstack-usage")
 
 # Remove wrong libob.a library dependency when using cpp files

@@ -160,14 +160,16 @@ class RecordingTests(unittest.TestCase):
                 bridge.attach_recorder=lambda r:setattr(bridge,'recorder',r)
                 bridge.detach_recorder=lambda r:setattr(bridge,'recorder',None)
                 app.bridge,app.ctrl=bridge,ctrl
-                app.keys.actions=lambda:{'forward'};app.keys.focused=lambda:True
+                app.keys.actions=lambda:set();app.keys.focused=lambda:True
                 app.toggle_recording();r=app.recorder;self.recorders.append(r)
                 self.assertEqual(bridge.frames,[])
                 bridge.telemetry.accept(PACKET+' fe=0')
                 r.record('rx_line',{'line':PACKET+' fe=0'})
                 app.var_case.set('前进');app.var_phase.set('起点');app.add_marker()
                 feed_healthy(ctrl)
-                app.toggle_arm();bridge.clear();app.tick()
+                app.toggle_arm();self.assertTrue(app.armed)
+                app.keys.actions=lambda:{'forward'}
+                bridge.clear();app.tick()
                 for _ in range(30):
                     clock.advance(.04);feed_healthy(ctrl);app.tick()
                 self.assertEqual(dict(bridge.speed_frames()),{2:40,3:-40,1:40,4:-40})

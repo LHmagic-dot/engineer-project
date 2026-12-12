@@ -11,9 +11,7 @@
 窗口不在前台、界面卡住、串口断开都会自动停车。
 第一次使用先把车架空，在右侧逐个“测试”轮子校准方向。
 用法：python keyboard_drive.py
-      python keyboard_drive.py --smooth    平滑试验模式：只有 1 档，单轮不超过 40 RPM，
-                                           起步和松手各用约 0.1 秒缓变；出任何状况都立即
-                                           下发停止并锁定，松开所有按键后才能重新解锁。
+驾驶窗口失焦或进入参数输入框时会停车锁定，松开方向键后再按 Enter 解锁。
 """
 import argparse
 import collections
@@ -399,7 +397,7 @@ class App:
         self.sent = {mid: 0 for mid in self.sent}
         self.btn_conn.configure(text='断开')
         self.lbl_conn.configure(text=f'已连接 {port}', foreground='green')
-        self.log(f'已连接 {port}，电机心跳保护 500 ms。按 Enter 解锁后才能开车。')
+        self.log(f'已连接 {port}，已请求电机 500 ms 超时保护。按 Enter 解锁后才能开车。')
         self.canvas.focus_set()
 
     def disconnect(self):
@@ -477,18 +475,27 @@ class App:
         """这一档实际生效的转速；受当前配置的转速上限限制。"""
         return self.cfg.gears[i]
 
+    def _drive_input_ready(self):
+        if not self.keys.focused() or typing_focus(self.root) or self.keys.actions():
+            self.log('请回到驾驶窗口，退出参数输入并松开全部方向键后重试。')
+            return False
+        return True
+
     def toggle_arm(self):
-        if hasattr(self, 'mechanisms') and self.mechanisms.busy():
-            self.log('机构正在点动、停止或故障锁定，底盘保持锁定。')
-            return
         if self.armed:
-            self._set_armed(False)
-            self.log('已锁定：按键不再控制小车')
+            self.emergency_stop('手动锁定底盘', chassis_only=True)
             return
         if not self.ctrl:
             self.log('先连接串口')
             return
-        self.test_wheel = None
+        if self.test_wheel:
+            self.emergency_stop('结束单轮测试', chassis_only=True)
+            return
+        if hasattr(self, 'mechanisms') and self.mechanisms.busy():
+            self.log('机构正在点动、停止或故障锁定，底盘保持锁定。')
+            return
+        if not self._drive_input_ready():
+            return
         self._reset_planner()
         off = [mid for mid, m in self.ctrl.motors.items() if m.enabled is not True]
         for mid in off:
@@ -504,8 +511,9 @@ class App:
         self.canvas.focus_set()
         self.log(f'已解锁：按住 WASD / QE 开车，松手由驱动缓停，空格 / Esc 立即停。现在 {self.gear + 1} 档')
 
-    def emergency_stop(self, reason=None):
-        if hasattr(self, 'mechanisms'):
+    def emergency_stop(self, reason=None, *, chassis_only=False):
+        """Lock and stop wheels. Explicit emergency actions also stop the arm."""
+        if not chassis_only and hasattr(self, 'mechanisms'):
             try:
                 if reason and reason.startswith('切换到机构'):
                     self.mechanisms.stop()
@@ -513,7 +521,6 @@ class App:
                     getattr(self.mechanisms,'emergency_stop',self.mechanisms.stop)()
             except OSError:
                 pass
-        '立即停车并锁定。reason 为空 = 操作者按了空格 / Esc / 急停按钮；\n        否则是平滑模式自动触发或手动锁定的原因，这时不抢输入焦点。'
         event = {'action': 'emergency_stop'}
         if reason:
             event['reason'] = reason
@@ -552,8 +559,11 @@ class App:
         if not self.ctrl:
             self.log('先连接串口')
             return
-        if self.armed:
-            self._set_armed(False)
+        if self.armed or self.test_wheel:
+            self.emergency_stop('退出当前驾驶或测试，请重新点击测试', chassis_only=True)
+            return
+        if not self._drive_input_ready():
+            return
         mid = drive.WHEEL_ID[wheel]
         if self.ctrl.motors[mid].enabled is not True:
             self.ctrl.enable(mid, True)
@@ -589,6 +599,10 @@ class App:
     def _drive(self):
         now = time.monotonic()
         zero = {w: 0 for w in drive.WHEELS}
+        if (self.armed or self.test_wheel) and (
+                not self.keys.focused() or typing_focus(self.root)):
+            self.emergency_stop('驾驶窗口失焦或正在输入', chassis_only=True)
+            return
         if self.test_wheel and now >= self.test_wheel[1]:
             self.test_wheel = None
         if self.test_wheel:
