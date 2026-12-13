@@ -477,6 +477,42 @@ def test_set_targets_sends_immediately_only_changes():
     assert br.speed_frames() == [(3, 0)] and ctrl.motors[3].zero_resends == 3
 
 
+def test_finish_coast_once_after_two_fresh_zeros_and_cancel_on_restart():
+    from unittest.mock import patch
+    br, ctrl = make_ctrl()
+    m = ctrl.motors[2]
+    def sample(t, rpm=0):
+        with patch('x42s.time.monotonic',return_value=t):
+            ctrl._on_frame(2 << 8, bytes([0x35,0,0,rpm,x42s.CHECK]))
+    sample(1.0)
+    sample(1.1)
+    assert not m.finish_coast(1.15)
+    ctrl.set_targets({2: 80})
+    ctrl.set_targets({2: 0})
+    for t in (1.2,1.3,1.4):
+        assert ctrl._speed_plan(t)==[(2,x42s.frame_speed(0,10))]
+    sample(1.5)
+    assert not ctrl._speed_plan(1.51) and not ctrl._speed_plan(1.59)
+    sample(1.60,2)
+    sample(1.70)
+    assert not ctrl._speed_plan(1.71)
+    sample(1.80)
+    assert ctrl._speed_plan(1.85)==[(2,x42s.FRAME_STOP)]
+    assert not ctrl._speed_plan(1.90)
+    for command in (ctrl.set_targets,lambda d:ctrl.set_target(2,d[2])):
+        command({2: 40})
+        command({2: 0})
+        for t in (2.0,2.1,2.2):ctrl._speed_plan(t)
+        sample(2.3)
+        sample(2.4)
+        assert not ctrl._speed_plan(2.65)
+        command({2: 12})
+        assert ctrl._speed_plan(2.7)==[(2,x42s.frame_speed(12,10))]
+        assert m.finish_after is None
+        ctrl.stop_all()
+        assert not ctrl._speed_plan(2.8)
+
+
 def test_deadman_stops_when_ui_stops_feeding():
     logs = []
     br = FakeBridge()
@@ -904,6 +940,103 @@ def test_timeout_report_requires_reconnect_and_short_writes_fail():
         pass
     else:
         raise AssertionError("short write accepted")
+
+
+def test_gui_fault_recovery_is_explicit_and_separate_from_enter():
+    from test_parallel_client import status
+    clock=FakeClock(725)
+    with gui_app(clock) as app:
+        br,ctrl=make_ctrl()
+        app.bridge,app.ctrl=br,ctrl
+        feed_healthy(ctrl)
+        logs,commands=[],[]
+        br._write=commands.append
+        app.log=logs.append
+        for i in range(30):
+            clock.advance(.01)
+            feed_speed(ctrl,3,0)
+        ctrl._on_frame(3<<8,bytes([0xfe,2,x42s.CHECK]))
+        clock.advance(.02)
+        feed_speed(ctrl,3,-1)
+        br.mechanism_status=(clock(),status(fault=1,mix=1,uack=1))
+        arm=app.mechanisms
+        arm.tick()
+        assert len(ctrl.motors[3].recent_speed)==24
+        clock.advance(.01)
+        feed_speed(ctrl,3,27)
+        br.mechanism_fault=(clock(),'UF,source=APP,reason=CHASSIS_FEEDBACK,axis=255,at=424170,why=MOTION,wheel=3,rpm=1,age=0')
+        arm.tick()
+        trace=[msg for msg in logs if 'ID3 近期轮速' in msg]
+        assert len(trace)==1 and 'FE' in trace[0] and '/-1' in trace[0] and '/27' not in trace[0]
+        logs.clear()
+        for _ in range(4):app.toggle_arm()
+        assert not app.armed and len(logs)==1 and 'ID3' in logs[0] and '复位故障锁' in logs[0]
+        assert '复位故障锁' in app._banner()[0] and not any('UR' in cmd for cmd in commands)
+        app._redraw()
+        app.btn_reset.invoke()
+        assert commands.count('US\rUR\rU?\r')==1 and not app.armed
+        clock.advance(.04)
+        br.mechanism_status=(clock(),status(mix=1,uack=1))
+        arm.tick()
+        app._redraw()
+        assert not app.armed and 'Enter' in app._banner()[0]
+        from types import SimpleNamespace
+        event=SimpleNamespace(widget=app.root)
+        app._return_press(event)
+        app._return_press(event)
+        assert app.armed
+        app._return_release(event)
+        app._return_press(event)
+        assert not app.armed
+
+
+def test_gui_combined_control_both_orders_and_stop():
+    from test_parallel_client import status
+    for chassis_first,hold in ((True,0),(False,0),(True,1),(False,1)):
+        clock=FakeClock(725)
+        with gui_app(clock) as app:
+            br,ctrl=make_ctrl()
+            app.bridge,app.ctrl=br,ctrl
+            feed_healthy(ctrl)
+            arm=app.mechanisms
+            commands=[]
+            br._write=commands.append
+            axis_keys=set()
+            arm.key_down=lambda vk:vk in axis_keys
+            arm.keyboard_eligible=lambda panel_only=False:not panel_only
+            br.mechanism_status=(clock(),status(mix=1,uack=1,ymax=5000,jh=hold))
+            arm.tick()
+            if chassis_first:app.toggle_arm()
+            axis_keys.update(map(ord,'JKL'))
+            clock.advance(.02);arm.tick()
+            assert commands[-1]==('UBH\r' if hold else 'UBD\r')
+            clock.advance(.02)
+            br.mechanism_status=(clock(),status(1,1,mix=1,uack=1,vd=1,ymax=5000,jh=hold))
+            arm.tick()
+            if not chassis_first:app.toggle_arm()
+            assert app.armed and arm.parallel.linked
+            app.keys.actions=lambda:{'forward'}
+            for _ in range(5):
+                br.mechanism_ack=(clock(),'UK,V,00000001,%04X'%arm.parallel.sequence)
+                clock.advance(.04);arm.tick();app.tick()
+            assert any(app.speeds.values()) and arm.parallel.values==[3500,150,150]
+            if hold:
+                axis_keys.remove(ord('J'))
+                for mask,expected in [('06',[0,150,150]),('00',[0,0,0])]:
+                    if mask=='00':axis_keys.clear()
+                    clock.advance(.05)
+                    br.mechanism_status=(clock(),status(1,1,arm.parallel.sequence,mix=1,uack=1,vd=1,ymax=5000,jh=2,busy=1,vm=mask))
+                    arm.tick();app.tick()
+                    assert any(app.speeds.values()) and arm.parallel.values==expected
+                    assert arm.drive_compatible() and app.armed and arm.parallel.busy()
+                    assert commands[-1].startswith('UV')
+            assert not any(d==x42s.FRAME_STOP for _,d in br.frames)
+            app.keys.actions=lambda:set()
+            app.tick()
+            assert app.armed and not any(app.speeds.values()) and arm.parallel.busy()
+            app.emergency_stop()
+            assert commands[-2:]==['UX\r','US\r'] and not arm.parallel.busy() and not app.armed
+            assert sorted(i for i,d in br.frames if d==x42s.FRAME_STOP)==[1,2,3,4]
 
 
 def test_chassis_focus_guard_and_explicit_rearm():

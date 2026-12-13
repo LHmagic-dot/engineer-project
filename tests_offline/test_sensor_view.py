@@ -72,11 +72,17 @@ class SensorTests(unittest.TestCase):
         line=PACKET+''.join(f' extra{i}=123456789' for i in range(12))
         self.assertGreater(len(line),256)
         chunks=[b'X'*1025+b'\r',line[:200].encode(),line[200:].encode()+b'\r']
+        sizes=[]
         class FakeSerial:
+            in_waiting=0
             def read(self, size):
+                sizes.append(size)
                 if chunks:return chunks.pop(0)
                 b._running=False;return b''
         b.ser=FakeSerial();b._read_loop()
+        b._handle_line('L DISABLED_OPS_NOT_INSTALLED')
+        self.assertIn('L DISABLED_OPS_NOT_INSTALLED',b._replies)
+        self.assertEqual(sizes[0],1)
         self.assertEqual(b.errors,1)
         self.assertEqual(b.telemetry.snapshot()['sensors']['d'],200)
 

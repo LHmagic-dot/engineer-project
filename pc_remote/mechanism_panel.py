@@ -5,11 +5,12 @@ from tkinter import ttk
 from mechanism_client import ManualClient
 from parallel_client import ParallelClient
 from extension_prepare import ExtensionPreparation
+from arm_coordinates import stopped_sample
 
-KEYBOARD_AXIS_EFFORTS=(5000,150,150)
+KEYBOARD_AXIS_EFFORTS=(3500,150,150)
 
 def keyboard_client(write,before_start):
-    return ParallelClient(write,before_start,axis_efforts=KEYBOARD_AXIS_EFFORTS)
+    return ParallelClient(write,before_start,axis_efforts=KEYBOARD_AXIS_EFFORTS,keyboard_hold=True)
 
 AXES=(('底座回转','达妙 DM-J4310 / CAN2','负向','正向'),
       ('丝杆升降','张大头 35 · X · CAN2 ID5','负向','正向'),
@@ -22,6 +23,7 @@ class MechanismPanel:
     def __init__(self,app):
         self.app=app
         self.window=None
+        self.position_request=None
         self.held_button=None
         self.mouse_intent=None
         self.mouse_session=False
@@ -40,8 +42,9 @@ class MechanismPanel:
         self.fault_requested_at=None
         self.last_fault_entry=None
         self.fault_text=''
+        self.wheel_snapshot={}
         self.fault_source=None;self.last_fault_detail=None
-        app.root.after(40,self.tick)
+        app.root.after(20,self.tick)
     def write(self,text):
         if self.app.bridge is None or not self.app.bridge.alive or not hasattr(self.app.bridge,'_write'):
             raise OSError('串口未连接')
@@ -63,20 +66,52 @@ class MechanismPanel:
         s=self.client.status
         active=s is not None and time.monotonic()-self.client.status_at<.5 and (s['armed'] or s['va'] or s['busy'])
         try:
-            if active:self.write('UX\r')
+            if active or self.parallel.busy() or self.client.intent is not None:self.write('UX\r')
         except OSError as exc:self.app.log(f'机构急停命令未送达：{exc}')
         finally:self.stop()
     def busy(self):
         s=self.client.status
         return self.preparation.active or self.client.intent is not None or self.parallel.busy() or bool(s and (s['armed'] or s['va'] or s['busy'] or s['fault']))
+    def fault_locked(self):
+        return bool(self.client.status and self.client.status['fault'])
+
+    def drive_block_reason(self):
+        if self.fault_locked():
+            reason=self.fault_text or '正在读取首发原因'
+            return f'故障锁定 · {reason}。确认停稳并排除故障后点“复位故障锁”，再按 Enter。'
+        if self.preparation.active:
+            return 'ID6 准备中，请等待准备完成再解锁。'
+        if self.parallel.busy():
+            return '三轴尚未进入可联动状态，请等待联动确认或松键停稳后再解锁。'
+        return '机构正在单独点动或停止，请松键停稳后再解锁。'
+
+    def linked_available(self):
+        s=self.parallel.status
+        return bool(s and s.get('mix') and not s['yprobe'] and
+                    0 <= time.monotonic()-self.parallel.status_at < .5)
+
+    def drive_focus(self):
+        return self.linked_available() and self.keyboard_eligible(panel_only=True)
+
+    def drive_compatible(self):
+        s=self.parallel.status
+        return (self.linked_available() and self.parallel.linked and
+                self.parallel.phase=='active' and s['vd'] and not s['fault'] and
+                not self.preparation.active and self.client.intent is None)
+
     def prepare_keyboard(self):
+        if self.parallel.status.get('mix'):
+            return 'drive'
         self.app.emergency_stop('切换到机构键盘遥控，底盘已锁定')
-    def keyboard_eligible(self):
+    def keyboard_eligible(self,panel_only=False):
         w=self.window
         try:
-            if w is None or not w.winfo_exists() or not self.foreground(w):return False
+            if w is None or not w.winfo_exists():return False
             focused=w.focus_displayof()
-            return (focused is not None and focused.winfo_toplevel() is w and
+            if focused is None:return False
+            top=focused.winfo_toplevel()
+            if top is not w and (panel_only or top is not self.app.root or not self.linked_available()):return False
+            return (self.foreground(top) and
                     focused.winfo_class() not in ('Entry','TEntry','Text','TCombobox','Spinbox','TSpinbox'))
         except (OSError,AttributeError,tk.TclError):return False
     def check_keyboard(self,now):
@@ -84,7 +119,7 @@ class MechanismPanel:
             if self.key_down(32) or self.key_down(27):
                 self.app.emergency_stop('键盘全停，松开鼠标后重新操作')
             return
-        if self.preparation.active or not self.keyboard_eligible() or self.client.intent is not None:
+        if getattr(self.app,'test_wheel',None) or self.preparation.active or not self.keyboard_eligible() or self.client.intent is not None:
             self.parallel.sample(set(),False,now,False)
             return
         if self.key_down(32) or self.key_down(27):
@@ -104,7 +139,7 @@ class MechanismPanel:
         self.summary=tk.StringVar(value='未连接 · CAN2 1M · 按住遥控')
         ttk.Label(body,textvariable=self.summary).grid(row=0,column=0,columnspan=5,sticky='w',pady=(0,12))
         self.buttons=[];self.labels=[]
-        ttk.Label(body,text='键盘默认：回转 0.5rad/s · 升降/伸缩 1.5RPM\nJ 回转 / K 升降 / L 伸缩，可同时按住 · Shift+新按键反向，按住期间方向锁存\n松一键仅停该轴 · 空格 / Esc 全停 · 鼠标同档单轴 · 无外接行程限位',foreground='#9b3b00').grid(row=8,column=0,columnspan=5,sticky='w',pady=(10,0))
+        ttk.Label(body,text='回转目标 0.35 rad/s · 升降/伸缩 1.5 RPM · Enter 解锁底盘后 WASD / QE 联动\nJ 回转 / K 升降 / L 伸缩，可同时按住 · Shift+新按键反向，按住期间方向锁存\n新版 J 松开后减速并保持位置 · 切出两窗口或关闭面板会释放保持\n空格 / Esc 全停 · 鼠标单轴松手停 · 无外接行程限位',foreground='#9b3b00').grid(row=8,column=0,columnspan=5,sticky='w',pady=(10,0))
         for a,(name,device,negative,positive) in enumerate(AXES):
             ttk.Label(body,text=name,width=12).grid(row=a+1,column=0,sticky='w',pady=8)
             ttk.Label(body,text=device,width=30).grid(row=a+1,column=1,sticky='w')
@@ -121,13 +156,67 @@ class MechanismPanel:
             label.grid(row=a+1,column=4,padx=(12,0));self.labels.append(label)
         prepare=ttk.Frame(body);prepare.grid(row=9,column=0,columnspan=5,sticky='ew',pady=(10,0))
         ttk.Button(prepare,text='使能 ID5',command=lambda:self.enable_axis(1)).pack(side='left')
-        ttk.Button(prepare,text='使能 ID6',command=lambda:self.enable_axis(2)).pack(side='left',padx=8)
+        ttk.Button(prepare,text='准备 ID6',command=lambda:self.enable_axis(2)).pack(side='left',padx=8)
         footer=ttk.Frame(body);footer.grid(row=10,column=0,columnspan=5,sticky='ew',pady=(14,0))
         ttk.Button(footer,text='停止并锁定',command=self.app.emergency_stop).pack(side='left')
         ttk.Button(footer,text='复位故障锁',command=self.reset).pack(side='left',padx=10)
-        ttk.Label(footer,text='遥控模式 · OPS 未安装 · 自动任务关闭').pack(side='right')
+        self.release_button=ttk.Button(footer,text='结束回转保持',takefocus=False,state='disabled',command=self.release_hold)
+        self.release_button.pack(side='left')
+        ttk.Label(footer,text='手动模式 · 自动任务关闭').pack(side='right')
+        ttk.Button(prepare,text='底盘解锁 / 锁定 (Enter)',takefocus=False,command=self.app.toggle_arm).pack(side='left')
+        self.drive_label=ttk.Label(prepare,text='底盘已锁定')
+        self.drive_label.pack(side='left',padx=10)
+        snapshot=ttk.Frame(body)
+        snapshot.grid(row=11,column=0,columnspan=5,sticky='ew',pady=(8,0))
+        ttk.Button(snapshot,text='读取静止位置',takefocus=False,command=self.read_position).pack(side='left')
+        self.position_text=tk.StringVar(value='锁定底盘、三轴停稳后可读取标定数据')
+        ttk.Label(snapshot,textvariable=self.position_text).pack(side='left',padx=8)
         w.protocol('WM_DELETE_WINDOW',self.close)
         w.bind('<FocusOut>',lambda e:w.after_idle(self.check_focus))
+    def position_ready(self,now):
+        s=self.client.status
+        ctrl=self.app.ctrl
+        return (not self.app.armed and not self.app.test_wheel and not self.busy()
+                and ctrl and s and s['ok'] and s['ready']==7 and not s['yprobe']
+                and 0<=now-self.client.status_at<.5 and len(ctrl.motors)==4
+                and all(m.rpm==0 and m.speed_at is not None and 0<=now-m.speed_at<.3
+                        for m in ctrl.motors.values()))
+
+    def read_position(self):
+        now=time.monotonic()
+        if self.position_request:return
+        if not self.position_ready(now):
+            self.position_text.set('请先准备三轴、锁定底盘并等待停稳')
+            return
+        try:self.write('UT\r')
+        except OSError:
+            self.position_text.set('读取失败，请检查连接')
+            return
+        self.position_text.set('正在核对两次静止读数…')
+        self.position_request=(self.bridge,now,None)
+
+    def poll_position(self,now):
+        if not self.position_request:return
+        bridge,start,first=self.position_request
+        if bridge is not self.app.bridge or not self.position_ready(now) or now-start>.65:
+            self.position_request=None
+            self.position_text.set('读数取消，连接或停稳条件已变化')
+            return
+        entry=bridge.mechanism_diagnostics
+        if not entry or entry[0]<=start:return
+        if first is None:
+            if now-start<.32:return
+            self.write('UT\r')
+            self.position_request=(bridge,now,entry[1])
+            return
+        self.position_request=None
+        try:
+            yaw,lift,extension=stopped_sample(first,entry[1])
+            text=f'静止快照  J {yaw:+.3f} rad   K {lift:+d}   L {extension:+d}  (K/L 每格 0.1°)'
+            self.position_text.set(text)
+            self.app.log(text)
+        except ValueError as exc:self.position_text.set(str(exc))
+
     def check_hold(self):
         holding=self.client.intent is not None or self.mouse_intent is not None
         if not holding and not self.mouse_session:
@@ -142,6 +231,8 @@ class MechanismPanel:
     def check_focus(self):
         if self.window is not None and self.window.winfo_exists():
             focused=self.window.focus_displayof()
+            if not self.mouse_session and not self.preparation.active and self.linked_available() and self.keyboard_eligible():
+                return
             if focused is None or focused.winfo_toplevel() is not self.window:
                 self.stop()
     def press(self,axis,direction,button):
@@ -158,16 +249,17 @@ class MechanismPanel:
                 self.app.log('先使能 ID5 / ID6，等待回转、升降、伸缩三轴准备完成后再遥控。');return 'break'
             if s['vec']!=7:
                 self.app.log('主控固件不支持三轴平滑遥控，请更新固件。');return 'break'
+        if getattr(self.app,'test_wheel',None):return 'break'
         if button.instate(['disabled']):return 'break'
         if self.preparation.active or axis==2 and self.preparation.phase in ('failed','cancelled'):
             self.app.log('先完成 ID6 准备，再开始遥控。');return 'break'
         if self.parallel.busy():
-            self.app.log('键盘会话正在运行，先按空格停止再用鼠标。');return 'break'
-        self.app.emergency_stop('切换到机构遥控，底盘已锁定')
+            self.app.log('键盘会话正在运行，请松开轴键，有保持时先结束回转保持。');return 'break'
+        if axis>=3:self.app.emergency_stop('切换到机构遥控，底盘已锁定')
         try:
             if axis<3:
                 self.parallel.sample(set(),False,now)
-                self.parallel.sample({axis},direction<0,now)
+                self.parallel.sample({axis},direction<0,now,mouse=True)
                 accepted=self.parallel.busy()
                 if accepted:
                     self.mouse_intent=(axis,self.parallel.values[axis]);self.mouse_session=True
@@ -184,7 +276,23 @@ class MechanismPanel:
                 self.parallel.sample(set(),False,time.monotonic())
             else:self.client.release()
         except OSError:self.stop()
+    def can_release_hold(self,now):
+        c=self.parallel
+        s=c.status
+        return bool(s and s.get('jh')==2 and 0<=now-c.status_at<.5 and
+                    s['ok'] and not s['fault'] and s['vd'] and not s['vm'] and
+                    c.phase=='active' and c.linked and not c.keys and not any(c.values)
+                    and c.zero_sequence is not None and (s['vs']-c.zero_sequence)%65536<32768)
+
+    def release_hold(self):
+        if not self.can_release_hold(time.monotonic()):return
+        self.app.log('正在结束回转保持，失能后机构可能回移。')
+        self.stop()
+
     def reset(self):
+        if self.app.armed or getattr(self.app,'test_wheel',None):
+            self.app.log('请先锁定底盘，确认停稳后再复位。')
+            return
         self.stop()
         try:self.client.reset()
         except OSError as exc:self.app.log(str(exc))
@@ -199,14 +307,20 @@ class MechanismPanel:
             else:self.write(f'UE{axis}\rU?\r')
         except OSError as exc:self.app.log(str(exc))
     def close(self):
+        self.position_request=None
         self.stop()
         if self.window is not None:self.window.destroy();self.window=None
     def update_fault(self,bridge,now):
         s=self.client.status
         if s is None or not s['fault']:
+            if s and self.fault_requested_at is not None:
+                self.app.log('主控已解除故障锁。请确认轮速为零，松开方向键，再按 Enter 解锁。')
             self.fault_requested_at=None;self.fault_text='';self.fault_source=None;self.last_fault_detail=None;return
         if self.fault_requested_at is None:
             self.fault_requested_at=now
+            motors=getattr(getattr(self.app,'ctrl',None),'motors',{})
+            self.wheel_snapshot={str(i):getattr(m,'recent_speed',()) for i,m in motors.items()}
+            if self.app.armed:self.app.emergency_stop('机构故障，底盘停车',chassis_only=True)
             self.fault_query_at=now
             self.write('UF?\r')
             self.write('UT\r')
@@ -221,11 +335,27 @@ class MechanismPanel:
             source,reason=fields['source'],fields['reason']
             self.fault_source=(source,reason)
             names={'COMMAND_TIMEOUT':'指令续租超时','LOOP_LATE':'主控调度超时',
-                   'CHASSIS_FEEDBACK':'底盘停稳反馈丢失或非零','PORT_FAULT':'驱动或通信保护',
+                   'CHASSIS_FEEDBACK':'轮速反馈过期、指令超时或非预期转动','PORT_FAULT':'驱动或通信保护',
                    'NOT_READY':'轴就绪反馈丢失','OUTPUT_BLOCKED':'输出持续未获接收',
                    'OUTPUT_FAILED':'输出命令未获接收','STOP_OUTPUT_FAILED':'停止命令未获接收',
                    'JOG_TIMEOUT':'点动超时','NEGATIVE_LIMIT':'负向限位','POSITIVE_LIMIT':'正向限位'}
             self.fault_text=names.get(reason,reason)
+            if reason=='CHASSIS_FEEDBACK' and fields.get('why') not in (None,'NONE'):
+                labels={'CLOSED':'底盘通道关闭','TIMEOUT':'轮速指令超时','MISSING':'缺少轮速反馈',
+                        'STALE':'轮速反馈过期','MOTION':'轮速与指令或减速过程不符','POINT':'存在未完成的定位请求'}
+                why=fields['why']
+                self.fault_text=labels.get(why,why)
+                if fields.get('wheel','0')!='0':
+                    self.fault_text+=f" ID{fields['wheel']}"
+                    if why!='MISSING':
+                        self.fault_text+=f" · {fields.get('rpm','?')} RPM · 反馈距故障 {fields.get('age','?')} ms"
+                self.app.log(self.fault_text)
+                wheel=fields.get('wheel')
+                samples=self.wheel_snapshot.get(wheel,())
+                trace=' '.join(f'{(t-self.fault_requested_at)*1000:+.0f}ms={target}/{rpm}'
+                               for t,target,rpm in samples if 0<=self.fault_requested_at-t<=2.2)
+                if trace:
+                    self.app.log(f'ID{wheel} 近期轮速（相对电脑发现故障，目标/实测 RPM，FE 为停车应答） {trace}')
             self.app.log(f"机构首发故障：{source}/{reason} · 轴 {fields.get('axis','?')} · 主控时刻 {fields.get('at','?')}ms")
         except (ValueError,KeyError):self.app.log('机构故障诊断格式无效：'+entry[1])
 
@@ -240,13 +370,15 @@ class MechanismPanel:
             faults={1:'回转配置错误',2:'回转参数查询超时',3:'回转参数未通过校验',
                     4:'回转反馈丢失',5:'回转驱动报警',6:'回转速度保护',7:'回转转角保护',
                     8:'回转温度保护',9:'回转主控调度超时',10:'回转发送失败',11:'回转紧急停车',
-                    12:'回转位置反馈突变',13:'回转停稳确认超时',14:'回转跟踪误差保护',15:'回转扭矩保护'}
+                    12:'回转位置反馈突变',13:'回转停稳确认超时',14:'回转跟踪误差保护',15:'回转扭矩保护',16:'回转失能后仍在移动，未确认停稳'}
             if yf:
                 self.fault_text=faults.get(yf,f'回转驱动保护 {yf}')
                 if yf==3 and fields.get('yreg')=='60':
                     bus=int(fields.get('ybus','-1'));uv=int(fields.get('yuv','-1'))
                     if bus>=0 and uv>=0:
                         self.fault_text=f'回转供电校验未通过 · 实测 {bus/1000:.1f}V · 驱动欠压设定 {uv/1000:.1f}V'
+                if yf==16:
+                    self.fault_text+=f" · {int(fields.get('yfv','0'))/1000:+.3f} rad/s"
                 if yf==6:
                     peak=max(abs(int(fields.get('yfv','0')))/1000,abs(int(fields.get('ypeak','0')))/1e6)
                     self.fault_text+=f' · 记录峰值 {peak:.3f}rad/s'
@@ -296,6 +428,7 @@ class MechanismPanel:
                 self.held_button=None;self.mouse_intent=None;self.mouse_session=False;self.client.intent=None;self.client.status=None
                 self.parallel.cancel(send=False);self.parallel.status=None
             if self.window is not None and self.window.winfo_exists():
+                self.poll_position(now)
                 s=self.client.status
                 fresh=s is not None and now-self.client.status_at<.5
                 if fresh and s['fault']:summary='机构故障锁定'+(' · '+self.fault_text if self.fault_text else ' · 正在读取原因')
@@ -303,15 +436,18 @@ class MechanismPanel:
                 elif self.preparation.active:summary=self.preparation.message
                 elif self.mouse_session:summary='鼠标单轴平滑遥控中 · 松手停' if self.mouse_intent else '鼠标松手 · 平滑停车 / 停稳确认中'
                 elif self.parallel.busy():
-                    summary='键盘并行准备中' if self.parallel.phase=='arming' else '键盘并行会话 · J/K/L 独立按住，空格全停'
+                    if fresh and s.get('jh')==2:summary='回转位置保持中 · J 继续转动 · K/L 与底盘可联动'
+                    else:summary='键盘并行准备中' if self.parallel.phase=='arming' else '键盘并行会话 · J/K/L 独立按住，空格全停'
                 elif self.client.intent:summary='单轴连续遥控中' if self.client.continuous else '单轴限时点动中'
                 elif fresh and s['busy']:summary='准备 / 停稳确认中'
                 elif fresh and s['ready']&7!=7:summary='先使能 ID5 / ID6，等待三轴准备完成后遥控'
                 elif fresh and s['vec']!=7:summary='主控固件不支持三轴平滑遥控，请更新固件'
-                elif self.preparation.message:summary=self.preparation.message
+                elif self.preparation.phase in ('failed','cancelled'):summary=self.preparation.message
                 elif fresh:summary='已连接 · 鼠标单轴 / J/K/L 三轴平滑遥控待命'
                 else:summary='未连接或固件不支持'
+                self.drive_label.configure(text=('底盘已解锁 · 可联动' if self.app.armed else '底盘已锁定') if self.linked_available() else '联动不可用')
                 self.summary.set(summary)
+                self.release_button.state(['!disabled'] if self.can_release_hold(now) else ['disabled'])
                 for a,pair in enumerate(self.buttons):
                     safe=fresh and bool(s['ready']&(1<<a)) and not s['fault'] and not s['yprobe'] and not self.preparation.active
                     if a==2 and self.preparation.phase in ('failed','cancelled'):safe=False
@@ -323,6 +459,7 @@ class MechanismPanel:
                     elif fresh and s['yprobe']:label='辨识固件 · 禁用'
                     elif held:label='遥控中 · 松手停'
                     elif a<3 and self.parallel.busy() and self.parallel.values[a]:label='键盘遥控中'
+                    elif a==0 and fresh and s.get('jh')==2:label='位置保持中'
                     elif ready:label='就绪'
                     elif a>=3:label='暂不启用'
                     elif fresh and s['busy']:label='起停确认 / 另一轴运行'
@@ -335,4 +472,4 @@ class MechanismPanel:
                         b.state(['!disabled'] if allowed and not s['neg' if j==0 else 'pos']&(1<<a) else ['disabled'])
         except Exception as exc:
             self.stop();self.app.log(f'机构遥控：{exc}')
-        finally:self.app.root.after(40,self.tick)
+        finally:self.app.root.after(20,self.tick)

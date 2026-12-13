@@ -10,7 +10,60 @@ static void remote_setup(void){
  step_prepared=step_seen=3;diag_pos_valid=3;extend_open_verified=extend_x_verified=true;
  for(unsigned i=0;i<2;i++){step_at[i]=diag_pos_at[i]=now;step_health[i]=3;step_status[i]=1;}
 }
+static void linked_remote(void){
+ remote_setup();
+ CanFrame_t f={.ext=1,.id=0x100,.dlc=7,.data={0xf6,0,0,20,10,0,0x6b}};
+ assert(Mechanism_Command("U?",2)&&strstr(app_reply,"mix=1"));
+ assert(Mechanism_AllowRaw(&f));wheel_rpm[0]=20;
+ assert(Mechanism_Command("UBC",3)&&!parallel.armed);
+ assert(Mechanism_Command("UBD",3)&&!parallel.armed); /* no accepted CAN submission */
+ recent_wheels=2;
+ assert(Mechanism_Command("UBD",3)&&parallel.armed&&strstr(app_reply,"vd=1"));
+ char v[40];snprintf(v,sizeof v,"UV%08lX0001+0DAC+0096-0096",(unsigned long)token);
+ assert(Mechanism_Command(v,29)&&parallel.armed);
+ for(unsigned i=0;i<4;i++){finish_all_tx();now+=13;Mechanism_Service();}
+ assert(parallel.active==7);assert(MP_Busy());assert(Mechanism_AllowRaw(&f));
+ CanFrame_t en={.ext=1,.id=0x100,.dlc=5,.data={0xf3,0xab,1,0,0x6b}};
+ assert(!Mechanism_AllowRaw(&en));
+ assert(Mechanism_Command("US",2)&&!parallel.armed);
+ assert(Mechanism_AllowRaw(&f)); /* smooth stop cannot block chassis renewals */
+ finish_all_tx();now+=10;Mechanism_Service();assert(!state.fault);
+ remote_setup();wheel_rpm[0]=20;
+ assert(Mechanism_Command("UBD",3)&&parallel.armed);
+ recent_wheels=0;braking_wheels=2;
+ assert(MP_ChassisLinked(now)&&!MP_ChassisStill(now));
+ wheel_at[2]=now-300;Mechanism_Service();
+ assert(Mechanism_Command("UF?",3)&&strstr(app_reply,"why=STALE,wheel=3,rpm=0,age=300"));
+ braking_wheels=0;
+ assert(state.fault&&!parallel.armed&&!Mechanism_AllowRaw(&f));
+ remote_setup();assert(Mechanism_Command("UBD",3)&&parallel.armed);
+ wheel_timeout=2;Mechanism_Service();assert(state.fault&&!parallel.armed);
+ wheel_timeout=recent_wheels=0;
+ remote_setup();assert(Mechanism_Command("UBD",3)&&parallel.armed);
+ wheel_rpm[1]=12;Mechanism_Service();assert(state.fault&&!parallel.armed);
+ wheel_rpm[1]=0;now+=10;
+ assert(Mechanism_Command("UF?",3)&&strstr(app_reply,"why=MOTION,wheel=2,rpm=12,age=0"));
+ remote_setup();assert(Mechanism_Command("UWH+00C8",8)&&yaw.point_pending);
+ yaw.last_rx=now-301;
+ assert(Mechanism_Command("UBD",3)&&!parallel.armed);
+ wheel_command_seen=false;
+ puts("PASS linked remote: moving start, parallel renewals, stop tail, stale wheel, expiry and unexpected motion");
+}
 int main(void){
+ linked_remote();
+ remote_setup();assert(Mechanism_Command("UBH",3)&&parallel.armed&&strstr(app_reply,"jh=1"));
+ {char v[40];snprintf(v,sizeof v,"UV%08lX0001+0DAC+0000+0000",(unsigned long)token);
+  assert(Mechanism_Command(v,29)&&parallel.armed);
+  yaw.state=DM_RUNNING;yaw.manual=true;yaw.manual_ms=now;yaw.native_decel=-.01875f;yaw.gear_ratio=10;
+  yaw.limits=(DM_Limits){12.5f,1,10};yaw.command_velocity=.35f;yaw.target_position=1;
+  assert(MP_Output(0,0,0)&&yaw.jog_hold&&yaw.state==DM_STOPPING);
+  yaw.state=DM_HOLDING;yaw.point_arrived=true;yaw.have_feedback=true;yaw.feedback.status=1;yaw.last_rx=yaw.last_tx=yaw.servo_at=now;
+  assert(MP_StoppedMask(now)&1);assert(MP_Busy());
+  assert(Mechanism_Command("U?",2)&&strstr(app_reply,"jh=2"));
+  now+=5;snprintf(v,sizeof v,"UV%08lX0002+0000+0096+0000",(unsigned long)token);
+  assert(Mechanism_Command(v,29)&&yaw.manual_ms==now);
+  assert(Mechanism_Command("US",2)&&yaw.state==DM_WAIT_OFF&&!yaw.jog_hold);}
+
  remote_setup();assert(Mechanism_Command("UBC",3)&&parallel.armed&&compact_acks);
  {char v[40];snprintf(v,sizeof v,"UV%08lX0001+1388+0000+0000",(unsigned long)token);
   assert(Mechanism_Command(v,(unsigned)strlen(v))&&parallel.target[0]==5000&&!strncmp(app_reply,"UK,V,",5));}

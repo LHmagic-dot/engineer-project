@@ -3,7 +3,8 @@ from mechanism_client import parse_status,parse_ack
 
 
 class ParallelClient:
-    def __init__(self, write, before_start, effort=250, axis_efforts=None, allow_probe=False):
+    def __init__(self, write, before_start, effort=250, axis_efforts=None, allow_probe=False, keyboard_hold=False):
+        self.keyboard_hold=keyboard_hold
         if type(effort) is not int or not 1 <= effort <= 250:
             raise ValueError('parallel effort must be an integer from 1 to 250')
         self.allow_probe=allow_probe
@@ -28,6 +29,8 @@ class ParallelClient:
         self.last_tick = None
         self.last_send = -1000.0
         self.compact_active = False
+        self.linked = False
+        self.zero_sequence = None
 
     def busy(self):
         return self.phase != 'idle'
@@ -40,6 +43,8 @@ class ParallelClient:
         self.blocked = True
         self.in_flight = False
         self.compact_active = False
+        self.linked = False
+        self.zero_sequence = None
         self.last_tick = None
         if send and had_session:
             self.write('US\r')
@@ -81,18 +86,26 @@ class ParallelClient:
             self.cancel()
             return
         if self.phase == 'arming':
+            if s['va'] and bool(s['vd']) != self.linked:
+                self.cancel()
+                return
             if s['va'] and s['token'] != self.token:
                 self.token = s['token']
                 self.sequence = 0
                 self.phase = 'active'
                 self.in_flight = False
             return
-        if s['token'] != self.token or not s['va']:
+        if s['token'] != self.token or not s['va'] or bool(s['vd']) != self.linked:
+            self.cancel()
+        elif (self.linked and self.zero_sequence is not None and not self.keys
+              and not s['vm'] and not s['busy']
+              and (s['vs']-self.zero_sequence) % 65536 < 32768):
+            # Full status proves the zero vector was accepted AND all axes stopped.
             self.cancel()
         elif self.in_flight and s['vs'] == self.sequence:
             self.in_flight = False
 
-    def sample(self, keys, shift, now, eligible=True):
+    def sample(self, keys, shift, now, eligible=True, mouse=False):
         if not eligible:
             self.cancel()
             return
@@ -124,10 +137,13 @@ class ParallelClient:
                     or s['ready'] & 7 != 7 or not self.safe_values(s)):
                 self.cancel(send=False)
                 return
-            # This callback locks/stops the chassis before UB. It may also call
-            # panel.stop(), so establish the new session only after it returns.
+            # Legacy preparation can stop the panel. Restore intent only after it returns.
             values = self.values[:]
-            self.before_start()
+            mode = self.before_start()
+            self.linked = mode == 'drive' and bool(s['mix'])
+            if mode == 'drive' and not self.linked:
+                self.cancel(send=False)
+                return
             self.values = values
             self.keys = keys
             self.blocked = False
@@ -139,7 +155,8 @@ class ParallelClient:
             self.last_tick = now
             self.last_send = -1000.0
             self.compact_active=bool(s.get('uack',0))
-            self.write('UBC\r' if self.compact_active else 'UB\r')
+            linked_start='UBH\r' if self.keyboard_hold and not mouse and s.get('jh') else 'UBD\r'
+            self.write(linked_start if self.linked else 'UBC\r' if self.compact_active else 'UB\r')
 
     def tick(self, now):
         if not self.busy():
@@ -160,6 +177,10 @@ class ParallelClient:
             return
         if not self.in_flight and now - self.last_send >= .04:
             self.sequence = (self.sequence + 1) & 0xffff
+            if any(self.values):
+                self.zero_sequence = None
+            elif self.zero_sequence is None:
+                self.zero_sequence = self.sequence
             payload = ''.join(f'{"-" if value < 0 else "+"}{abs(value):04X}' for value in self.values)
             self.write(f'UV{self.token:08X}{self.sequence:04X}{payload}\r')
             self.last_send = now

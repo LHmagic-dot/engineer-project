@@ -39,7 +39,86 @@ static uint8_t status_latch;
  * on the UART or another wheel is never a renewal. Main-loop ownership. */
 #define WHEEL_TIMEOUT_MS 500u
 static uint32_t wheel_at[4], queued_at[CTX_N];
-static uint8_t wheel_expired;
+static uint8_t wheel_expired, wheel_submitted;
+static uint32_t submitted_at[4];
+
+/* A submitted nonzero F6 may be followed by exactly one braking interval.
+ * Keep it separate from the command watchdog and from standstill proof. */
+typedef struct {
+  uint32_t start, sample;
+  uint16_t peak, last;
+  bool running, braking, falling, reverse, zero, settled, pulse;
+} WheelBrake;
+static WheelBrake brakes[4];
+
+static bool brake_expired(const WheelBrake *b,uint32_t now)
+{
+  uint32_t age=now-b->start;
+  uint32_t gap=now-b->sample;
+  uint32_t limit=450u+14u*b->peak;
+  /* Only the single-sample check after two zeros gets a minimum window.
+   * Keep measuring from the first zero command, including across FE. */
+  if (b->settled && limit<900u) limit=900u;
+  return age>=2100u || age>=limit || gap>=(b->pulse?150u:300u);
+}
+
+void CanBridge_ObserveWheelSpeed(unsigned address,uint16_t rpm,bool reverse,uint32_t received_ms)
+{
+  if (address<1 || address>4) return;
+  WheelBrake *b=&brakes[address-1];
+  if (!b->braking || (uint32_t)(received_ms-b->sample)>=0x80000000u) return;
+  uint32_t age=received_ms-b->start;
+  if (brake_expired(b,received_ms) || rpm>140u) { b->braking=false; return; }
+  b->sample=received_ms;
+  /* Only linked operation can consume this single 1 RPM sample.
+   * The very next sample ends the exception. Standstill still requires zero. */
+  if (b->settled) {
+    if (b->pulse || rpm>1u) b->braking=false;
+    else b->pulse=rpm==1u;
+    return;
+  }
+  /* Even a short tap may already have reached zero at the first poll. */
+  if (!rpm && b->zero) {
+    b->settled=true;
+    b->falling=false;
+    return;
+  }
+  /* Capture actual speed at release, allowing one 10 Hz poll of drive lag.
+   * Afterwards require a falling envelope (50 RPM/s), not monotone samples:
+   * the measured 0x35 reports ripple and occasionally cross zero. */
+  if (age<=180u) {
+    if (rpm>b->peak) { b->peak=rpm; b->reverse=reverse; }
+  } else {
+    uint32_t drop=(age-180u)/20u;
+    if (!b->peak || (rpm>5u && (reverse!=b->reverse || rpm+drop>b->peak)) ||
+        rpm>b->last+12u) {
+      b->braking=false;
+      return;
+    }
+    b->falling=rpm+4u<=b->peak;
+  }
+  b->zero=!rpm;
+  b->last=rpm;
+}
+
+uint8_t CanBridge_BrakingWheelMask(uint32_t now)
+{
+  uint8_t mask=0;
+  for (unsigned i=0;i<4;i++) {
+    WheelBrake *b=&brakes[i];
+    if (b->braking && brake_expired(b,now)) b->braking=false;
+    if (b->braking && (b->falling||b->pulse)) mask|=(uint8_t)(1u<<(i+1));
+  }
+  return mask;
+}
+
+uint8_t CanBridge_RecentWheelMask(uint32_t now)
+{
+  for (unsigned a=1; a<=4; ++a)
+    if ((uint32_t)(now-submitted_at[a-1]) >= WHEEL_TIMEOUT_MS)
+      wheel_submitted &= (uint8_t)~(1u << a);
+  return wheel_submitted;
+}
 static bool is_wheel_frame(const CanFrame_t *f)
 {
   return f->ext && !f->rtr && !(f->id & 255u) && f->id >= 0x100u && f->id <= 0x400u;
@@ -138,6 +217,8 @@ uint8_t CanBridge_WheelTimeoutMask(void) { return wheel_expired; }
 static void check_wheel_deadlines(void)
 {
   uint32_t now = HAL_GetTick();
+  (void)CanBridge_RecentWheelMask(now);
+  (void)CanBridge_BrakingWheelMask(now);
   uint8_t late = 0;
   for (unsigned a = 1; a <= 4; ++a)
     if ((motion_mask[0] & (1u << a)) && (uint32_t)(now - wheel_at[a-1]) >= WHEEL_TIMEOUT_MS)
@@ -159,7 +240,25 @@ static void track_submission(const CanFrame_t *f)
   if (!is_wheel_frame(f)) return;
   if (f->data[0] != ZDT_CMD_STOP && f->data[0] != ZDT_CMD_ENABLE &&
       f->data[0] != ZDT_CMD_SPEED) return;
-  if (moving_wheel(f)) return;
+  uint8_t a = moving_wheel(f);
+  if (a) {
+    brakes[a-1]=(WheelBrake){.running=true};
+    submitted_at[a-1] = HAL_GetTick();
+    wheel_submitted |= (uint8_t)(1u << a);
+    return;
+  }
+  unsigned address=f->id>>8;
+  WheelBrake *b=&brakes[address-1];
+  if (f->data[0]!=ZDT_CMD_SPEED) {
+    /* Normal coast completion sends FE after confirmed zero. It cannot
+     * initiate a window, extend it or preserve ongoing deceleration. */
+    if (f->data[0]!=ZDT_CMD_STOP || !b->settled) *b=(WheelBrake){0};
+  }
+  else if (b->running) {
+    uint32_t now=HAL_GetTick();
+    bool allow=!wheel_expired && (CanBridge_RecentWheelMask(now)&(1u<<address));
+    *b=(WheelBrake){.braking=allow,.start=now,.sample=now};
+  }
   for (unsigned i = (ctx_tail + 1u) % CTX_N; i != ctx_head; i = (i + 1u) % CTX_N)
     if (ctx_q[i].id == f->id && moving_wheel(&ctx_q[i])) return;
   motion_track(f);
@@ -175,7 +274,8 @@ void CanBridge_Init(void)
   memset(&stats, 0, sizeof stats);
   can_open = false;
   status_latch = 0;
-  wheel_expired = 0;
+  wheel_expired = wheel_submitted = 0;
+  memset(brakes,0,sizeof brakes);
   last_host_ms = HAL_GetTick();
 }
 
@@ -209,7 +309,8 @@ bool CanBridge_Open(void)
   ctx_head = ctx_tail = 0;
   crx_head = crx_tail = 0;
   memset(mb_busy, 0, sizeof mb_busy);
-  wheel_expired = 0;
+  wheel_expired = wheel_submitted = 0;
+  memset(brakes,0,sizeof brakes);
   can_open = true;
   return true;
 }

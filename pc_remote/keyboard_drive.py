@@ -35,7 +35,7 @@ EXPERIMENTS = {'静止': 'static', '前进': 'forward', '后退': 'backward', '�
 MARKER_PHASES = {'起点': 'start', '终点': 'end', '备注': 'note'}
 TICK_MS = 40
 TEST_SECONDS = 1.5
-TYPING_CLASSES = ('TEntry', 'Entry', 'TSpinbox', 'Spinbox', 'TCombobox')
+TYPING_CLASSES = ('TEntry', 'Entry', 'TSpinbox', 'Spinbox', 'TCombobox', 'Text')
 FONT = 'Microsoft YaHei UI'
 
 def typing_focus(root):
@@ -58,6 +58,7 @@ class KeyReader:
         self.root = root
         self.win = sys.platform == 'win32'
         self.held = set()
+        self.panel_focus = lambda: False
         if self.win:
             u = self.user32 = ctypes.windll.user32
             u.GetAsyncKeyState.restype = ctypes.c_short
@@ -72,7 +73,7 @@ class KeyReader:
         """本程序窗口是否在前台。"""
         if self.win:
             top = self.user32.GetAncestor(self.root.winfo_id(), 2)
-            return bool(top) and top == self.user32.GetForegroundWindow()
+            return (bool(top) and top == self.user32.GetForegroundWindow()) or self.panel_focus()
         return self.root.focus_displayof() is not None
 
     def actions(self):
@@ -121,6 +122,8 @@ class App:
         self.requested_speeds = {w: 0 for w in drive.WHEELS}
         self.active = set()
         self._log_queue = collections.deque()
+        self._last_block = None
+        self._return_down = False
         self._ready = False
         self.keys = KeyReader(root)
         root.title('键盘开车 · 麦克纳姆四轮（STM32 串口转 CAN）')
@@ -130,11 +133,13 @@ class App:
         self._build_bottom()
         from mechanism_panel import MechanismPanel
         self.mechanisms = MechanismPanel(self)
+        self.keys.panel_focus = self.mechanisms.drive_focus
         root.title('整车遥控 · 底盘 / 机械臂 / 物料转盘 · OPS 未安装')
         self._ready = True
         root.bind_all('<space>', lambda e: self.emergency_stop())
         root.bind_all('<Escape>', lambda e: self.emergency_stop())
-        root.bind_all('<Return>', lambda e: None if typing_focus(root) or e.widget.winfo_toplevel() is not root else self.toggle_arm())
+        root.bind_all('<Return>', self._return_press)
+        root.bind_all('<KeyRelease-Return>', self._return_release)
         for i in range(3):
             root.bind_all(str(i + 1), lambda e, i=i: self.set_gear(i))
         root.protocol('WM_DELETE_WINDOW', self.on_close)
@@ -216,6 +221,9 @@ class App:
         self.btn_arm = tk.Button(row, text='解锁驾驶（Enter）', font=(FONT, 12, 'bold'), bg='#2e7d32', fg='white', takefocus=False, command=self.toggle_arm)
         self.btn_arm.pack(side='left', ipadx=8, ipady=4)
         tk.Button(row, text='急停（空格）', font=(FONT, 12, 'bold'), bg='#c62828', fg='white', takefocus=False, command=self.emergency_stop).pack(side='left', padx=10, ipadx=8, ipady=4)
+        self.btn_reset = ttk.Button(row, text='复位故障锁', takefocus=False,
+                                    command=self._reset_fault, state='disabled')
+        self.btn_reset.pack(side='left', padx=4)
         self.btn_record = ttk.Button(row, text='开始记录', takefocus=False, command=self.toggle_recording)
         self.btn_record.pack(side='left', padx=6)
         self.lbl_record = ttk.Label(row, text='未记录', width=29, anchor='w')
@@ -481,6 +489,21 @@ class App:
             return False
         return True
 
+    def _return_press(self, event):
+        if self._return_down:
+            return
+        self._return_down = True
+        if not typing_focus(self.root) and (event.widget.winfo_toplevel() is self.root or self.mechanisms.drive_focus()):
+            self.toggle_arm()
+
+    def _return_release(self, event):
+        self._return_down = False
+
+    def _reset_fault(self):
+        if self.ctrl and self.mechanisms.fault_locked() and not self.armed and not self.test_wheel:
+            self.mechanisms.reset()
+            self.log('已请求复位。等待主控确认，复位后仍需按 Enter 解锁。')
+
     def toggle_arm(self):
         if self.armed:
             self.emergency_stop('手动锁定底盘', chassis_only=True)
@@ -491,13 +514,20 @@ class App:
         if self.test_wheel:
             self.emergency_stop('结束单轮测试', chassis_only=True)
             return
-        if hasattr(self, 'mechanisms') and self.mechanisms.busy():
-            self.log('机构正在点动、停止或故障锁定，底盘保持锁定。')
+        if hasattr(self, 'mechanisms') and self.mechanisms.busy() and not self.mechanisms.drive_compatible():
+            reason = self.mechanisms.drive_block_reason()
+            if reason != self._last_block:
+                self.log(reason)
+                self._last_block = reason
             return
+        self._last_block = None
         if not self._drive_input_ready():
             return
         self._reset_planner()
         off = [mid for mid, m in self.ctrl.motors.items() if m.enabled is not True]
+        if off and self.mechanisms.busy():
+            self.log('请先松开机构键并停稳，再使能车轮。')
+            return
         for mid in off:
             self.ctrl.enable(mid, True)
         if off:
@@ -508,7 +538,7 @@ class App:
             self.log(f'无法解锁：{issue}。不会输出非零转速，请检查供电、CAN 和反馈。')
             return
         self._set_armed(True)
-        self.canvas.focus_set()
+        if not self.mechanisms.drive_focus():self.canvas.focus_set()
         self.log(f'已解锁：按住 WASD / QE 开车，松手由驱动缓停，空格 / Esc 立即停。现在 {self.gear + 1} 档')
 
     def emergency_stop(self, reason=None, *, chassis_only=False):
@@ -581,6 +611,9 @@ class App:
             if self.bridge and (not self.bridge.alive):
                 self.log('串口断开了（调试器拔出？）。单片机的掉线保护会让电机停下。')
                 self.disconnect()
+            # A release can go to a different window after Alt+Tab.
+            if self._return_down and self.keys.win and not self.keys.user32.GetAsyncKeyState(13) & 32768:
+                self._return_down = False
             self.active = self.keys.actions()
             self._drive()
             self._record_control_state()
@@ -653,6 +686,8 @@ class App:
         if self.test_wheel:
             return (f'单轮测试：{drive.WHEEL_NAME[self.test_wheel[0]]}', '#ffb300')
         if not self.armed:
+            if self.mechanisms.fault_locked():
+                return ('故障锁定 · 停稳后点“复位故障锁”', '#ff8a80')
             return ('已锁定：按 Enter 解锁（需新鲜反馈）', '#ffb300')
         if not self.keys.focused():
             return ('窗口不在前台：已停车', '#ffb300')
@@ -664,8 +699,15 @@ class App:
         c = self.canvas
         c.delete('all')
         cx, cy, bw, bh = (230, 190, 140, 200)
+        resettable = self.ctrl and not self.armed and not self.test_wheel and self.mechanisms.fault_locked()
+        self.btn_reset.configure(state='normal' if resettable else 'disabled')
+        if not self.mechanisms.busy():
+            self._last_block = None
         text, color = self._banner()
         c.create_text(cx, 20, text=text, fill=color, font=(FONT, 13, 'bold'))
+        if resettable:
+            c.create_text(cx, 48, text=self.mechanisms.fault_text or '正在读取首发故障',
+                          fill='#ffccbc', font=(FONT, 10), width=440)
         c.create_text(cx, cy - bh / 2 - 14, text='▲ 车头', fill='#bdbdbd', font=(FONT, 10))
         c.create_rectangle(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2, outline='#90a4ae', width=2, fill='#263238')
         for w, (sx, sy) in {'LF': (-1, -1), 'RF': (1, -1), 'LR': (-1, 1), 'RR': (1, 1)}.items():

@@ -14,6 +14,17 @@
 #endif
 static uint32_t trial_session_run;
 static bool compact_acks;
+/* Only the production velocity profile exposes UBD. Retain ownership through
+ * the controlled stop, otherwise US during driving would trip CHASSIS_FEEDBACK. */
+#define LINK_SUPPORTED (RC_YAW_HIGH_SPEED_OPERATION && !RC_YAW_COMMISSIONING && !RC_YAW_HIGH_SPEED_TRIAL)
+#define JOG_HOLD_SUPPORTED (LINK_SUPPORTED && RC_YAW_TELEOP_VELOCITY)
+#ifndef RC_YAW_TELEOP_VELOCITY
+#define RC_YAW_TELEOP_VELOCITY 0
+#endif
+static bool linked,hold_session;
+static bool chassis_ok(uint32_t now){
+ return linked ? MP_ChassisLinked(now) : MP_ChassisStill(now);
+}
 static PV_State parallel;
 static MR_State state;static uint32_t token,last_wheel_command;static bool wheel_command_seen;
 static bool wheel_stop_pending,fault_handled;
@@ -22,9 +33,16 @@ static uint32_t wheel_stop_started,wheel_stop_retry;
  * until a fully successful UR, even if stop retries produce secondary faults. */
 static bool app_fault_recorded;static const char *app_fault_source="NONE",*app_fault_reason="NONE";
 static uint8_t app_fault_axis=255;static uint32_t app_fault_at;
-static void clear_fault_diagnostic(void){app_fault_recorded=false;app_fault_source=app_fault_reason="NONE";app_fault_axis=255;app_fault_at=0;}
+static MP_ChassisIssue first_chassis;
+static void clear_fault_diagnostic(void){first_chassis=(MP_ChassisIssue){0};app_fault_recorded=false;app_fault_source=app_fault_reason="NONE";app_fault_axis=255;app_fault_at=0;}
 static void record_fault(const char *source,const char *reason,unsigned axis,uint32_t now){
  if(!app_fault_recorded){app_fault_recorded=true;app_fault_source=source;app_fault_reason=reason;app_fault_axis=(uint8_t)axis;app_fault_at=now;}
+}
+static void record_chassis_fault(unsigned axis,uint32_t now){
+ if(!app_fault_recorded){
+  first_chassis=MP_LastChassisIssue();
+  record_fault("APP","CHASSIS_FEEDBACK",axis,now);
+ }
 }
 static void record_module_faults(void){
  if(parallel.fault_reason!=PV_FAULT_NONE)record_fault("PV",PV_FaultName(parallel.fault_reason),parallel.fault_axis,parallel.fault_at);
@@ -32,10 +50,11 @@ static void record_module_faults(void){
 }
 static void report_fault_diagnostic(void){
  char out[320];
- (void)snprintf(out,sizeof out,"UF,source=%s,reason=%s,axis=%u,at=%lu,mr=%s,ma=%u,mt=%lu,pv=%s,pa=%u,pt=%lu\r",
+ (void)snprintf(out,sizeof out,"UF,source=%s,reason=%s,axis=%u,at=%lu,mr=%s,ma=%u,mt=%lu,pv=%s,pa=%u,pt=%lu,why=%s,wheel=%u,rpm=%u,age=%lu\r",
   app_fault_source,app_fault_reason,(unsigned)app_fault_axis,(unsigned long)app_fault_at,
   MR_FaultName(state.fault_reason),(unsigned)state.fault_axis,(unsigned long)state.fault_at,
-  PV_FaultName(parallel.fault_reason),(unsigned)parallel.fault_axis,(unsigned long)parallel.fault_at);
+  PV_FaultName(parallel.fault_reason),(unsigned)parallel.fault_axis,(unsigned long)parallel.fault_at,
+  first_chassis.why?first_chassis.why:"NONE",first_chassis.wheel,first_chassis.rpm,(unsigned long)first_chassis.age);
  Uart1_Puts(out);
 }
 static bool hex(const char *p,unsigned n,uint32_t *value){
@@ -64,8 +83,8 @@ static void report_yaw_trace(const char *s,unsigned n){
  Uart1_Puts(out);
 }
 static void report(bool ok){
- char out[240];uint8_t neg,pos;MP_Limits(&neg,&pos);
- (void)snprintf(out,sizeof out,"U,ok=%u,ready=%02X,armed=%u,fault=%u,axis=%u,token=%08lX,seq=%04X,neg=%02X,pos=%02X,busy=%u,hold=07,vec=07,va=%u,vs=%04X,vm=%02X,xhost=%u,yprobe=%u,yctrl=%u,ymax=%u,uack=1\r",ok,MP_ReadyMask(HAL_GetTick()),state.armed,state.fault||MP_Fault(),state.active_axis,(unsigned long)token,state.last_sequence,neg,pos,MP_Busy(),parallel.armed,parallel.sequence,parallel.active,(unsigned)RC_EXTEND_HOST_TRACKING_ENABLED,(unsigned)RC_YAW_COMMISSIONING,(unsigned)MP_YawControlMode(),(unsigned)MR_YAW_MAX_EFFORT);Uart1_Puts(out);
+ char out[272];uint8_t neg,pos;MP_Limits(&neg,&pos);
+ (void)snprintf(out,sizeof out,"U,ok=%u,ready=%02X,armed=%u,fault=%u,axis=%u,token=%08lX,seq=%04X,neg=%02X,pos=%02X,busy=%u,hold=07,vec=07,va=%u,vs=%04X,vm=%02X,xhost=%u,yprobe=%u,yctrl=%u,ymax=%u,uack=1,mix=%u,vd=%u,jh=%u\r",ok,MP_ReadyMask(HAL_GetTick()),state.armed,state.fault||MP_Fault(),state.active_axis,(unsigned long)token,state.last_sequence,neg,pos,MP_Busy(),parallel.armed,parallel.sequence,parallel.active,(unsigned)RC_EXTEND_HOST_TRACKING_ENABLED,(unsigned)RC_YAW_COMMISSIONING,(unsigned)MP_YawControlMode(),(unsigned)MR_YAW_MAX_EFFORT,(unsigned)LINK_SUPPORTED,(unsigned)(linked&&parallel.armed),JOG_HOLD_SUPPORTED?(MP_JogHolding()?2u:1u):0u);Uart1_Puts(out);
 }
 static void report_diagnostics(void){
  MP_Diagnostics d;MP_GetDiagnostics(&d,HAL_GetTick());
@@ -104,16 +123,17 @@ static void report_yaw_native(void){
   (unsigned long)d.yaw_run_at,(unsigned long)d.yaw_enabled_at,(unsigned long)HAL_GetTick(),(unsigned)d.yaw_trial_dwell_complete,(unsigned long)d.yaw_trial_stop_at,(unsigned long)native_bits(d.yaw_command_limit),(unsigned long)native_bits(d.yaw_raw_speed_limit),(unsigned long)native_bits(d.yaw_trial_travel_limit),(unsigned)d.yaw_positioning,(unsigned)d.yaw_point,(long)d.yaw_point_delta_urad,(unsigned long)d.yaw_point_delay_ms,(unsigned)d.yaw_remote,(unsigned)d.yaw_holding,(unsigned)d.yaw_arrived,(unsigned long)native_bits(d.yaw_settle_tolerance));
  Uart1_Puts(out);
 }
-void Mechanism_Init(void){compact_acks=false;trial_session_run=0;MP_Init();MR_Config c={0,150,2000,MP_Output,0};MR_Init(&state,c);PV_Init(&parallel,MP_Output,0);clear_fault_diagnostic();}
+void Mechanism_Init(void){linked=hold_session=false;compact_acks=false;trial_session_run=0;MP_Init();MR_Config c={0,150,2000,MP_Output,0};MR_Init(&state,c);PV_Init(&parallel,MP_Output,0);clear_fault_diagnostic();}
 void Mechanism_Stop(void){compact_acks=false;trial_session_run=0;PV_Stop(&parallel,HAL_GetTick());MP_SetParallelMonitor(false);MR_Stop(&state,HAL_GetTick());MP_StopAll();}
 void Mechanism_OnCan(const CanFrame_t *f){if((uint32_t)(HAL_GetTick()-f->received_ms)<300u)MP_OnCan(f,f->received_ms);}
 void Mechanism_Service(void){
  uint32_t now=HAL_GetTick();record_module_faults();MP_Service(now);uint8_t neg,pos;MP_Limits(&neg,&pos);
  if(MP_Fault())record_fault("APP","PORT_FAULT",255,now);
+ if(!parallel.armed&&!parallel.pending_stop&&!MP_Busy())linked=false;
  if(parallel.armed){
-  bool chassis_unsafe=!MP_ChassisStill(now),port_unsafe=MP_Fault();
+  bool chassis_unsafe=!chassis_ok(now),port_unsafe=MP_Fault();
   bool unsafe=chassis_unsafe||port_unsafe;
-  if(chassis_unsafe)record_fault("APP","CHASSIS_FEEDBACK",255,now);
+  if(chassis_unsafe)record_chassis_fault(255,now);
   if(port_unsafe)record_fault("APP","PORT_FAULT",255,now);
   for(unsigned a=0;a<3;a++)if(parallel.active&(1u<<a))
    if((parallel.direction[a]<0&&(neg&(1u<<a)))||(parallel.direction[a]>0&&(pos&(1u<<a)))){
@@ -125,11 +145,14 @@ void Mechanism_Service(void){
  record_module_faults();
  if(parallel.fault){state.fault=true;MP_SetParallelMonitor(false);}
 
- if((state.armed||MP_Busy())&&(!MP_ChassisStill(now)||MP_Fault()||
-  (state.active_axis<6 && !(MP_ReadyMask(now)&(1u<<state.active_axis))))){
-   record_fault("APP",!MP_ChassisStill(now)?"CHASSIS_FEEDBACK":(MP_Fault()?"PORT_FAULT":"NOT_READY"),state.active_axis,now);
+ if(state.armed||MP_Busy()){
+  bool chassis_unsafe=!chassis_ok(now);
+  if(chassis_unsafe||MP_Fault()||(state.active_axis<6 && !(MP_ReadyMask(now)&(1u<<state.active_axis)))){
+   if(chassis_unsafe)record_chassis_fault(state.active_axis,now);
+   else record_fault("APP",MP_Fault()?"PORT_FAULT":"NOT_READY",state.active_axis,now);
    state.fault=true;MR_Stop(&state,now);
   }
+ }
  MR_Poll(&state,now,neg,pos);
  record_module_faults();
  if(!state.fault)fault_handled=false;
@@ -252,11 +275,14 @@ bool Mechanism_Command(const char *s,unsigned n){
   ok=!parallel.armed&&!state.armed&&!state.fault&&!wheel_stop_pending&&MP_ChassisStill(now)&&
    (!wheel_command_seen||(uint32_t)(now-last_wheel_command)>=300u)&&MP_EnableAxis((unsigned)(s[2]-'0'),now);
  }
- else if((n==2||(n==3&&s[2]=='C'))&&s[1]=='B'){
-  if(!RC_YAW_HIGH_SPEED_TRIAL&&!state.armed&&!state.fault&&!MP_Busy()&&!wheel_stop_pending&&!MP_YawTrialPendingMs(now)&&MP_ChassisStill(now)&&
-   (!wheel_command_seen||(uint32_t)(now-last_wheel_command)>=300u)){
+ else if((n==2||(n==3&&(s[2]=='C'||s[2]=='D'||(s[2]=='H'&&JOG_HOLD_SUPPORTED))))&&s[1]=='B'){
+  bool hold=n==3&&s[2]=='H';bool drive=hold||(n==3&&s[2]=='D');
+  bool chassis=drive ? LINK_SUPPORTED&&MP_ChassisLinked(now) :
+   MP_ChassisStill(now)&&(!wheel_command_seen||(uint32_t)(now-last_wheel_command)>=300u);
+  if(chassis&&!RC_YAW_HIGH_SPEED_TRIAL&&!state.armed&&!state.fault&&!state.stop_pending_mask&&
+     !MP_Fault()&&!MP_Busy()&&!wheel_stop_pending&&!MP_YawTrialPendingMs(now)){
    ok=PV_Arm(&parallel,now,MP_ReadyMask(now));
-   if(ok){compact_acks=n==3;token++;if(!token)token++;MP_SetParallelMonitor(true);}
+   if(ok){hold_session=hold;linked=drive;compact_acks=n==3;token++;if(!token)token++;MP_SetParallelMonitor(true);}
   }
  }else if(n==29&&s[1]=='V'){
   uint32_t t=0,seq=0,v[3]={0};int16_t values[3];bool valid=hex(s+2,8,&t)&&hex(s+10,4,&seq)&&t==token;
@@ -265,6 +291,7 @@ bool Mechanism_Command(const char *s,unsigned n){
    values[a]=valid?(int16_t)(s[at]=='-'?-(int)v[a]:(int)v[a]):0;
   }
   if(valid)ok=PV_Command(&parallel,(uint16_t)seq,values,now);
+  if(ok&&hold_session)MP_SetJogLease(true,now);
  }
  else if((n==2||(n==3&&(s[2]=='W'||s[2]=='C'))||(n==4&&s[2]=='W'&&s[3]=='C'))&&s[1]=='A'&&!parallel.armed){
   bool require_trial=n>=3&&s[2]=='W';uint32_t pending=MP_YawTrialPendingMs(now);
@@ -298,7 +325,9 @@ bool Mechanism_AllowRaw(const CanFrame_t *f){
  bool enable=(f->dlc==5&&c==0xf3&&f->data[1]==0xab&&f->data[2]<=1&&f->data[3]==0&&f->data[4]==0x6b);
  if(read||heartbeat||stop||(speed&&f->data[2]==0&&f->data[3]==0))return true;
  if(!speed&&!enable)return false;
- if(parallel.armed||state.armed||state.fault||state.stop_pending_mask||wheel_stop_pending||MP_Busy()||MP_Fault())return false;
+ if(state.armed||state.fault||state.stop_pending_mask||wheel_stop_pending||MP_Fault()||
+    parallel.fault||parallel.pending_stop)return false;
+ if((parallel.armed||MP_Busy())&&(!linked||!speed||!MP_ChassisLinked(HAL_GetTick())))return false;
  if(speed){last_wheel_command=HAL_GetTick();wheel_command_seen=true;}
  return true;
 }

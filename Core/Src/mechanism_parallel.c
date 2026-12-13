@@ -19,6 +19,7 @@ static void retry(PV_State *s){
 }
 void PV_Stop(PV_State *s,uint32_t now){
  (void)now;s->pending_stop|=s->active;s->armed=false;s->active=0;
+ memset(s->dispatched,0,sizeof s->dispatched);
  memset(s->target,0,sizeof s->target);memset(s->phase,0,sizeof s->phase);memset(s->filter,0,sizeof s->filter);
  if(s->output)retry(s);
 }
@@ -37,6 +38,13 @@ bool PV_Command(PV_State *s,uint16_t seq,const int16_t value[3],uint32_t now){
  uint16_t delta=(uint16_t)(seq-s->sequence);
  if(s->have_sequence&&(!delta||delta>=0x8000u))return false;
  for(unsigned a=0;a<3;a++){int limit=a==MR_YAW?MR_YAW_MAX_EFFORT:250;if(value[a]<-limit||value[a]>limit)return false;}
+ /* Cancel stored acceleration on a stepper release/reversal. Starting from
+  * the last accepted output prevents a short tap accelerating after key-up. */
+ for(unsigned a=MR_LIFT;a<=MR_EXTEND;a++){
+  if(s->phase[a]==1&&s->target[a]*s->direction[a]>0&&value[a]*s->direction[a]<=0){
+   float v=s->dispatched[a];s->filter[a]=(PV_Filter){v,v,v};
+  }
+ }
  memcpy(s->target,value,sizeof s->target);s->sequence=seq;s->have_sequence=true;s->last_command=now;return true;
 }
 void PV_Poll(PV_State *s,uint32_t now,uint8_t ready,uint8_t stopped){
@@ -58,13 +66,19 @@ void PV_Poll(PV_State *s,uint32_t now,uint8_t ready,uint8_t stopped){
   if(!(ready&(1u<<a))){fault(s,PV_NOT_READY,a,now);return;}
   float goal=s->target[a];if(goal*s->direction[a]<0)goal=0;
   if(RC_YAW_HIGH_SPEED_OPERATION&&a==MR_YAW)s->filter[a]=(PV_Filter){goal,goal,goal};
-  else (void)PV_FilterStep(&s->filter[a],goal,(float)dt*.001f,a==MR_YAW?.08f:a==2?.12f:.16f);
+  else {
+   float tau=a==MR_YAW?.08f:goal==0?.06f:a==MR_EXTEND?.12f:.16f;
+   (void)PV_FilterStep(&s->filter[a],goal,(float)dt*.001f,tau);
+  }
  }
  if((uint32_t)(now-s->last_dispatch)<13u)return;
  unsigned a=s->cursor;
  if(s->phase[a]==1){
   float goal=s->target[a];if(goal*s->direction[a]<0)goal=0;
-  bool stopping=goal==0&&fabsf(s->filter[a].x1)<.5f&&fabsf(s->filter[a].x2)<.5f&&fabsf(s->filter[a].x3)<.5f;
+  /* The deployed X drivers resolve 0.1 RPM (10 effort units). Do not
+   * stretch sub-resolution tails into repeated minimum-speed commands. */
+  float cutoff=a==MR_YAW?.5f:9.5f;
+  bool stopping=goal==0&&fabsf(s->filter[a].x1)<cutoff&&fabsf(s->filter[a].x2)<cutoff&&fabsf(s->filter[a].x3)<cutoff;
   int16_t effort=stopping?0:(int16_t)lroundf(s->filter[a].x3);
   /* Do not send zero (which initiates stop proof) during the first tiny ramp samples. */
   if(!stopping&&!effort){s->last_dispatch=now;s->cursor=(uint8_t)((a+1)%3);return;}
@@ -73,6 +87,7 @@ void PV_Poll(PV_State *s,uint32_t now,uint8_t ready,uint8_t stopped){
    else if((uint32_t)(now-s->blocked_at)>=50u)fault(s,PV_OUTPUT_BLOCKED,a,now);
    return;
   }
+  s->dispatched[a]=effort;
   if(stopping){s->phase[a]=2;memset(&s->filter[a],0,sizeof s->filter[a]);}
  }
  s->blocked=false;s->last_dispatch=now;s->cursor=(uint8_t)((a+1)%3);

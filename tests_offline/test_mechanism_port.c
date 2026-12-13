@@ -154,6 +154,11 @@ int HAL_CAN_GetRxMessage(CAN_HandleTypeDef *h,uint32_t f,CAN_RxHeaderTypeDef *hd
  *hdr=(CAN_RxHeaderTypeDef){.StdId=r.id,.ExtId=r.id,.IDE=r.ext?CAN_ID_EXT:CAN_ID_STD,.RTR=r.rtr?1:CAN_RTR_DATA,.DLC=r.dlc};memcpy(data,r.data,8);return 0;
 }
 bool CanBridge_IsOpen(void){return true;}
+static uint8_t recent_wheels,wheel_timeout,braking_wheels;
+uint8_t CanBridge_BrakingWheelMask(uint32_t t){(void)t;return braking_wheels;}
+void CanBridge_ObserveWheelSpeed(unsigned a,uint16_t rpm,bool reverse,uint32_t t){(void)a;(void)rpm;(void)reverse;(void)t;}
+uint8_t CanBridge_WheelTimeoutMask(void){return wheel_timeout;}
+uint8_t CanBridge_RecentWheelMask(uint32_t t){(void)t;return recent_wheels;}
 bool CanBridge_Send(const CanFrame_t *f){(void)f;can1_sends++;return true;}
 bool CanBridge_PriorityStop(uint8_t a){(void)a;can1_sends++;return true;}
 #include "../Core/Src/mechanism_port.c"

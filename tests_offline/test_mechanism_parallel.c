@@ -4,7 +4,27 @@
 #include <stdio.h>
 static int16_t sent[3];static unsigned count[3];static bool fail;
 static bool output(void *c,unsigned a,int16_t v){(void)c;if(fail)return false;sent[a]=v;count[a]++;return true;}
+static void test_release(void){
+ for(unsigned hold=40;hold<=1280;hold*=2){
+  PV_State s;PV_Init(&s,output,0);assert(PV_Arm(&s,0,7));
+  sent[1]=sent[2]=0;
+  int16_t q[3]={0,150,-150};uint16_t seq=0;
+  for(unsigned t=0;t<hold;t+=5){if(t%40==0)assert(PV_Command(&s,++seq,q,t));PV_Poll(&s,t,7,7);}
+  q[1]=q[2]=0;
+  for(unsigned t=hold;t<=hold+480;t+=5){
+   int16_t lift=sent[1],extend=sent[2];
+   if(t%40==0)assert(PV_Command(&s,++seq,q,t));
+   PV_Poll(&s,t,7,1);
+   assert(!s.fault&&sent[1]>=0&&sent[1]<=lift&&sent[2]<=0&&sent[2]>=extend);
+  }
+  assert(!sent[1]&&!sent[2]&&s.phase[1]==2&&s.phase[2]==2);
+  q[1]=-150;q[2]=150;assert(PV_Command(&s,++seq,q,hold+485));
+  PV_Poll(&s,hold+490,7,1);assert(!sent[1]&&!sent[2]&&s.phase[1]==2&&s.phase[2]==2);
+  PV_Poll(&s,hold+500,7,7);assert(s.phase[1]==1&&s.phase[2]==1);
+ }
+}
 int main(void){
+ test_release();
  PV_State s;PV_Init(&s,output,0);assert(PV_Arm(&s,0,7));
  int16_t targets[3]={250,250,-250};uint16_t seq=65500;
  for(uint32_t t=0;t<10000;t+=10){

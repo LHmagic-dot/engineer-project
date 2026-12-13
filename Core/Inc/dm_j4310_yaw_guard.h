@@ -86,7 +86,7 @@ typedef enum {
 typedef enum {
  DM_OK,DM_BAD_CONFIG,DM_PARAMETER_TIMEOUT,DM_BAD_PARAMETER,DM_NO_FEEDBACK,
  DM_MOTOR_ERROR,DM_TOO_FAST,DM_TOO_FAR,DM_TOO_HOT,DM_LOOP_LATE,DM_TX_ERROR,
- DM_EMERGENCY,DM_SENSOR_JUMP,DM_STOP_TIMEOUT,DM_TRACKING,DM_OVER_TORQUE
+ DM_EMERGENCY,DM_SENSOR_JUMP,DM_STOP_TIMEOUT,DM_TRACKING,DM_OVER_TORQUE,DM_OFF_MOVING
 } DM_Fault;
 typedef bool (*DM_Send)(void *user,const DM_Frame *frame);
 typedef struct {
@@ -108,7 +108,7 @@ typedef struct {
  uint32_t stop_duration_ms,stop_budget_ms;
  uint32_t trial_pending_ms,trial_run_ms;
  YP_Plan point_plan;bool point_pending,point_active;
- bool point_hold,point_arrived;
+ bool point_hold,point_arrived,jog_hold;
  uint32_t command_history_at[4];float command_history_v[4];
  uint8_t command_history_count,command_history_head;
  VR_State remote_filter;
@@ -149,6 +149,9 @@ float DM_CommandAdvance(const DM_Controller *m,uint32_t now,uint32_t window_ms);
 void DM_Stop(DM_Controller *m,uint32_t now);
 void DM_Emergency(DM_Controller *m,DM_Fault fault,uint32_t now);
 void DM_OnFrame(DM_Controller *m,const DM_Frame *frame,uint32_t now);
+/* Keyboard release only. The outer lease must come from accepted vectors. */
+bool DM_ReleaseJog(DM_Controller *m,uint32_t now);
+void DM_RenewJogHold(DM_Controller *m,uint32_t now);
 void DM_Poll(DM_Controller *m,uint32_t now);
 bool DM_Reset(DM_Controller *m);
 bool DM_CancelManual(DM_Controller *m,uint32_t now);

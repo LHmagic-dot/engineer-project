@@ -320,11 +320,31 @@ uint8_t MP_ReadyMask(uint32_t now){
  for(unsigned i=0;i<3;i++)if(pwm_ready&&servo_kind[i]==1&&neutral[i]>=1000&&neutral[i]<=2000&&limits_valid(i+3))mask|=(uint8_t)(1u<<(i+3));
  return mask;
 }
-bool MP_ChassisStill(uint32_t now){
- if(!CanBridge_IsOpen()||wheel_seen!=15)return false;
- for(unsigned i=0;i<4;i++)if(wheel_rpm[i]!=0||(uint32_t)(now-wheel_at[i])>=300u)return false;
- return true;
+static MP_ChassisIssue chassis_issue;
+MP_ChassisIssue MP_LastChassisIssue(void){return chassis_issue;}
+static bool chassis_reject(const char *why,unsigned id,uint32_t now){
+ chassis_issue=(MP_ChassisIssue){why,id,id?wheel_rpm[id-1]:0,id?now-wheel_at[id-1]:0};
+ return false;
 }
+static bool chassis_check(uint32_t now,bool linked){
+ if(!CanBridge_IsOpen())return chassis_reject("CLOSED",0,now);
+ uint8_t timeout=linked?CanBridge_WheelTimeoutMask():0;
+ uint8_t allowed=linked?(CanBridge_RecentWheelMask(now)|CanBridge_BrakingWheelMask(now)):0;
+ for(unsigned i=0;i<4;i++){
+  unsigned id=i+1;
+  if(timeout&(1u<<id))return chassis_reject("TIMEOUT",id,now);
+  if(!(wheel_seen&(1u<<i)))return chassis_reject("MISSING",id,now);
+  if((uint32_t)(now-wheel_at[i])>=300u)return chassis_reject("STALE",id,now);
+  if(wheel_rpm[i]&&!(allowed&(1u<<id)))return chassis_reject("MOTION",id,now);
+ }
+ return !timeout||chassis_reject("TIMEOUT",0,now);
+}
+bool MP_ChassisLinked(uint32_t now){
+ /* Even a stale staged point must never become a linked speed intent. */
+ if(yaw.point_pending||yaw.trial_pending_ms)return chassis_reject("POINT",0,now);
+ return chassis_check(now,true);
+}
+bool MP_ChassisStill(uint32_t now){return chassis_check(now,false);}
 bool MP_ChassisStoppedSince(uint32_t now,uint32_t since){
  if(!MP_ChassisStill(now))return false;
  for(unsigned i=0;i<4;i++)if((uint32_t)(wheel_at[i]-since)>=0x80000000u)return false;
@@ -354,6 +374,12 @@ static bool step_reference(unsigned i,int *rpm10,uint32_t now){
  }
  step_reference_active|=2u;*rpm10=output;return true;
 }
+static bool jog_lease;
+void MP_SetJogLease(bool allow,uint32_t now){
+ jog_lease=allow&&parallel_monitor;
+ if(jog_lease)DM_RenewJogHold(&yaw,now);
+}
+bool MP_JogHolding(void){return yaw.jog_hold&&yaw.state==DM_HOLDING;}
 bool MP_Output(void *context,unsigned axis,int16_t effort){
  (void)context;if(axis>=6)return false;
  uint32_t now=HAL_GetTick();uint8_t neg,pos;MP_Limits(&neg,&pos);
@@ -363,7 +389,7 @@ bool MP_Output(void *context,unsigned axis,int16_t effort){
   if(!effort&&yaw.manual&&yaw.state>=DM_PRECHECK&&yaw.state<=DM_WAIT_ENABLED)
    return DM_CancelManual(&yaw,now);
   bool new_session=effort&&(yaw.state==DM_IDLE||yaw.state==DM_DONE);
-  bool accepted=DM_ManualJog(&yaw,(float)effort*0.0001f,now);
+  bool accepted=(!effort&&jog_lease)?DM_ReleaseJog(&yaw,now):DM_ManualJog(&yaw,(float)effort*0.0001f,now);
   if(accepted&&new_session&&yaw.state==DM_PRECHECK)yaw_trace_begin();
   yaw_trace_finish();return accepted;
  }
@@ -398,7 +424,9 @@ void MP_OnCan(const CanFrame_t *f,uint32_t now){
  /* CAN1 callback: wheels only. CAN2 feedback is dispatched solely by MP_Service. */
  if(!f->ext||f->rtr||(f->id&255u)||f->id>0xffffu||!f->dlc||f->dlc>8||f->data[f->dlc-1]!=0x6b)return;
  unsigned id=f->id>>8;
- if(id>=1&&id<=4&&f->dlc==5&&f->data[0]==0x35&&f->data[1]<=1){unsigned i=id-1;wheel_seen|=(uint8_t)(1u<<i);wheel_at[i]=now;wheel_rpm[i]=(uint16_t)((f->data[2]<<8)|f->data[3]);}
+ if(id>=1&&id<=4&&f->dlc==5&&f->data[0]==0x35&&f->data[1]<=1){unsigned i=id-1;wheel_seen|=(uint8_t)(1u<<i);wheel_at[i]=now;wheel_rpm[i]=(uint16_t)((f->data[2]<<8)|f->data[3]);
+  CanBridge_ObserveWheelSpeed(id,wheel_rpm[i],f->data[1]!=0,now);
+ }
 }
 bool MP_StartCalibration(uint32_t now){
  if(calibration_state||MP_Busy()||MP_Fault()||step_moving||servo_started||!MP_ChassisStill(now))return false;
@@ -682,10 +710,12 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
   }
  }
 }
-void MP_SetParallelMonitor(bool enabled){parallel_monitor=enabled;if(!enabled){step_reference_active=0;XT_Reset(&extend_tracker);}}
+void MP_SetParallelMonitor(bool enabled){parallel_monitor=enabled;jog_lease=false;if(!enabled){step_reference_active=0;XT_Reset(&extend_tracker);}}
 uint8_t MP_StoppedMask(uint32_t now){
  uint8_t result=yaw.state==DM_DONE&&yaw.have_feedback&&yaw.feedback.status==0&&
   fabsf(yaw.feedback.velocity)<.01f&&(uint32_t)(now-yaw.last_rx)<300u?1u:0u;
+ if(MP_JogHolding()&&yaw.point_arrived&&yaw.have_feedback&&yaw.feedback.status==1&&
+    fabsf(yaw.feedback.velocity)<.01f&&(uint32_t)(now-yaw.last_rx)<DM_FEEDBACK_MS)result|=1u;
  for(unsigned i=0;i<2;i++)if((step_prepared&(1u<<i))&&!((step_moving|step_stopping|step_enabling)&(1u<<i)) &&
   (step_seen&(1u<<i))&&(uint32_t)(now-step_at[i])<300u)result|=(uint8_t)(1u<<(i+1));
  return result;

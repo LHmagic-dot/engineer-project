@@ -88,8 +88,9 @@ static int test_wire_timeout(void){
  const char *speed="T000002007F60000140A006B\r";
  tick=0;sent=0;CanBridge_Init();Slcan_Init();command("O\r");check(CanBridge_IsOpen());
  command(speed);CanBridge_Service();check(sent==1 && sent_frames[0].data[0]==0xf6);
+ check(CanBridge_RecentWheelMask(0)==4);check(CanBridge_RecentWheelMask(499)==4);
  tick=499;command("Q?\rQ?X\r\rU?\r");check(previews==1);
- tick=500;command("\r");CanBridge_Service();check(sent==2 && sent_frames[1].data[0]==0xfe);
+ tick=500;check(!CanBridge_RecentWheelMask(tick));command("\r");CanBridge_Service();check(sent==2 && sent_frames[1].data[0]==0xfe);
  blocked=true;command("");check(!used);blocked=false;command("");check(!strcmp(reply,"W,TIMEOUT\r"));
  command("");check(!used);
  command("E\r");check(strstr(reply,",WEXP=00000004,"));
@@ -148,6 +149,104 @@ static int test_command_deadline(void){
  check(!CanBridge_Send(&speed));CanBridge_Service();CanBridge_Service();
  check(sent==1 && sent_frames[0].data[0]==0xfe);
  puts("PASS: per-wheel command expiry, unrelated traffic, pending zero, late renewal and tick wrap");
+ return 0;
+}
+static int test_braking(void){
+ CanFrame_t speed={.id=0x200,.ext=1,.dlc=7,.data={0xf6,0,0,120,10,0,0x6b}};
+ CanFrame_t zero=speed;zero.data[3]=0;
+ for(unsigned trial=0;trial<5;trial++){
+  sent=0;tick=0xffffff00u;CanBridge_Init();check(CanBridge_Open());
+  check(CanBridge_Send(&zero));CanBridge_Service();
+  CanBridge_ObserveWheelSpeed(2,60,0,tick+1);check(!CanBridge_BrakingWheelMask(tick+1));
+  tick+=10;check(CanBridge_Send(&speed));CanBridge_Service();
+  tick+=80;check(CanBridge_Send(&zero));check(!CanBridge_BrakingWheelMask(tick));CanBridge_Service();
+  uint32_t start=tick;
+  /* Recorded forward 120 RPM request, including feedback ripple near zero. */
+  const int rpm[]={74,67,56,57,44,33,30,13,15,8,-4,0,0};
+  for(unsigned j=0;j<13;j++){
+   tick=start+50+100*j;CanBridge_NoteHostActivity();
+   if(j<=3||j==8){check(CanBridge_Send(&zero));CanBridge_Service();}
+   int v=trial==1?74:trial==2&&j>=4?-40:trial==3&&j>5?33:trial==4&&j>=9?4:rpm[j];
+   CanBridge_ObserveWheelSpeed(2,(uint16_t)abs(v),v<0,tick);
+   if(j==4){check(!CanBridge_RecentWheelMask(tick));check(!CanBridge_WheelTimeoutMask());
+    check(CanBridge_BrakingWheelMask(tick)==((trial==1||trial==2)?0:4));}
+   if(!trial&&j>=4&&j<12)check(CanBridge_BrakingWheelMask(tick)==4);
+  }
+  if(trial==4)check(!CanBridge_BrakingWheelMask(start+1486));
+  check(!CanBridge_BrakingWheelMask(start+1500));
+  check(CanBridge_Send(&zero));CanBridge_Service();check(!CanBridge_BrakingWheelMask(tick));
+ }
+ /* ID2 on the floor: 3 zeros followed by a single opposite 1 RPM report.
+  * Never admit a second consecutive nonzero, a larger rebound or stale data. */
+ for(unsigned trial=0;trial<4;trial++){
+  sent=0;tick=0;CanBridge_Init();check(CanBridge_Open());
+  check(CanBridge_Send(&speed));CanBridge_Service();
+  tick=90;check(CanBridge_Send(&zero));CanBridge_Service();
+  const int trace[]={-76,-57,-55,-51,-35,-33,-20,-17,-5,0,0,0,1};
+  for(unsigned j=0;j<13;j++){
+   tick=180+100*j;CanBridge_NoteHostActivity();
+   int value=trace[j]+(j==12&&trial==2);
+   CanBridge_ObserveWheelSpeed(2,abs(value),value<0,tick);
+   if(j>=4&&j<9)check(CanBridge_BrakingWheelMask(tick)==4);
+  }
+  check(CanBridge_BrakingWheelMask(tick)==(trial==2?0:4));
+  if(trial==3)check(!CanBridge_BrakingWheelMask(tick+150));
+  else{
+   CanBridge_ObserveWheelSpeed(2,trial==1,0,tick+100);
+   check(!CanBridge_BrakingWheelMask(tick+100));
+   CanBridge_ObserveWheelSpeed(2,1,0,tick+200);
+   check(!CanBridge_BrakingWheelMask(tick+200));
+  }
+ }
+ /* Low speed release. FE follows two measured zeros. Neither FE nor
+  * repeated zero may renew the allowance or mask sustained movement. */
+ for(unsigned trial=0;trial<9;trial++){
+  CanFrame_t fe={.id=0x200,.ext=1,.dlc=4,.data={0xfe,0x98,0,0x6b}};
+  sent=0;tick=0;CanBridge_Init();check(CanBridge_Open());
+  if(trial!=6){check(CanBridge_Send(&speed));CanBridge_Service();}
+  tick=50;check(CanBridge_Send(&zero));CanBridge_Service();
+  for(tick=100;tick<=500;tick+=100){
+   CanBridge_NoteHostActivity();
+   unsigned rpm=trial==7?3:trial==8?0:tick==100?8:tick==200?4:0;
+   CanBridge_ObserveWheelSpeed(2,rpm,0,tick);
+   if(tick==400&&trial!=5){check(CanBridge_Send(&fe));CanBridge_Service();}
+  }
+  if(trial==4){
+   for(tick=600;tick<=900;tick+=100){
+    CanBridge_ObserveWheelSpeed(2,0,0,tick);
+    check(CanBridge_Send(&fe));CanBridge_Service();
+   }
+   tick=950;CanBridge_ObserveWheelSpeed(2,1,0,tick);
+   check(!CanBridge_BrakingWheelMask(tick));continue;
+  }
+  tick=602;CanBridge_ObserveWheelSpeed(2,trial==2?2:1,0,tick);
+  check(CanBridge_BrakingWheelMask(tick)==((trial==2||trial==6||trial==7)?0:4));
+  if(trial==3)check(!CanBridge_BrakingWheelMask(tick+150));
+  else{
+   CanBridge_ObserveWheelSpeed(2,trial==1?1:0,0,tick+100);
+   check(!CanBridge_BrakingWheelMask(tick+100));
+   CanBridge_ObserveWheelSpeed(2,1,0,tick+200);
+   check(!CanBridge_BrakingWheelMask(tick+200));
+  }
+ }
+ /* Synthetic full-speed trace, followed by interrupted braking. */
+ for(unsigned end=0;end<5;end++){
+  sent=0;tick=0;CanBridge_Init();check(CanBridge_Open());
+  check(CanBridge_Send(&speed));CanBridge_Service();
+  tick=90;check(CanBridge_Send(&zero));CanBridge_Service();
+  for(unsigned j=0;j<14;j++){
+   tick=140+j*100;CanBridge_NoteHostActivity();
+   CanBridge_ObserveWheelSpeed(2,120-8*j,true,tick);
+   if(j>=4)check(CanBridge_BrakingWheelMask(tick)==4);
+  }
+  if(end==0){check(CanBridge_Send(&speed));CanBridge_Service();}
+  if(end==1){check(CanBridge_PriorityStopWheels());CanBridge_Service();}
+  if(end==2){advance_tick=true;CanBridge_Close();advance_tick=false;check(CanBridge_Open());}
+  if(end==3){tick+=300;CanBridge_ObserveWheelSpeed(2,3,true,tick);}
+  if(end==4){tick+=100;CanBridge_ObserveWheelSpeed(2,0,true,tick);tick+=100;CanBridge_ObserveWheelSpeed(2,0,true,tick);}
+  check(!CanBridge_BrakingWheelMask(tick));
+ }
+ puts("PASS: explicit zero, measured deceleration, rollover, stall, reversal, repeated zero, interruption and expiry");
  return 0;
 }
 int main(void){
@@ -216,5 +315,6 @@ int main(void){
  }
  check(test_command_deadline()==0);
  check(test_wire_timeout()==0);
+ check(test_braking()==0);
  puts("nav CAN: passive observer, low-priority read requests and 500ms watchdog passed");return 0;
 }

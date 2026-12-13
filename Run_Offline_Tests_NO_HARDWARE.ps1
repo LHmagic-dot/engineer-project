@@ -65,7 +65,7 @@ try{
   & $exe
   if($LASTEXITCODE -ne 0){throw "Test failed: $($case.name)"}
  }
- foreach($test in @('test_compact_ack.py','test_extension_prepare.py','test_parallel_client.py','test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
+ foreach($test in @('test_arm_coordinates.py','test_compact_ack.py','test_extension_prepare.py','test_parallel_client.py','test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
   & $Python -B (Join-Path 'tests_offline' $test)
   if($LASTEXITCODE -ne 0){throw "Python test failed: $test"}
  }

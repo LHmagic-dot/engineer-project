@@ -387,6 +387,54 @@ class PanelKeyboardTest(unittest.TestCase):
         self.assertEqual(self.app.bridge.writes.count('UF?\r'),1)
         self.assertTrue(any('LEASE_EXPIRED' in text for text in self.app.events))
 
+    def test_release_hold_button_requires_idle_axes_and_confirmed_zero(self):
+        from unittest.mock import patch
+        c=self.p.parallel
+        c.receive(status(mix=1,uack=1,jh=1),0)
+        c.sample(set(),False,0);c.sample({0},False,.01)
+        c.receive(status(1,1,mix=1,vd=1,uack=1,jh=1),.02);c.tick(.03)
+        c.sample(set(),False,.04)
+        c.receive(status(1,1,1,mix=1,vd=1,uack=1,jh=2),.05);c.tick(.08)
+        self.assertFalse(self.p.can_release_hold(.09))
+        c.receive(status(1,1,2,mix=1,vd=1,uack=1,jh=2,vm='02'),.09)
+        self.assertFalse(self.p.can_release_hold(.10))
+        c.receive(status(1,1,2,mix=1,vd=1,uack=1,jh=2),.11)
+        self.assertTrue(self.p.can_release_hold(.12))
+        with patch('mechanism_panel.time.monotonic',return_value=.12):self.p.release_hold()
+        self.assertFalse(c.busy())
+        self.assertEqual(self.app.bridge.writes[-1],'US\r')
+        self.assertNotIn('UX\r',self.app.bridge.writes)
+
+    def test_keyboard_j_hold_lease(self):
+        c=self.p.parallel
+        c.receive(status(mix=1,uack=1,jh=1,ymax=5000),0)
+        c.sample(set(),False,0)
+        c.sample({0},False,.01)
+        self.assertEqual(self.app.bridge.writes[-1],'UBH\r')
+        def receive(seq,t):
+            c.receive(status(1,1,seq,busy=1,vm='00',mix=1,vd=1,uack=1,jh=2,ymax=5000),t)
+        receive(0,.02);c.tick(.03)
+        c.sample(set(),False,.04)
+        for i in range(1,31):
+            t=.03+i*.05
+            receive(i,t);c.tick(t)
+            self.assertTrue(c.busy())
+            self.assertTrue(self.app.bridge.writes[-1].endswith('+0000+0000+0000\r'))
+        c.sample({0,1},True,1.54)
+        receive(31,1.58);c.tick(1.58)
+        self.assertTrue(self.app.bridge.writes[-1].endswith('-0DAC-0096+0000\r'))
+        c.sample(set(),False,1.60,False)
+        self.assertFalse(c.busy())
+        self.assertEqual(self.app.bridge.writes[-1],'US\r')
+
+    def test_first_wheel_fault_shows_frozen_speed_and_age(self):
+        from unittest.mock import patch
+        self.app.bridge.mechanism_status=(1,status(fault=1))
+        with patch('mechanism_panel.time.monotonic',return_value=1):self.p.tick()
+        self.app.bridge.mechanism_fault=(1.01,'UF,source=APP,reason=CHASSIS_FEEDBACK,axis=255,at=123,why=STALE,wheel=3,rpm=12,age=301')
+        with patch('mechanism_panel.time.monotonic',return_value=1.02):self.p.tick()
+        for value in ('ID3','12 RPM','301 ms'):self.assertIn(value,self.p.fault_text)
+
     def test_driver_speed_fault_shows_detail_without_hiding_primary_reason(self):
         from unittest.mock import patch
         self.app.bridge.mechanism_status=(1,status(fault=1))
@@ -425,6 +473,44 @@ class PanelKeyboardTest(unittest.TestCase):
         with patch('mechanism_panel.time.monotonic',return_value=1.6):self.p.tick()
         self.assertEqual(self.app.bridge.writes.count('UF?\r'),2)
         self.assertFalse(any('UR' in text for text in self.app.bridge.writes))
+
+    def test_mixed_drive_and_axes(self):
+        self.app.armed=True
+        self.p.parallel.receive(status(mix=1,uack=1,ymax=5000),0)
+        self.p.check_keyboard(0)
+        self.down={ord('J'),ord('K'),ord('L')};self.p.check_keyboard(.01)
+        self.assertEqual(self.app.events,[])
+        self.assertEqual(self.app.bridge.writes,['UBD\r'])
+        self.p.parallel.receive(status(1,1,mix=1,vd=1,uack=1,ymax=5000),.02)
+        self.p.parallel.tick(.03)
+        self.assertTrue(self.app.bridge.writes[-1].endswith('+0DAC+0096+0096\r'))
+        self.p.parallel.receive(status(1,1,1,mix=1,vd=1,uack=1,ymax=5000),.04)
+        self.down={ord('K')};self.p.check_keyboard(.06);self.p.parallel.tick(.08)
+        self.assertTrue(self.app.bridge.writes[-1].endswith('+0000+0096+0000\r'))
+        self.p.parallel.receive(status(1,1,2,mix=1,vd=0,uack=1,ymax=5000),.09)
+        self.assertEqual(self.app.bridge.writes[-1],'US\r')
+        self.assertFalse(self.p.parallel.busy())
+
+    def test_mixed_idle_closes_only_after_zero_and_standstill(self):
+        c=self.p.parallel
+        c.receive(status(mix=1,uack=1),0)
+        c.sample(set(),False,0);c.sample({1},False,.01)
+        c.receive(status(1,1,vd=1,mix=1,uack=1),.02);c.tick(.03)
+        c.sample(set(),False,.04)
+        c.receive(status(1,1,1,busy=0,vd=1,mix=1,uack=1),.05)
+        self.assertTrue(c.busy())
+        c.tick(.08)
+        c.receive(status(1,1,2,busy=1,vm='02',vd=1,mix=1,uack=1),.09)
+        self.assertTrue(c.busy())
+        c.receive(status(1,1,2,busy=0,vd=1,mix=1,uack=1),.10)
+        self.assertFalse(c.busy())
+        self.assertEqual(self.app.bridge.writes[-1],'US\r')
+
+    def test_single_wheel_never_mixes(self):
+        self.app.test_wheel=('LF',1)
+        self.p.parallel.receive(status(mix=1,uack=1),0)
+        self.p.check_keyboard(0);self.down={ord('K')};self.p.check_keyboard(.01)
+        self.assertEqual(self.app.bridge.writes,[])
 
     def test_keyboard_start_orders_chassis_stop_before_ub(self):
         self.p.check_keyboard(0)

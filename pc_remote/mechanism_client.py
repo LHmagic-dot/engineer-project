@@ -14,6 +14,13 @@ def parse_status(line):
         result['yprobe']=int(raw.get('yprobe','0'),10)
         result['ymax']=int(raw.get('ymax','1000'),10)
         result['uack']=int(raw.get('uack','0'),10)
+        for name in ('mix','vd'):
+            result[name]=int(raw.get(name,'0'),10)
+            if result[name] not in (0,1):return None
+        result['jh']=int(raw.get('jh','0'))
+        if result['jh'] not in (0,1,2) or (result['jh'] and not result['mix']):return None
+        if result['mix'] and result['uack']!=1:return None
+        if result['vd'] and (not result['mix'] or raw.get('va')!='1'):return None
         if result['uack'] not in (0,1):return None
         if result['ymax'] not in (1000,5000):return None
         if not 0<=result['yprobe']<=300:return None

@@ -80,7 +80,9 @@ class SlcanBridge:
         overflow = False
         while self._running:
             try:
-                chunk = self.ser.read(256)
+                # Wait for one byte when idle. Never hold a short lease ACK for
+                # the entire serial timeout while waiting to fill a 256-byte block.
+                chunk = self.ser.read(max(1,min(256,getattr(self.ser,'in_waiting',0))))
             except (serial.SerialException, OSError):
                 self._record('lifecycle', {'event':'serial_read_failed'})
                 self._running = False
@@ -109,7 +111,7 @@ class SlcanBridge:
         if line == 'W,TIMEOUT':
             self.wheel_timeout = True
             return
-        if line.startswith(('L2 ', 'L ')) and not line.startswith('L RESET'):
+        if line.startswith(('L2 ', 'L ')) and not line.startswith('L RESET') and line != 'L DISABLED_OPS_NOT_INSTALLED':
             if not self.telemetry.accept(line):
                 self.errors += 1
             return
@@ -177,7 +179,7 @@ class SlcanBridge:
         # Prior connection's timeout is cleared only by the C/S6/O handshake.
         self.wheel_timeout = False
         try:
-            self.sensor_supported = self._command('L?', 'LNAV1', timeout=0.3) == 'LNAV1'
+            self.sensor_supported = self._command('L?', ('LNAV1','L DISABLED_OPS_NOT_INSTALLED'), timeout=0.3) == 'LNAV1'
         except BridgeError:
             self.sensor_supported = False  # Older bridge firmware remains usable.
 
@@ -245,15 +247,34 @@ class MotorState:
         self.addr = addr
         self.target_rpm = 0
         self.zero_resends = 0
+        self.finish_after = None
+        self.zero_pair = (None, None)
         self.rpm = None
         self.position = None        # accumulated counts, signed
         self.status_h = None        # 0x3C byte 1: encoder/calibration/protection flags
         self.status_m = None        # 0x3C byte 2: enable/in-position/stall flags
+        # Single serial reader publishes immutable samples for GUI fault snapshots.
+        self.recent_speed = ()
         self.speed_at = None        # monotonic time of the last validated 0x35
         self.position_at = None     # monotonic time of the last validated 0x36
         self.status_at = None       # monotonic time of the last validated 0x3C
         self.last_ack = None        # (command, status byte)
         self.last_seen = 0.0
+
+    def finish_coast(self, now):
+        # Only a stopped wheel can finish a commanded ramp. Never use a cached
+        # pre-release zero or count the same 0x35 sample twice.
+        if self.finish_after is None or self.target_rpm or self.zero_resends:
+            return False
+        if now-self.finish_after >= 2.1:
+            self.finish_after = None
+            return False
+        first, last = self.zero_pair
+        if (first is None or first <= self.finish_after or
+                not 0.05 <= last-first < 0.18 or not 0 <= now-last < 0.15):
+            return False
+        self.finish_after = None
+        return True
 
     @property
     def online(self):
@@ -306,6 +327,8 @@ class MotorController:
     def set_target(self, addr, rpm):
         with self._lock:
             m = self.motors[addr]
+            if rpm != m.target_rpm:
+                m.finish_after = None
             if rpm == 0 and m.target_rpm != 0:
                 m.zero_resends = 3
             m.target_rpm = int(rpm)
@@ -323,6 +346,7 @@ class MotorController:
                 rpm = int(rpm)
                 if rpm == m.target_rpm:
                     continue
+                m.finish_after = None
                 if rpm == 0:
                     m.zero_resends = 3
                 m.target_rpm = rpm
@@ -344,6 +368,7 @@ class MotorController:
         with self._lock:
             self.motors[addr].target_rpm = 0
             self.motors[addr].zero_resends = 0
+            self.motors[addr].finish_after = None
         self.bridge.send(addr << 8, FRAME_STOP)
 
     def stop_all(self):
@@ -358,6 +383,7 @@ class MotorController:
             for m in self.motors.values():
                 m.target_rpm = 0
                 m.zero_resends = 0
+                m.finish_after = None
             for a in self.motors:
                 try:
                     self.bridge.send(a << 8, FRAME_STOP)
@@ -415,7 +441,10 @@ class MotorController:
         if code == READ_SPEED and len(data) == 5 and checksum_ok and data[1] in (0, 1):
             v = (data[2] << 8) | data[3]
             m.rpm = -v if data[1] else v
-            m.speed_at = time.monotonic()
+            stamp = time.monotonic()
+            m.zero_pair = (m.zero_pair[1],stamp) if not v else (None,None)
+            m.speed_at = stamp
+            m.recent_speed = (*m.recent_speed[-23:], (stamp, m.target_rpm, m.rpm))
         elif code == READ_POSITION and len(data) == 7 and checksum_ok and data[1] in (0, 1):
             p = int.from_bytes(data[2:6], "big")
             m.position = -p if data[1] else p
@@ -427,11 +456,31 @@ class MotorController:
             # 三字节回显是命令 ACK，只说明命令到了电机，不能证明电机还在回数据。
             if len(data) == 3 and data[2] == CHECK:
                 m.last_ack = (code, data[1])
+                if code == FRAME_STOP[0] and data[1] == 0x02:
+                    m.recent_speed = (*m.recent_speed[-23:], (time.monotonic(), m.target_rpm, 'FE'))
                 if data[1] != 0x02:
                     why = {0xE2: "条件不满足", 0xEE: "命令错误"}.get(data[1], f"0x{data[1]:02X}")
                     self.log(f"ID{m.addr} 拒绝命令 0x{code:02X}：{why}")
             return
         m.last_seen = time.time()
+
+    def _speed_plan(self, now):
+        # Called under the same lock as immediate targets and all sends.
+        # Once the normal F6 ramp has actually stopped, close out speed mode
+        # with one FE per wheel to limit the observed post-stop encoder creep.
+        plan = []
+        stopped_request = not any(m.target_rpm for m in self.motors.values())
+        for m in self.motors.values():
+            if m.target_rpm:
+                plan.append((m.addr, frame_speed(m.target_rpm, self.acc)))
+            elif m.zero_resends > 0:
+                m.zero_resends -= 1
+                plan.append((m.addr, frame_speed(0, self.acc)))
+                if not m.zero_resends:
+                    m.finish_after = now
+            elif stopped_request and m.finish_coast(now):
+                plan.append((m.addr, FRAME_STOP))
+        return plan
 
     def _loop(self):
         cycle = 0
@@ -452,19 +501,20 @@ class MotorController:
                         tripped = True
                     elif t0 - self._last_feed <= (self._deadman_timeout or 0):
                         tripped = False
-                    plan = []
-                    for m in self.motors.values():
-                        if m.target_rpm != 0:
-                            plan.append((m.addr, frame_speed(m.target_rpm, self.acc)))
-                        elif m.zero_resends > 0:
-                            m.zero_resends -= 1
-                            plan.append((m.addr, frame_speed(0, self.acc)))
+                    plan = self._speed_plan(t0)
                     # Sent while holding the lock so set_targets() can't interleave.
                     for addr, frame in plan:
                         self.bridge.send(addr << 8, frame)
-                code = READ_STATUS if cycle % 10 == 0 else (READ_SPEED if cycle % 2 else READ_POSITION)
-                for addr in self.motors:
-                    self.bridge.send(addr << 8, frame_read(code))
+                # Four speed proofs every 100 ms, leaving room for a lost reply
+                # inside the MCU's unchanged 300 ms feedback deadline.
+                codes = [READ_SPEED]
+                if cycle % 2 == 0:
+                    codes.append(READ_POSITION)
+                if cycle % 10 == 0:
+                    codes.append(READ_STATUS)
+                for code in codes:
+                    for addr in self.motors:
+                        self.bridge.send(addr << 8, frame_read(code))
                 if not plan:
                     self.bridge.keepalive()
                 if cycle % 2 == 0:

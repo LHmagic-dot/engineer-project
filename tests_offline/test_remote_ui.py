@@ -38,6 +38,7 @@ try:
     window=app.mechanisms.window
     window.geometry('+40+40');window.lift();window.update();time.sleep(.15)
     assert len(app.mechanisms.buttons)==6
+    assert app.mechanisms.release_button.instate(["disabled"])
     assert all(b.instate(['disabled']) for pair in app.mechanisms.buttons for b in pair)
     assert window.winfo_reqwidth()<=900 and window.winfo_reqheight()<=600
     for pair in app.mechanisms.buttons:
@@ -51,7 +52,7 @@ try:
         def _write(self,text):self.writes.append(text)
     fake=FakeBridge();app.bridge=fake
     app.mechanisms.tick()
-    assert app.mechanisms.parallel.axis_efforts==(5000,150,150)
+    assert app.mechanisms.parallel.axis_efforts==(3500,150,150)
     assert all(not b.instate(['disabled']) for pair in app.mechanisms.buttons[:3] for b in pair)
     assert all(b.instate(['disabled']) for pair in app.mechanisms.buttons[3:] for b in pair)
     assert not any(x.startswith(('UJ','UE','UA')) for x in fake.writes)
@@ -71,6 +72,44 @@ try:
     fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1].replace('fault=1','fault=0'))
     panel.tick()
     assert all(not b.instate(['disabled']) for pair in panel.buttons[:3] for b in pair)
+    # Snapshot control is read-only and unavailable during driving.
+    app.armed=True
+    before=len(fake.writes)
+    panel.read_position()
+    assert len(fake.writes)==before
+    app.armed=False
+    # Both operator windows share control with a negotiated firmware only.
+    fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1]+',mix=1,uack=1')
+    panel.tick()
+    from unittest.mock import patch
+    panel.foreground=lambda w: w is root
+    with patch.object(panel.window,'focus_displayof',return_value=root):
+        assert panel.keyboard_eligible()
+    panel.foreground=lambda w: w is panel.window
+    with patch.object(panel.window,'focus_displayof',return_value=panel.window):
+        assert panel.drive_focus() and app.keys.focused()
+    from types import SimpleNamespace
+    # Start the simulated 400 ms read with a fresh status. Window creation
+    # and focus tests can consume the unused 100 ms of the status lifetime.
+    fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1])
+    panel.tick()
+    now=time.monotonic()
+    app.ctrl=SimpleNamespace(motors={i:SimpleNamespace(rpm=0,speed_at=now) for i in range(4)})
+    before=len(fake.writes)
+    panel.read_position()
+    stamp=panel.position_request[1]
+    line='UT,pf=0,cf=0,yf=0,sv=03,pv=03,ys=9,yv=1,stop=00,s0=0,s1=0,yvel=1,yp=125,pm0=370,pn0=0,pm1=40,pn1=1,st0=200,st1=210,pt0=212,pt1=230,yrx=195'
+    fake.mechanism_diagnostics=(stamp+.08,line)
+    for m in app.ctrl.motors.values():m.speed_at=stamp+.3
+    panel.poll_position(stamp+.33)
+    fake.mechanism_diagnostics=(stamp+.39,line.replace('=2','=4').replace('=195','=395'))
+    panel.poll_position(stamp+.40)
+    assert '+370' in panel.position_text.get() and '-40' in panel.position_text.get()
+    assert fake.writes[before:]==['UT\r','UT\r']
+    app.ctrl=None
+    panel.foreground=lambda w:False
+    fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1].split(',mix=')[0])
+    panel.tick()
     # A held yaw control must stay enabled while firmware reports busy.
     panel=app.mechanisms;held=panel.buttons[0][1]
     saved_hold=panel.check_hold;saved_keyboard=panel.check_keyboard
