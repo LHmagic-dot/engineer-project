@@ -49,6 +49,10 @@ class DriveConfig:
     reverse: dict = field(default_factory=lambda: {"LF": False, "RF": True,
                                                    "LR": False, "RR": True})
 
+    strafe_rpm: int = 40          # 横移分量上限，仍受档位和单轮上限约束
+    strafe_a_pct: int = 0        # 单按 A 时附加前进量，占横移量的百分比
+    strafe_d_pct: int = 0        # 单按 D 同理，正值向车头，负值向车尾
+
     @classmethod
     def load(cls, path):
         cfg = cls()
@@ -57,7 +61,8 @@ class DriveConfig:
                 data = json.load(f)
         except (OSError, ValueError):
             return cfg
-        for key in ("gears", "max_rpm", "rot_ratio", "acc", "strafe_swap"):
+        for key in ("gears", "max_rpm", "rot_ratio", "acc", "strafe_swap",
+                    "strafe_rpm", "strafe_a_pct", "strafe_d_pct"):
             if key in data:
                 setattr(cfg, key, data[key])
         if isinstance(data.get("reverse"), dict):
@@ -81,6 +86,11 @@ class DriveConfig:
         self.rot_ratio = max(0.1, min(1.0, float(self.rot_ratio)))
         self.acc = max(1, min(255, int(self.acc)))
         self.strafe_swap = bool(self.strafe_swap)
+        for key, low, high, default in (('strafe_rpm', 5, 120, 40),
+                                        ('strafe_a_pct', -12, 12, 0),
+                                        ('strafe_d_pct', -12, 12, 0)):
+            value = getattr(self, key)
+            setattr(self, key, value if type(value) is int and low <= value <= high else default)
 
     def save(self, path):
         self.clamp()
@@ -107,9 +117,13 @@ def wheel_speeds(vx, vy, wz, speed, cfg):
 
     先按公式算出各轮比例：峰值超过 1 时（斜着走、边走边转）最大的一个缩放到 speed，
     其余等比例缩小，这样方向不变形，任何一个轮子都不超过 speed；
-    峰值不超过 1 时（前进/后退、平移、原地旋转）各轮直接乘以 speed，
-    保留 rot_ratio 等比例关系，不会把纯旋转放大到满速。
+    横移分量还受独立上限约束，斜行和转弯等比缩放。纯 A/D 支持独立前后微调。
+    纯旋转保持 rot_ratio，不放大到满速。
     """
+    pure_lateral = vy and not vx and not wz
+    if pure_lateral:
+        trim = cfg.strafe_a_pct if vy > 0 else cfg.strafe_d_pct
+        vx = abs(vy) * trim / 100.0
     if cfg.strafe_swap:
         vy = -vy
     w = cfg.rot_ratio * wz
@@ -123,9 +137,13 @@ def wheel_speeds(vx, vy, wz, speed, cfg):
     if peak < 1e-9:
         return {k: 0 for k in WHEELS}
     speed = min(speed, cfg.max_rpm)
-    if peak > 1:
-        return {k: int(round(v / peak * speed)) for k, v in raw.items()}
-    return {k: int(round(v * speed)) for k, v in raw.items()}
+    # 留出微调余量，只降低较慢一对轮子的请求，不提高另一对。
+    if pure_lateral:
+        speed = min(speed, cfg.strafe_rpm)
+    scale = speed / max(1.0, peak)
+    if vy:
+        scale = min(scale, cfg.strafe_rpm / abs(vy))
+    return {k: int(round(v * scale)) for k, v in raw.items()}
 
 
 def motor_targets(speeds, cfg):
@@ -193,6 +211,13 @@ class WheelTrajectory:
             raise ValueError("now must be finite")
         self._clear()
         self._now = now
+
+    def resume_from(self, speeds, targets, now):
+        """从实际已发送的速度继续整形，避免切换时跳到未受限的内部轨迹。"""
+        self.reset(now)
+        for w in self.wheels:
+            self._x1[w] = self._x2[w] = self._x3[w] = float(speeds[w])
+            self._target[w] = float(targets[w])
 
     def update(self, targets, now):
         """推进到 now 并返回四轮整形后的整数 RPM。"""

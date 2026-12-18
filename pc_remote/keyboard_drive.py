@@ -106,6 +106,9 @@ class App:
         self.root = root
         self.cfg = drive.DriveConfig.load(CONFIG_PATH)
         self.planner = drive.WheelTrajectory()
+        self._start_pending = True
+        self._strafe_start = None
+        self._last_motion = -float('inf')
         self.tick_ms = TICK_MS
         self.bridge = None
         self.ctrl = None
@@ -208,10 +211,22 @@ class App:
         if image_path.is_file():
             self.model_image = tk.PhotoImage(file=str(image_path))
             ttk.Label(model, image=self.model_image).pack()
-        ttk.Label(model, text='当前：人工遥控', font=(FONT, 11)).pack(anchor='w', pady=(18, 6))
-        ttk.Label(model, text='OPS：未安装').pack(anchor='w', pady=4)
-        ttk.Label(model, text='自动任务：未启用').pack(anchor='w', pady=4)
-        ttk.Label(model, text='CAN2 1M：三个轴人工点动').pack(anchor='w', pady=4)
+        lateral = ttk.LabelFrame(model, text=' 横移设置 · RPM / 微调百分比 ', padding=6)
+        lateral.pack(fill='x', pady=(8, 0))
+        self.var_strafe = tk.IntVar(value=self.cfg.strafe_rpm)
+        self.var_trim_a = tk.IntVar(value=self.cfg.strafe_a_pct)
+        self.var_trim_d = tk.IntVar(value=self.cfg.strafe_d_pct)
+        for row, (label, var, lo, hi, step) in enumerate((
+                ('横移上限', self.var_strafe, 5, 120, 5),
+                ('A 左移微调 %', self.var_trim_a, -12, 12, 1),
+                ('D 右移微调 %', self.var_trim_d, -12, 12, 1))):
+            ttk.Label(lateral, text=label).grid(row=row, column=0, sticky='w')
+            ttk.Spinbox(lateral, textvariable=var, from_=lo, to=hi, increment=step,
+                        width=6).grid(row=row, column=1, padx=6, pady=1)
+            var.trace_add('write', self._on_lateral)
+        ttk.Label(lateral, text='偏前调负，偏后调正，0 为关闭').grid(
+            row=3, column=0, columnspan=2, sticky='w', pady=(4, 0))
+        ttk.Label(model, text='人工遥控 · OPS 未安装 · 自动任务关闭').pack(anchor='w', pady=3)
 
     def _build_bottom(self):
         bottom = ttk.Frame(self.root, padding=(8, 0, 8, 8))
@@ -353,6 +368,23 @@ class App:
         self.txt.see('end')
         self.txt.configure(state='disabled')
 
+    def _on_lateral(self, *_):
+        try:
+            limit, a, d = (int(self.root.getvar(str(v))) for v in
+                           (self.var_strafe, self.var_trim_a, self.var_trim_d))
+        except (tk.TclError, TypeError, ValueError, OverflowError):
+            return False
+        if not (5 <= limit <= 120 and -12 <= a <= 12 and -12 <= d <= 12):
+            return False
+        self.cfg.strafe_rpm, self.cfg.strafe_a_pct, self.cfg.strafe_d_pct = limit, a, d
+        return True
+
+    def _lateral_ready(self):
+        if self._on_lateral():
+            return True
+        self.log('横移设置无效，请输入 5～120 RPM 的上限和 −12～12 的整数微调值。')
+        return False
+
     def _on_setting(self, *_):
         if not self._ready:
             return
@@ -380,6 +412,8 @@ class App:
             self.ctrl.acc = self.cfg.acc
 
     def save_config(self):
+        if not self._lateral_ready():
+            return
         self._on_setting()
         try:
             self.cfg.save(CONFIG_PATH)
@@ -468,6 +502,8 @@ class App:
     def _reset_planner(self, now=None):
         """Drop all shaping state so a lock/unlock gap never resumes old motion."""
         self.planner.reset(time.monotonic() if now is None else now)
+        self._start_pending = True
+        self._strafe_start = None
 
     def _enforce_drive_feedback(self, now):
         """Lock and FE-stop if any wheel's own fresh feedback is missing."""
@@ -484,6 +520,8 @@ class App:
         return self.cfg.gears[i]
 
     def _drive_input_ready(self):
+        if not self._lateral_ready():
+            return
         if not self.keys.focused() or typing_focus(self.root) or self.keys.actions():
             self.log('请回到驾驶窗口，退出参数输入并松开全部方向键后重试。')
             return False
@@ -629,6 +667,51 @@ class App:
         finally:
             self.root.after(self.tick_ms, self.tick)
 
+    def _strafe_from_rest(self, requested, shaped, now):
+        """Short launch profile measured on this wheel map with acceleration 10."""
+        if self._start_pending:
+            self._start_pending = False
+            if (self.active not in ({'left'}, {'right'}) or self.cfg.acc != 10
+                    or self.cfg.strafe_swap or self.cfg.reverse != drive.DriveConfig().reverse
+                    or not 40 <= abs(requested['LF']) <= 80
+                    or len({abs(v) for v in requested.values()}) != 1
+                    or len(self.ctrl.motors) != 4):
+                return shaped
+            # Never reuse a zero observed before the last commanded motion.
+            for m in self.ctrl.motors.values():
+                first, last = m.zero_pair
+                if (m.rpm != 0 or m.target_rpm or m.zero_resends or m.finish_after is not None
+                        or first is None or last is None or first <= self._last_motion
+                        or not .05 <= last-first < .18 or not 0 <= now-last < .15):
+                    return shaped
+            self._strafe_start = (now, requested.copy(), self.active.copy())
+        if self._strafe_start is None:
+            return shaped
+        start, initial, keys = self._strafe_start
+        age = now-start
+        if self.active != keys or requested != initial or self.cfg.acc != 10:
+            self._strafe_start = None
+            self.planner.resume_from(self.speeds, requested, now)
+            return self.speeds.copy()
+        if age < .07 or not all(shaped.values()):
+            return dict.fromkeys(drive.WHEELS, 0)
+        # F6 at acc=10 lagged far behind the unbounded target during short
+        # strafes. Match the measured ramp, retaining the selected cruise speed.
+        peak = max(map(abs, shaped.values()))
+        if peak >= 12:
+            limit = 12 + round(54 * max(0.0, age - .20))
+            if limit >= abs(initial['LF']):
+                self._strafe_start = None
+                return shaped
+            return {w: max(-limit, min(limit, rpm)) for w, rpm in shaped.items()}
+        # All four start together. On D, ID3 consistently moves before ID2.
+        # Keep ID3 engaged at a lower initial target until the other wheels catch up.
+        launch = {w: 12 if v > 0 else -12 for w, v in requested.items()}
+        # At higher requests a second reduced tick increased net runout.
+        if 'right' in keys and age < (.15 if requested['LF'] == 40 else .11):
+            launch['RF'] = -4
+        return launch
+
     def _drive(self):
         now = time.monotonic()
         zero = {w: 0 for w in drive.WHEELS}
@@ -658,7 +741,8 @@ class App:
                 self.speeds = zero
             else:
                 try:
-                    self.speeds = self.planner.update(requested, now)
+                    planned = self.planner.update(requested, now)
+                    self.speeds = self._strafe_from_rest(requested, planned, now)
                 except ValueError as exc:
                     self.requested_speeds = zero
                     self.speeds = zero
@@ -670,6 +754,8 @@ class App:
             self.speeds = zero
         if not self.ctrl:
             return
+        if any(self.speeds.values()):
+            self._last_motion = now
         self._send(self.speeds)
 
     def _send(self, speeds):
@@ -725,7 +811,7 @@ class App:
             c.create_rectangle(x0, y0, x0 + 34, y0 + 34, fill='#ffd54f' if on else '#37474f', outline='#90a4ae')
             c.create_text(x0 + 17, y0 + 17, text=label, fill='#212121' if on else '#cfd8dc', font=('Consolas', 13, 'bold'))
         c.create_text(440, 352, anchor='e', text=f'{self.gear + 1} 档  {self._gear_rpm(self.gear)} RPM', fill='#e0e0e0', font=(FONT, 14, 'bold'))
-        c.create_text(440, 384, anchor='e', text='1 / 2 / 3 换挡', fill='#9e9e9e', font=(FONT, 10))
+        c.create_text(440, 384, anchor='e', text=f'横移 ≤ {min(self.cfg.strafe_rpm, self._gear_rpm(self.gear))} RPM', fill='#9e9e9e', font=(FONT, 10))
 
     def _draw_wheel(self, wheel, x, y, side):
         c = self.canvas

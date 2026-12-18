@@ -205,6 +205,145 @@ def test_strafe_swap_mirrors_left_right():
     assert speeds_for({"left"}, strafe_swap=True) == speeds_for({"right"})
 
 
+def test_lateral_component_limit_with_and_without_trim():
+    options=dict(strafe_rpm=40,strafe_a_pct=-5,strafe_d_pct=10)
+    assert speeds_for({'left'},120,**options)==dict(LF=-40,RF=36,LR=36,RR=-40)
+    assert speeds_for({'right'},80,**options)==dict(LF=40,RF=-33,LR=-33,RR=40)
+    assert speeds_for({'left'},120,strafe_swap=True,**options)==dict(LF=36,RF=-40,LR=-40,RR=36)
+    assert speeds_for({'right'},10,strafe_rpm=40)==dict(LF=10,RF=-10,LR=-10,RR=10)
+    assert speeds_for({'left'},120,max_rpm=18,strafe_rpm=40)==dict(LF=-18,RF=18,LR=18,RR=-18)
+    assert speeds_for({'forward','left'},120,**options)==dict(LF=0,RF=80,LR=80,RR=0)
+    for actions in ({'forward'},{'back'},{'cw'},{'ccw'},{'left','right'},{'left','right','forward'}):
+        assert speeds_for(actions,120,**options)==speeds_for(actions,120)
+    for key in ('left','right'):
+        for extra in (set(),{'forward'},{'cw'},{'back','ccw'}):
+            s=speeds_for({key}|extra,120,**options)
+            assert abs(-s['LF']+s['RF']+s['LR']-s['RR'])<=4*40+2
+            assert max(map(abs,s.values()))<=120
+
+
+def test_gui_strafe_start_only_from_confirmed_rest():
+    for action, cap, moving, expected in (
+            ('right',80,False,[12,-4,-12,12]),
+            ('left',40,False,[-12,12,12,-12]),
+            ('right',80,True,[2,-2,-2,2]),
+            ('right',20,False,[1,-1,-1,1])):
+        clock=FakeClock(412)
+        with gui_app(clock) as app:
+            br,ctrl=make_ctrl()
+            app.bridge,app.ctrl=br,ctrl
+            app.var_strafe.set(cap)
+            app.set_gear(2)
+            feed_healthy(ctrl)
+            clock.advance(.10)
+            feed_healthy(ctrl)
+            if moving:feed_speed(ctrl,2,3)
+            app.toggle_arm()
+            app.active={action}
+            app._drive()
+            assert app.speeds==ZERO
+            clock.advance(.08)
+            app._drive()
+            assert [app.speeds[w] for w in drive.WHEELS]==expected
+            clock.advance(.04)
+            app.active=set()
+            app._drive()
+            assert not any(app.sent.values()) and app.speeds==ZERO
+            # No launch on an immediate reversal before fresh zero feedback.
+            app.active={'left'}
+            app._drive()
+            clock.advance(.08)
+            app._drive()
+            assert max(map(abs,app.speeds.values()))<5
+
+
+def test_gui_strafe_handoff_and_cancellation():
+    clock=FakeClock(415)
+    with gui_app(clock) as app:
+        br,ctrl=make_ctrl()
+        app.bridge,app.ctrl=br,ctrl
+        app.set_gear(2)
+        app.var_strafe.set(80)
+        feed_healthy(ctrl)
+        clock.advance(.1)
+        feed_healthy(ctrl)
+        app.toggle_arm()
+        app.active={'right'}
+        seq=[]
+        for i in range(9):
+            app._drive()
+            seq.append(app.speeds.copy())
+            clock.advance(.04)
+        assert [x['LF'] for x in seq]==[0,0,12,12,12,12,14,16,18]
+        assert [x['RF'] for x in seq]==[0,0,-4,-12,-12,-12,-14,-16,-18]
+        app.active={'left'}
+        app._drive()
+        assert app.speeds==seq[-1]
+        clock.advance(.04)
+        app._drive()
+        assert 0<app.speeds['LF']<=seq[-1]['LF']
+        app.emergency_stop()
+        assert not app.armed and app.speeds==ZERO
+
+
+def test_gui_strafe_reaches_full_speed_then_releases():
+    clock=FakeClock(408)
+    with gui_app(clock) as app:
+        br,ctrl=make_ctrl()
+        app.bridge,app.ctrl=br,ctrl
+        app.set_gear(2)
+        app.var_strafe.set(80)
+        feed_healthy(ctrl)
+        clock.advance(.10)
+        feed_healthy(ctrl)
+        app.toggle_arm()
+        app.active={'left'}
+        history=[]
+        for i in range(46):
+            if i:feed_healthy(ctrl)
+            app._drive()
+            history.append(app.speeds['RF'])
+            clock.advance(.04)
+        assert history[-1]==80 and max(history)==80
+        assert all(0<=b-a<=3 for a,b in zip(history[2:],history[3:]))
+        app.active.clear()
+        app._drive()
+        assert app.speeds==ZERO and not any(app.sent.values())
+
+
+def test_gui_lateral_settings_and_release():
+    clock=FakeClock(402)
+    with gui_app(clock) as app:
+        br,ctrl=make_ctrl()
+        app.bridge,app.ctrl=br,ctrl
+        feed_healthy(ctrl)
+        app.var_strafe.set(0)
+        app.toggle_arm()
+        assert not app.armed
+        app.var_strafe.set(20)
+        app.var_trim_a.set(-5)
+        app.var_trim_d.set(10)
+        app.toggle_arm()
+        assert app.armed
+        app.active={'left'}
+        for _ in range(45):
+            clock.advance(.04)
+            feed_healthy(ctrl)
+            app._drive()
+        assert app.sent=={1:18,2:-20,3:-18,4:20}
+        app.active=set()
+        clock.advance(.04)
+        app._drive()
+        assert not any(app.sent.values()) and app.speeds==ZERO
+        app.active={'right'}
+        clock.advance(.04)
+        app._drive()
+        assert app.speeds==ZERO and app.requested_speeds==dict(LF=20,RF=-16,LR=-16,RR=20)
+        app.active=set()
+        app.toggle_arm()
+        assert not app.armed
+
+
 def test_rotate_in_place():
     assert speeds_for({"ccw"}) == {"LF": -24, "RF": 24, "LR": -24, "RR": 24}
     assert speeds_for({"cw"}) == {"LF": 24, "RF": -24, "LR": 24, "RR": -24}
@@ -251,9 +390,11 @@ def test_config_roundtrip_and_bad_file():
     try:
         path = os.path.join(d, "cfg.json")
         cfg = drive.DriveConfig(gears=[10, 30, 70], strafe_swap=True)
+        cfg.strafe_rpm,cfg.strafe_a_pct,cfg.strafe_d_pct=35,-5,8
         cfg.reverse["LF"] = True
         cfg.save(path)
         back = drive.DriveConfig.load(path)
+        assert (back.strafe_rpm,back.strafe_a_pct,back.strafe_d_pct)==(35,-5,8)
         assert back.gears == [10, 30, 70] and back.strafe_swap and back.reverse["LF"]
         with open(path, "w", encoding="utf-8") as f:
             f.write('{"max_rpm": "abc"}')
@@ -703,6 +844,7 @@ def test_gui_drives_motors():
             assert app.requested_speeds == ZERO and app.speeds == ZERO
             assert dict(br.speed_frames()) == {3: 0, 2: 0, 4: 0, 1: 0}
 
+            app.var_strafe.set(80)                 # 显式允许原有满档横移
             held.add("left")
             app.set_gear(2)                        # 3 档 80 RPM
             br.clear()
