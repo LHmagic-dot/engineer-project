@@ -75,6 +75,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/tjc6_wire.c
     Core/Src/tjc6_screen.c
     Core/Src/tjc6_ui.c
+    Core/Src/ops.c
+    Core/Src/ops_port.c
     Core/Src/nav_core.c
     Core/Src/nav_bus.c
     Core/Src/nav_io.c
@@ -144,7 +146,7 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra"
 )
 
-set_source_files_properties(Core/Src/competition_task.c Core/Src/nav_core.c Core/Src/nav_io.c Core/Src/nav_bus.c
+set_source_files_properties(Core/Src/ops.c Core/Src/ops_port.c Core/Src/competition_task.c Core/Src/nav_core.c Core/Src/nav_io.c Core/Src/nav_bus.c
     PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-fstack-usage")
 
 # Remove wrong libob.a library dependency when using cpp files

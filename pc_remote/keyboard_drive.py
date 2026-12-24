@@ -27,6 +27,8 @@ import serial
 import drive
 import x42s
 from sensor_view import ImuPanel, SensorWindow
+import ops_display
+import heading_assist
 from sensor_log import SessionRecorder, marker_payload, session_metadata
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'drive_config.json')
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -106,6 +108,8 @@ class App:
         self.root = root
         self.cfg = drive.DriveConfig.load(CONFIG_PATH)
         self.planner = drive.WheelTrajectory()
+        self.heading = heading_assist.HeadingAssist()
+        self.use_heading = tk.BooleanVar(root, value=False)
         self._start_pending = True
         self._strafe_start = None
         self._last_motion = -float('inf')
@@ -137,7 +141,7 @@ class App:
         from mechanism_panel import MechanismPanel
         self.mechanisms = MechanismPanel(self)
         self.keys.panel_focus = self.mechanisms.drive_focus
-        root.title('整车遥控 · 底盘 / 机械臂 / 物料转盘 · OPS 未安装')
+        root.title('整车遥控 · 底盘 / 机械臂 / 物料转盘 · OPS 航向补偿')
         self._ready = True
         root.bind_all('<space>', lambda e: self.emergency_stop())
         root.bind_all('<Escape>', lambda e: self.emergency_stop())
@@ -226,7 +230,10 @@ class App:
             var.trace_add('write', self._on_lateral)
         ttk.Label(lateral, text='偏前调负，偏后调正，0 为关闭').grid(
             row=3, column=0, columnspan=2, sticky='w', pady=(4, 0))
-        ttk.Label(model, text='人工遥控 · OPS 未安装 · 自动任务关闭').pack(anchor='w', pady=3)
+        self.heading_box = ttk.Checkbutton(
+            model, text='OPS 平移保向（锁定时选择）', variable=self.use_heading,
+            command=self._heading_changed, takefocus=False)
+        self.heading_box.pack(anchor='w', pady=3)
 
     def _build_bottom(self):
         bottom = ttk.Frame(self.root, padding=(8, 0, 8, 8))
@@ -259,7 +266,9 @@ class App:
         ttk.Label(marks, text='备注').pack(side='left', padx=(6, 2))
         ttk.Entry(marks, textvariable=self.var_note, width=22).pack(side='left')
         ttk.Button(marks, text='打点', width=7, takefocus=False, command=self.add_marker).pack(side='left', padx=5)
-        self.txt = tk.Text(bottom, height=4, state='disabled')
+        self.ops_label = ttk.Label(bottom,text='OPS    未连接',anchor='w')
+        self.ops_label.pack(fill='x',pady=(6,0))
+        self.txt = tk.Text(bottom, height=3, state='disabled')
         self.txt.pack(fill='x', pady=(8, 0))
 
     def toggle_recording(self):
@@ -331,6 +340,9 @@ class App:
         if self.recorder is None or not self.recorder.snapshot()['accepting']:
             return
         state = {'armed': self.armed, 'gear': self.gear + 1, 'actions': sorted(self.active), 'wheel_target_rpm': dict(self.speeds), 'motor_target_rpm': dict(self.sent), 'drive_config': asdict(self.cfg), 'test_wheel': self.test_wheel[0] if self.test_wheel else None, 'foreground': self.keys.focused(), 'typing': typing_focus(self.root)}
+        state['ops_assist'] = {'enabled': self.use_heading.get(), 'target_mdeg': self.heading.ref,
+                               'error_deg': self.heading.error, 'trim_rpm': self.heading.applied,
+                               'fallback': self.heading.reason}
         if state != self._recorded_state and self._record_event('control_state', state):
             self._recorded_state = state
 
@@ -439,6 +451,10 @@ class App:
         self.sent = {mid: 0 for mid in self.sent}
         self.btn_conn.configure(text='断开')
         self.lbl_conn.configure(text=f'已连接 {port}', foreground='green')
+        if self.bridge.ops_v2:
+            self.log('已识别 OP2。保向默认关闭，锁定时可选。X/Y 待标定，仅供观察。')
+        elif self.bridge.ops_supported:
+            self.log('当前主控仅支持 OP1 显示，平移保向不可用。')
         self.log(f'已连接 {port}，已请求电机 500 ms 超时保护。按 Enter 解锁后才能开车。')
         self.canvas.focus_set()
 
@@ -490,8 +506,23 @@ class App:
         self.ctrl.enable_all(True)
         self.log('已给四个电机发使能')
 
+    def _heading_changed(self):
+        self.heading.reset()
+        if self.use_heading.get() and (self.armed or self.test_wheel
+                or not getattr(self.bridge, 'ops_v2', False)):
+            self.use_heading.set(False)
+            self.log('平移保向需要连接支持 OP2 的四轮固件，在底盘锁定时选择。')
+        elif self.use_heading.get():
+            self.log('已选保向。等四轮零速更新后单按 WASD。航向异常时退回手动，松键停稳后方可重新保持。')
+        else:
+            self.log('保向关闭，按原四轮算法驾驶。')
+        self.canvas.focus_set()
+
     def _set_armed(self, on):
         self.armed = on
+        self.heading_box.configure(state='disabled' if on else 'normal')
+        if not on:
+            self.use_heading.set(False)
         self._reset_planner()
         self._record_event('operator_action', {'action': 'arm' if on else 'lock'})
         if on:
@@ -501,6 +532,7 @@ class App:
 
     def _reset_planner(self, now=None):
         """Drop all shaping state so a lock/unlock gap never resumes old motion."""
+        self.heading.reset()
         self.planner.reset(time.monotonic() if now is None else now)
         self._start_pending = True
         self._strafe_start = None
@@ -575,6 +607,14 @@ class App:
         if issue:
             self.log(f'无法解锁：{issue}。不会输出非零转速，请检查供电、CAN 和反馈。')
             return
+        if self.use_heading.get():
+            reading = heading_assist.feedback(self.bridge, time.monotonic())
+            if not heading_assist.calibrated(self.cfg):
+                self.log('保向需要原轮向、加速度 10 和最高 120 RPM。请检查配置或取消保向。')
+                return
+            if not reading or reading[1][14] != 2:
+                self.log('等待 OPS 四轮零速更新后再解锁，或取消保向以手动驾驶。')
+                return
         self._set_armed(True)
         if not self.mechanisms.drive_focus():self.canvas.focus_set()
         self.log(f'已解锁：按住 WASD / QE 开车，松手由驱动缓停，空格 / Esc 立即停。现在 {self.gear + 1} 档')
@@ -658,6 +698,12 @@ class App:
             self._refresh_recording()
             self._redraw()
             self.imu_panel.refresh(self.bridge)
+            msg,color = ops_display.label(self.bridge)
+            if self.use_heading.get():
+                msg += '    保向 ' + self.heading.status()
+                if self.heading.reason:
+                    color = '#A33724'
+            self.ops_label.configure(text=msg,foreground=color)
             if self.sensor_window is not None and self.sensor_window.exists():
                 self.sensor_window.refresh(self.bridge)
             self._flush_log()
@@ -738,11 +784,27 @@ class App:
             if not any(requested.values()):
                 # 松手/零请求：清整形状态并立即下发 0，仍由驱动内部加速度缓停。
                 self._reset_planner(now)
+                if self.active and self.use_heading.get():
+                    self.heading.reason = '请松开方向键'
                 self.speeds = zero
             else:
                 try:
                     planned = self.planner.update(requested, now)
                     self.speeds = self._strafe_from_rest(requested, planned, now)
+                    if self.use_heading.get():
+                        prior = self.heading.reason
+                        motors = self.ctrl.motors
+                        fresh = (set(motors) == set(drive.WHEEL_ID.values()) and
+                                 all(m.speed_at is not None and now - m.speed_at < .24
+                                     for m in motors.values()))
+                        stopped = (now - self._last_motion > .35 and
+                                   all(m.rpm == 0 and not m.target_rpm and not m.zero_resends
+                                       and m.finish_after is None for m in motors.values()))
+                        self.speeds = self.heading.apply(
+                            now, self.active, self.cfg, requested, self.speeds, self.bridge,
+                            stopped, wheels_fresh=fresh)
+                        if self.heading.reason and not prior:
+                            self.log(f'本段仅手动驾驶（{self.heading.reason}）。松键停稳后再起步。')
                 except ValueError as exc:
                     self.requested_speeds = zero
                     self.speeds = zero

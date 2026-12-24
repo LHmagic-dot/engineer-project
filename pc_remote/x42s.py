@@ -9,6 +9,7 @@ import time
 import serial
 import serial.tools.list_ports
 from sensor_view import TelemetryStore
+import ops_display
 
 CHECK = 0x6B
 COUNTS_PER_REV = 65536  # Emm 0x36 position: 65536 counts per motor shaft revolution
@@ -21,6 +22,10 @@ class BridgeError(Exception):
 class SlcanBridge:
     """Talks to the STM32 CAN bridge firmware over a serial port."""
 
+    # Legacy offline bridge adapters may implement only the original L2 interface.
+    ops_v2 = ops_supported = False
+    ops_sample = None
+
     def __init__(self, port, baud=115200):
         self.port_name = port
         self.ser = serial.Serial(port, baud, timeout=0.05, write_timeout=0.5)
@@ -31,6 +36,10 @@ class SlcanBridge:
         self.wheel_timeout = False
         self.tx_acks = 0
         self.errors = 0
+        self.ops_sample = None
+        self.ops_supported = False
+        self.ops_v2 = False
+        self.ops_link = ops_display.OpsLink()
         self.telemetry = TelemetryStore()
         self.sensor_supported = False
         self.mechanism_status = None
@@ -111,7 +120,15 @@ class SlcanBridge:
         if line == 'W,TIMEOUT':
             self.wheel_timeout = True
             return
-        if line.startswith(('L2 ', 'L ')) and not line.startswith('L RESET') and line != 'L DISABLED_OPS_NOT_INSTALLED':
+        if line.startswith('OP2'):
+            if self.ops_v2:
+                self.ops_sample = self.ops_link.accept(line)
+            return
+        if line.startswith('OP1,'):
+            if not self.ops_v2:
+                self.ops_sample = ops_display.parse(line)
+            return
+        if line != 'L LEGACY_DISABLED OPS_USE_P?' and line.startswith(('L2 ', 'L ')) and not line.startswith('L RESET') and line != 'L DISABLED_OPS_NOT_INSTALLED':
             if not self.telemetry.accept(line):
                 self.errors += 1
             return
@@ -178,13 +195,23 @@ class SlcanBridge:
             raise BridgeError("bridge refused to open CAN (HSE clock missing or bus stuck)")
         # Prior connection's timeout is cleared only by the C/S6/O handshake.
         self.wheel_timeout = False
+        self.ops_v2 = self.ops_supported = False
+        self.ops_sample = None
+        self.ops_link = ops_display.OpsLink()
         try:
-            self.sensor_supported = self._command('L?', ('LNAV1','L DISABLED_OPS_NOT_INSTALLED'), timeout=0.3) == 'LNAV1'
+            reply = self._command('L?', ('LOPS2','LNAV1','L DISABLED_OPS_NOT_INSTALLED','L LEGACY_DISABLED OPS_USE_P?'), timeout=0.3)
+            self.sensor_supported = reply == 'LNAV1'
+            self.ops_v2 = reply == 'LOPS2'
+            self.ops_supported = self.ops_v2 or reply == 'L LEGACY_DISABLED OPS_USE_P?'
         except BridgeError:
             self.sensor_supported = False  # Older bridge firmware remains usable.
 
     def request_telemetry(self):
-        if self.sensor_supported:
+        if self.ops_v2:
+            self._write(self.ops_link.request())
+        elif self.ops_supported:
+            self._write('P?\r')
+        elif self.sensor_supported:
             self._write('L2\rL\r')
 
     def diagnostics(self):
@@ -517,7 +544,7 @@ class MotorController:
                         self.bridge.send(addr << 8, frame_read(code))
                 if not plan:
                     self.bridge.keepalive()
-                if cycle % 2 == 0:
+                if cycle % 2 == 0 or getattr(self.bridge, 'ops_v2', False):
                     request = getattr(self.bridge, 'request_telemetry', None)
                     if request:
                         request()

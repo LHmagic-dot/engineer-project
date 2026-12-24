@@ -14,6 +14,7 @@
 #include "uart_io.h"
 #include "tjc6_screen.h"
 #include "nav_io.h"
+#include "ops_port.h"
 #include "mechanism_app.h"
 #include "board_CAN2_1M_X35_ID5_X28_ID6_DM4310_MANUAL_JOG.h"
 
@@ -58,6 +59,7 @@ void App_Init(void)
   Tjc6_Init();
   if(RC_LEGACY_IMU_ENABLED)NavIo_Init();
   Mechanism_Init();
+  OpsPort_Init();
 
   Uart1_Puts("[BOOT] PiBridge ready: PI=USART2 115200, CAN1=500k (PB9/PB8)\r\n");
 }
@@ -65,6 +67,7 @@ void App_Init(void)
 void App_Loop(void)
 {
   PiLink_Service();     /* 树莓派优先：组帧、回 OK、转发显示 */
+  OpsPort_Service();
   Mechanism_Service();
   Slcan_Service();      /* PC 侧：slcan 命令、CAN 帧上报 */
   CanBridge_Service();  /* 发送队列、邮箱超时、掉线保护 */

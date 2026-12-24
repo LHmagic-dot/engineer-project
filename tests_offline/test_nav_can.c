@@ -68,6 +68,12 @@ static const char *input="";
 static char reply[512];
 static unsigned used, previews;
 static bool blocked;
+static unsigned ops_mask,ops_print,ops_reply;
+void OpsPort_Wheel(unsigned a,unsigned rpm,uint32_t at){
+ if(a>=1 && a<=4 && rpm==0 && at==123)ops_mask|=1u<<a;
+}
+void OpsPort_Print(void){ops_print++;}
+void OpsPort_Reply(uint16_t token){ops_reply=token;}
 void App_ReportTask(void){previews++;}
 bool Mechanism_Command(const char *s,unsigned n){(void)s;(void)n;return false;}
 void Mechanism_Stop(void){}
@@ -250,6 +256,13 @@ static int test_braking(void){
  return 0;
 }
 int main(void){
+ CanBridge_Init();Slcan_Init();
+ for(unsigned k=1;k<=4;k++) CanBridge_ObserveWheelSpeed(k,0,false,123);
+ check(ops_mask==30);
+ command("L?\r");check(!strcmp(reply,"LOPS2\r"));
+ command("P?\r");check(ops_print==1 && sent==0);
+ command("P2BEEF\r");check(ops_reply==0xbeef && sent==0);
+ command("P2xx00\r");check(ops_reply==0xbeef && !CanBridge_IsOpen() && sent==0);
  tick=0;CanBridge_Init();check(!CanBridge_SendReadRequest(2));check(CanBridge_Open());
  check(!CanBridge_SendReadRequest(0));check(!CanBridge_SendReadRequest(5));
  CanFrame_t speed={.id=0x200,.ext=1,.dlc=7,.data={0xf6,0,0,20,10,0,0x6b}};

@@ -7,6 +7,7 @@
 #include "slcan.h"
 #include "app.h"
 #include "nav_io.h"
+#include "ops_port.h"
 #include "can.h"
 #include "can_bridge.h"
 #include "pi_link.h"
@@ -150,6 +151,13 @@ static void handle_line(const char *s, unsigned n)
   if (Mechanism_Command(s,n)) return;
 
   switch (s[0]) {
+  case 'P': {
+    uint32_t token;
+    if (n == 2u && s[1] == '?') OpsPort_Print();
+    else if (n == 6u && s[1] == '2' && parse_hex(s+2,4,&token)) OpsPort_Reply((uint16_t)token);
+    else reply_bell();
+    break;
+  }
   case 'Q':
     if (n == 2u && s[1] == '?') App_ReportTask(); else reply_bell();
     break;
@@ -179,7 +187,7 @@ static void handle_line(const char *s, unsigned n)
   }
   case 'E': handle_diag(); break;
   case 'L':
-    if(!RC_LEGACY_IMU_ENABLED){Uart1_Puts("L DISABLED_OPS_NOT_INSTALLED\r");break;}
+    if(!RC_LEGACY_IMU_ENABLED){Uart1_Puts("LOPS2\r");break;}
     if (n == 1u) NavIo_PrintDiagnostics();
     else if (n == 2u && s[1] == '?') Uart1_Puts("LNAV1\r");
     else if (n == 2u && s[1] == '2') NavIo_PrintSensors();

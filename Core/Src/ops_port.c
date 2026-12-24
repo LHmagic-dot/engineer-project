@@ -1,0 +1,103 @@
+#include "ops_port.h"
+#include "can_bridge.h"
+#include "uart_io.h"
+#include "board_CAN2_1M_X35_ID5_X28_ID6_DM4310_MANUAL_JOG.h"
+#include <stdio.h>
+#if RC_LEGACY_IMU_ENABLED || !RC_OPS_INSTALLED
+#error "OPS owns USART3. Disable legacy nav and enable OPS."
+#endif
+/* Foreground only. DMA1 Stream1 ch4 (not USART2 Stream5). 2048 bytes at
+   921600 8N1 last >22 ms even on a continuously busy wire. Timeout rather
+   than accepting ambiguous data if service falls behind. No TX on PB10. */
+#define RING 2048u
+#define D DMA1_Stream1
+#define U USART3
+static volatile uint8_t bytes[RING] __attribute__((aligned(4)));
+static uint32_t tail,last,latest[4];
+static uint8_t seen,turning;
+static Ops state;
+static bool running;
+void OpsPort_Wheel(unsigned a,unsigned rpm,uint32_t at){
+    if(a<1 || a>4)return;
+    uint8_t bit=(uint8_t)(1u<<(a-1));
+    latest[a-1]=at;seen|=bit;
+    if(rpm)turning|=bit;else turning&=(uint8_t)~bit;
+}
+static OpsQuiet rest(uint32_t now){
+    if(CanBridge_WheelTimeoutMask()||CanBridge_RecentWheelMask(now))return OPS_NO;
+    if(!CanBridge_IsOpen()){seen=turning=0;return OPS_IDLE;}
+    if(seen!=15 || turning)return OPS_NO;
+    for(unsigned i=0;i<4;i++)if(now-latest[i]>=240u)return OPS_NO;
+    return OPS_WHEELS_ZERO;
+}
+static void start(uint32_t now){
+    U->CR1=0;U->CR3=0;D->CR&=~DMA_SxCR_EN;
+    if(D->CR&DMA_SxCR_EN)return;
+    (void)U->SR;(void)U->DR;
+    DMA1->LIFCR=0xF40u;
+    D->PAR=(uint32_t)(uintptr_t)&U->DR;D->M0AR=(uint32_t)(uintptr_t)bytes;D->NDTR=RING;D->FCR=0;
+    D->CR=(4u<<25)|DMA_SxCR_MINC|DMA_SxCR_CIRC|DMA_SxCR_EN;
+    U->BRR=(HAL_RCC_GetPCLK1Freq()+460800u)/921600u;
+    U->CR2=0;U->CR3=USART_CR3_DMAR;U->CR1=USART_CR1_UE|USART_CR1_RE;
+    last=now;tail=0;running=true;
+}
+void OpsPort_Init(void){
+    Ops_Init(&state);
+    seen=turning=0;running=false;
+    __HAL_RCC_GPIOB_CLK_ENABLE();__HAL_RCC_DMA1_CLK_ENABLE();__HAL_RCC_USART3_CLK_ENABLE();
+    GPIO_InitTypeDef g={0};
+    g.Pin=GPIO_PIN_11;g.Mode=GPIO_MODE_AF_PP;g.Pull=GPIO_PULLUP;
+    g.Speed=GPIO_SPEED_FREQ_HIGH;g.Alternate=GPIO_AF7_USART3;
+    HAL_GPIO_Init(GPIOB,&g);
+    start(HAL_GetTick());
+}
+static uint32_t head(void){return (RING-D->NDTR)&(RING-1u);}
+static void fault(uint32_t now){
+    Ops_Fault(&state);running=false;start(now);
+}
+void OpsPort_Service(void){
+    uint32_t now=HAL_GetTick();
+    Ops_Tick(&state,now);
+    if(!running){start(now);return;}
+    if(now-last>=18u || (U->SR&15u) || (DMA1->LISR&0x340u) || !(D->CR&DMA_SxCR_EN)){
+        fault(now);return;
+    }
+    uint32_t end=head(),length=(end-tail)&(RING-1u);
+    if(!length){last=now;return;}
+    uint8_t buffer[128];
+    if(length>sizeof buffer){fault(now);return;}
+    __DMB();
+    for(unsigned i=0;i<length;i++)buffer[i]=bytes[(tail+i)&(RING-1u)];
+    __DMB();
+    if(HAL_GetTick()-last>=18u || (U->SR&15u)){fault(now);return;}
+    tail=end;last=now;
+    OpsQuiet q=rest(now);
+    for(unsigned i=0;i<length;i++)Ops_Byte(&state,buffer[i],now,q);
+}
+bool OpsPort_Get(OpsView *v){return Ops_Pose(&state,HAL_GetTick(),v);}
+static void report(bool protected_reply,uint16_t token){
+    char buf[260];
+    uint32_t now=HAL_GetTick();OpsView a;bool ok=Ops_Pose(&state,now,&a);
+    int offset=protected_reply?snprintf(buf,sizeof buf,"OP2,%04X,",(unsigned)token):snprintf(buf,sizeof buf,"OP1,");
+    if(offset<=0 || (unsigned)offset>=sizeof buf)return;
+    int n=snprintf(buf+offset,sizeof buf-(unsigned)offset,"%lu,%lu,%u,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%u,%u,%u,%lu,%lu,%lu,%lu,%lu,%lu,%lu\r",
+        (unsigned long)now,(unsigned long)a.at,(unsigned)a.raw.seq,
+        (long)a.raw.x100,(long)a.raw.y100,(long)a.raw.yaw1000,(long)a.corrected_mdeg,
+        (long)(a.bias_mdeg_s*1000.f),(long)a.raw.vx1000,(long)a.raw.vy1000,
+        (long)a.raw.ax1000,(long)a.raw.ay1000,(unsigned)a.live,(unsigned)ok,(unsigned)a.learning,
+        (unsigned long)a.epoch,(unsigned long)a.frames,(unsigned long)a.gaps,
+        (unsigned long)a.corrupt,(unsigned long)a.reject,(unsigned long)a.stale,(unsigned long)a.io);
+    if(n<=0 || (unsigned)n>=sizeof buf-(unsigned)offset)return;
+    n+=offset;
+    if(protected_reply){
+        /* Replace CR with comma, CRC of the preceding ASCII bytes, CR. */
+        --n;
+        uint16_t crc=Ops_Crc16((const uint8_t *)buf,(unsigned)n);
+        if(sizeof buf-(unsigned)n<7u)return;
+        if(snprintf(buf+n,7,",%04X\r",(unsigned)crc)!=6)return;
+        n+=6;
+    }
+    Uart1_Write(buf,(uint32_t)n);
+}
+void OpsPort_Print(void){report(false,0);}
+void OpsPort_Reply(uint16_t token){report(true,token);}

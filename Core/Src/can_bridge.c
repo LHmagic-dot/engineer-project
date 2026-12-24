@@ -7,6 +7,7 @@
 #include "can_bridge.h"
 #include "can.h"
 #include "nav_io.h"
+#include "ops_port.h"
 #include <string.h>
 
 #define HOST_TIMEOUT_MS       500u
@@ -66,6 +67,7 @@ void CanBridge_ObserveWheelSpeed(unsigned address,uint16_t rpm,bool reverse,uint
 {
   if (address<1 || address>4) return;
   WheelBrake *b=&brakes[address-1];
+  OpsPort_Wheel(address,rpm,received_ms);
   if (!b->braking || (uint32_t)(received_ms-b->sample)>=0x80000000u) return;
   uint32_t age=received_ms-b->start;
   if (brake_expired(b,received_ms) || rpm>140u) { b->braking=false; return; }

@@ -4,7 +4,7 @@
  * Both steppers and DM-J4310 share CAN2 PB13 TX / PB12 RX. CAN1 wheels unchanged.
  * Wiring/protocol confirmation is distinct from motion-envelope commissioning. */
 #define RC_LEGACY_IMU_ENABLED 0
-#define RC_OPS_INSTALLED 0
+#define RC_OPS_INSTALLED 1
 #define RC_CAN2_PB13_PB12_CONFIRMED 1
 /* User confirmed common 1 Mbit/s and authorized manual motion, 2026-12-02.
  * Do not rewrite any motor's persistent bitrate or mode. */
