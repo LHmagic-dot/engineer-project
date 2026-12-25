@@ -39,6 +39,7 @@ void CanBridge_Close(void);
 bool CanBridge_IsOpen(void);
 /** Bits 1..4: expired wheel commands. Nonzero F6 blocked until close/open. */
 uint8_t CanBridge_WheelTimeoutMask(void);
+bool CanBridge_OpsTrip(void);
 /* Bits 1..4, submitted nonzero commands only. Expires independently of braking. */
 uint8_t CanBridge_RecentWheelMask(uint32_t now);
 /* Validated 0x35 samples, main loop only. Braking never renews a command. */

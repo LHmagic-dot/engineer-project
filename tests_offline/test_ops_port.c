@@ -32,10 +32,11 @@ typedef struct {int Pin,Mode,Pull,Speed,Alternate;} GPIO_InitTypeDef;
 static void HAL_GPIO_Init(int port,GPIO_InitTypeDef *g){
     assert(port==GPIOB && g->Pin==GPIO_PIN_11 && g->Alternate==7);
 }
+static uint32_t HAL_RCC_GetPCLK1Freq(void){return 42000000;}
+#ifndef TEST_OPS_PIPELINE
 static unsigned tick,expired,recent,opened;
 static char wire[270];
 static uint32_t HAL_GetTick(void){return tick;}
-static uint32_t HAL_RCC_GetPCLK1Freq(void){return 42000000;}
 static unsigned CanBridge_WheelTimeoutMask(void){return expired;}
 static unsigned CanBridge_RecentWheelMask(uint32_t now){(void)now;return recent;}
 static bool CanBridge_IsOpen(void){return opened;}
@@ -43,19 +44,29 @@ static bool Uart1_Write(const void *p,uint32_t n){
     assert(n<sizeof wire);
     memcpy(wire,p,n);wire[n]=0;return true;
 }
+#endif
 #include "../Core/Src/ops_port.c"
 
 static unsigned seq;
+static unsigned mock_rpm;
+static bool corrupt_frame;
 static void feed(unsigned wheels){
     uint8_t f[38]={0xaa,0x55,2,1,30,(uint8_t)seq,(uint8_t)(seq>>8)};
     int32_t yaw=-178100+(int32_t)(seq/3);
     memcpy(f+15,&yaw,4);
     uint16_t crc=Ops_Crc16(f+2,33);
     f[35]=(uint8_t)crc;f[36]=(uint8_t)(crc>>8);f[37]=0xa5;
+    if(corrupt_frame)f[35]^=1;
     for(unsigned j=0;j<10;j++){
         tick+=10;
         if(j==9){
-            for(unsigned i=1;i<=wheels;i++)OpsPort_Wheel(i,0,tick);
+            for(unsigned i=1;i<=wheels;i++){
+#ifdef TEST_OPS_PIPELINE
+                CanBridge_ObserveWheelSpeed(i,(uint16_t)mock_rpm,false,tick);
+#else
+                OpsPort_Wheel(i,mock_rpm,tick);
+#endif
+            }
             for(unsigned i=0;i<sizeof f;i++){
                 bytes[RING-D->NDTR]=f[i];
                 if(!--D->NDTR)D->NDTR=RING;
@@ -65,6 +76,7 @@ static void feed(unsigned wheels){
     }
     ++seq;
 }
+#ifndef TEST_OPS_PIPELINE
 int main(int argc,char **argv){
     (void)argv;
     OpsView v;OpsPort_Init();
@@ -78,9 +90,29 @@ int main(int argc,char **argv){
     for(int i=0;i<40;i++)feed(4);
     assert(OpsPort_Get(&v) && v.learning==OPS_WHEELS_ZERO && v.frames==120 && !v.io);
     OpsPort_Print();assert(!strncmp(wire,"OP1,",4));
+    assert(!OpsPort_DriveReady(tick));
     OpsPort_Reply(0xbeef);assert(!strncmp(wire,"OP2,BEEF,",9));
     if(argc>1)fputs(wire,stdout);
+    assert(OpsPort_DriveReady(tick));
     recent=2;feed(4);assert(OpsPort_Get(&v) && !v.learning);
+    assert(OpsPort_DriveReady(tick));
+    OpsPort_Reply(0xbef0);feed(4);feed(4);
+    assert(OpsPort_DriveReady(tick));
+    OpsPort_Print();
+    assert(OpsPort_DriveReady(tick+29));
+    assert(!OpsPort_DriveReady(tick+30));
+    OpsPort_Reply(0xbef1);assert(!OpsPort_DriveReady(tick));
+    recent=0;
+    for(int i=0;i<36;i++)feed(4);
+    OpsPort_Reply(5);assert(OpsPort_DriveReady(tick));
+    OpsPort_NewSession();
+    assert(!OpsPort_DriveReady(tick));
+    feed(4);OpsPort_Reply(6);assert(!OpsPort_DriveReady(tick));
+    for(int i=0;i<35;i++)feed(4);
+    OpsPort_Reply(7);assert(OpsPort_DriveReady(tick));
+    recent=2;feed(4);OpsPort_Reply(8);feed(3);OpsPort_Reply(9);feed(3);OpsPort_Reply(10);
+    assert(OpsPort_DriveReady(tick) && !OpsPort_DriveReady(tick+40));
+    feed(4);
     recent=0;expired=2;feed(4);assert(rest(tick)==OPS_NO);
     expired=0;OpsPort_Wheel(2,1,tick);assert(rest(tick)==OPS_NO);
     OpsPort_Wheel(2,0,tick);assert(rest(tick)==OPS_WHEELS_ZERO);
@@ -96,3 +128,5 @@ int main(int argc,char **argv){
     if(argc==1)puts("PASS OPS PB11 model: DMA ring wrap, per-wheel rest, faults, recovery, OP1/OP2");
     return 0;
 }
+
+#endif /* TEST_OPS_PIPELINE */

@@ -98,6 +98,12 @@ static void handle_frame_cmd(const char *s, unsigned n)
     reply_bell();
     return;
   }
+  /* Report a refused start as well as an in-motion trip. Never silently
+   * accept a vector when the sensor or its telemetry session is missing. */
+  if (f.ext && !f.rtr && f.dlc == 7u && f.data[0] == 0xf6u &&
+      (f.data[2] || f.data[3]) && !OpsPort_DriveReady(HAL_GetTick())) {
+    Uart1_Puts("W,OPS\r"); reply_bell(); return;
+  }
   if (!Mechanism_AllowRaw(&f) || !CanBridge_Send(&f)) { reply_bell(); return; }
   Uart1_Puts(ext ? "Z\r" : "z\r");
 }
@@ -187,7 +193,7 @@ static void handle_line(const char *s, unsigned n)
   }
   case 'E': handle_diag(); break;
   case 'L':
-    if(!RC_LEGACY_IMU_ENABLED){Uart1_Puts("LOPS2\r");break;}
+    if(!RC_LEGACY_IMU_ENABLED){Uart1_Puts("LOPS2G\r");break;}
     if (n == 1u) NavIo_PrintDiagnostics();
     else if (n == 2u && s[1] == '?') Uart1_Puts("LNAV1\r");
     else if (n == 2u && s[1] == '2') NavIo_PrintSensors();
@@ -228,7 +234,9 @@ void Slcan_Service(void)
    * backpressure. A rejected restart also reports the latched condition. */
   if (!CanBridge_WheelTimeoutMask()) wheel_timeout_reported = false;
   else if (!wheel_timeout_reported)
-    wheel_timeout_reported = Uart1_Write("W,TIMEOUT\r", sizeof("W,TIMEOUT\r") - 1u);
+    wheel_timeout_reported = CanBridge_OpsTrip()
+        ? Uart1_Write("W,OPS_LOCK\r", sizeof("W,OPS_LOCK\r") - 1u)
+        : Uart1_Write("W,TIMEOUT\r", sizeof("W,TIMEOUT\r") - 1u);
 
   /* 把收到的 CAN 帧上报给 PC；发送队列满时留到下一轮，不丢帧 */
   CanFrame_t f;

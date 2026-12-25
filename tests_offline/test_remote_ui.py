@@ -15,7 +15,7 @@ out=Path(__file__).resolve().parents[1]/'cmake-build-debug'/'ui_checked'
 out.mkdir(exist_ok=True)
 old=x42s.list_ports
 x42s.list_ports=lambda:[]
-def capture(window,path):
+def capture(window,path, *, client=False):
     user32=ctypes.windll.user32
     user32.SetThreadDpiAwarenessContext.argtypes=[ctypes.c_void_p]
     user32.SetThreadDpiAwarenessContext.restype=ctypes.c_void_p
@@ -23,7 +23,15 @@ def capture(window,path):
     try:
         rect=wintypes.RECT()
         hwnd=user32.GetParent(window.winfo_id())
-        assert user32.GetWindowRect(hwnd,ctypes.byref(rect))
+        if client:
+            origin=wintypes.POINT()
+            assert user32.ClientToScreen(hwnd,ctypes.byref(origin))
+            assert user32.GetClientRect(hwnd,ctypes.byref(rect))
+            rect.left,rect.top=origin.x,origin.y
+            rect.right+=origin.x
+            rect.bottom+=origin.y
+        else:
+            assert user32.GetWindowRect(hwnd,ctypes.byref(rect))
         ImageGrab.grab(bbox=(rect.left,rect.top,rect.right,rect.bottom)).save(path)
     finally:user32.SetThreadDpiAwarenessContext(old_context)
 try:
@@ -34,6 +42,26 @@ try:
     assert root.winfo_reqwidth()<=1280 and root.winfo_reqheight()<=800
     root.lift();root.update();time.sleep(.15)
     capture(root,out/'chassis_remote_offline.png')
+    # Capture a clearly marked offline route. This code never opens a port.
+    app.track.buttons['演示'].invoke()
+    pts, label, start = app.track.playback
+    app.track.playback = (pts,label,start-14.85)
+    app.track.update(None,False)
+    root.update();time.sleep(.15)
+    assert app.track.playback and not app.track.trace.points
+    assert app.bridge is None and app.ctrl is None and not app.armed
+    capture(root,out/'ops_demo.png',client=True)
+    app.track.buttons['实测'].invoke()
+    pts, label, start = app.track.playback
+    assert len(pts)==151 and label=='历史实测'
+    app.track.playback = (pts,label,start-19)
+    app.track.update(None,False)
+    root.update()
+    time.sleep(.15)
+    capture(root,out/'ops_history.png',client=True)
+    app.track.buttons['演示'].invoke()
+    app.track.update(None,False)
+    assert app.track.playback is None
     app.mechanisms.open()
     window=app.mechanisms.window
     window.geometry('+40+40');window.lift();window.update();time.sleep(.15)

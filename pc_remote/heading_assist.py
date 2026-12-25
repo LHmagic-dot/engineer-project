@@ -1,9 +1,11 @@
-"""Optional heading trim for one manual translation. No output without a wheel plan."""
+"""Bounded heading trim for one manual translation. No output without a wheel plan."""
 import drive
 
 # Signs in chassis coordinates, before drive.motor_targets applies mounting reversals.
 TURN = {'LF': -1, 'RF': 1, 'LR': -1, 'RR': 1}
 TRANSLATE = frozenset(('forward', 'back', 'left', 'right'))
+FAULTS = frozenset(('航向不可用', '轮速反馈延迟', '轮组配置变化', '数据中断', '时序异常',
+                    '偏角过大', '航向跳变'))
 MAX_AGE_MS = 230
 MAX_ERROR = 6.0
 MAX_TRIM = 6  # peak reduction per affected wheel, effective yaw authority is half
@@ -54,7 +56,7 @@ class HeadingAssist:
 
     def status(self):
         if self.reason:
-            return '手动 · ' + self.reason
+            return 'OPS 监测 · ' + self.reason
         if self.ref is None:
             return '待起步'
         return f'保持 {self.error:+.2f}°  差速 {self.applied:+d}'

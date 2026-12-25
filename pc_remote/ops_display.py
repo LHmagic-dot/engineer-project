@@ -12,10 +12,12 @@ class OpsLink:
         self._token = secrets.randbits(16)
         self._sent = None
         self._breaks = 0
+        self._progress = None
         self._sample = None
 
     def _invalidate(self):
         self._sample = None
+        self._progress = None
         self._breaks += 1
         self._sent = None
 
@@ -26,6 +28,22 @@ class OpsLink:
             self._token = (self._token + 1) & 0xffff
             self._sent = time.monotonic()
             return f'P2{self._token:04X}\r'
+
+    def _continuous(self, sent, a):
+        if self._sample is None:
+            return False
+        old_sent, prev = self._sample
+        if a[15] != prev[15] or a[17:] != prev[17:] or sent - old_sent >= .230:
+            return False
+        step = (a[2] - prev[2]) & 65535
+        delta = (a[1] - prev[1]) & 0xffffffff
+        if step == 0:
+            # A poll may legitimately hit the same sensor frame. Never allow
+            # repeated replies to make a frozen sensor eternally fresh.
+            return (self._progress is not None and sent - self._progress < .230
+                    and a[1:12] == prev[1:12] and a[16] == prev[16])
+        return (step <= 2 and (a[16] - prev[16]) & 0xffffffff == step
+                and 65 * step <= delta <= 135 * step)
 
     def accept(self, line):
         with self._lock:
@@ -40,8 +58,14 @@ class OpsLink:
                 if decoded:
                     # Timestamp the request, never make queued data look younger.
                     a = decoded[1]
-                    if not a[12] or not a[13]:
+                    if (not a[12] or not a[13] or not self._continuous(sent, a)
+                            or ((a[0]-a[1]) & 0xffffffff) >= 230):
                         self._breaks += 1
+                    if self._sample is None or self._sample[1][1:3] != a[1:3]:
+                        self._progress = sent
+                    elif self._progress is not None and sent - self._progress >= .230:
+                        self._invalidate()
+                        return None
                     self._sample = (sent, a)
                     return self._sample
             self._invalidate()
@@ -73,7 +97,8 @@ def label(bridge):
         return 'OPS    未连接','#506070'
     if not getattr(bridge,'ops_supported',False) and not getattr(bridge,'ops_sample',None):
         return 'OPS    当前固件未提供 OPS 遥测','#975515'
-    sample=getattr(bridge,'ops_sample',None)
+    sample=(bridge.ops_link.read()[1] if getattr(bridge,'ops_v2',False)
+            else getattr(bridge,'ops_sample',None))
     if not sample:
         return 'OPS    等待有效的 PB11 数据','#975515'
     stamp,a=sample

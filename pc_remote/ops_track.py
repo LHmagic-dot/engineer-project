@@ -1,0 +1,456 @@
+"""OP2 trajectory and a disconnected viewer. No command, serial or controller access."""
+from bisect import bisect_right
+import csv
+import math
+import time
+import tkinter as tk
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog
+from typing import NamedTuple
+
+from heading_assist import MAX_AGE_MS
+
+HISTORY = Path(__file__).resolve().parents[1]/'validation_track_20261224'/'实测短行程.csv'
+ACTIONS = ('前进','后退','前进','后退','左移','右移','逆时针','顺时针')
+MAX_POINTS = 4000
+FONT = 'Microsoft YaHei UI'
+BG, PLOT, GRID = '#10252e', '#0a1921', '#1e3741'
+FG, MUTED, TEAL, GOLD, GREEN = '#eff8f7', '#a0bbc4', '#5ee7df', '#ffb654', '#b9ef68'
+
+
+class Point(NamedTuple):
+    part: int
+    epoch: int
+    tick_ms: int
+    seq: int
+    x_mm: float
+    y_mm: float
+    raw_deg: float
+    heading_deg: float
+    vx_mm_s: float
+    vy_mm_s: float
+
+    def xy(self, swap):
+        return (self.y_mm, self.x_mm) if swap else (self.x_mm, self.y_mm)
+
+
+def write_csv(points, folder):
+    # Use the device axes even when the plot has exchanged the two axes.
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / datetime.now().strftime('OPS_%Y%m%d_%H%M%S_%f.csv')
+    with path.open('x', encoding='utf-8-sig', newline='') as f:
+        rows = csv.writer(f)
+        rows.writerow(Point._fields)
+        rows.writerows(points)
+    return path
+
+
+def read_csv(path):
+    """Accept only this viewer's own numeric export. Never run an imported file."""
+    if Path(path).stat().st_size > 2_000_000:
+        raise ValueError('文件过大')
+    result = []
+    with Path(path).open(encoding='utf-8-sig', newline='') as f:
+        rows = csv.reader(f)
+        if tuple(next(rows, ())) != Point._fields:
+            raise ValueError('请选择本页导出的轨迹 CSV')
+        for row in rows:
+            if len(row) != len(Point._fields) or len(result) >= MAX_POINTS:
+                raise ValueError('记录格式或数量异常')
+            point = Point(*map(int, row[:4]), *map(float, row[4:]))
+            if (any(not 0 <= v <= 0xffffffff for v in point[:4]) or point.seq > 65535
+                    or any(not math.isfinite(v) or abs(v)>3e6 for v in point[4:])
+                    or abs(point.x_mm)>100000 or abs(point.y_mm)>100000
+                    or not -180 <= point.heading_deg < 180):
+                raise ValueError('记录超出范围')
+            result.append(point)
+    if not result:
+        raise ValueError('没有轨迹点')
+    return result
+
+
+def demo_path():
+    """A synthetic rounded route in mm. It has no connection to the live link."""
+    knots = [(-490,-170),(-450,160),(-260,240),(-20,210),(175,70),(350,120),
+             (460,255),(530,90),(438,-115),(200,-135),(70,-240),(-160,-210),
+             (-240,-82),(-155,25),(-10,0),(88,-80)]
+    coords = []
+    for i in range(len(knots) - 1):
+        a,b,c,d = knots[max(i-1,0)],knots[i],knots[i+1],knots[min(i+2,len(knots)-1)]
+        for j in range(10):
+            s = j / 10
+            coords.append(tuple(.5*(2*y + (z-x)*s + (2*x-5*y+4*z-w)*s*s +
+                                        (3*y-3*z+w-x)*s*s*s) for x,y,z,w in zip(a,b,c,d)))
+    out = []
+    for i, ((x,y),(x1,y1)) in enumerate(zip(coords,coords[1:])):
+        angle = math.degrees(math.atan2(y1-y,x1-x))
+        speed = math.hypot(x1-x,y1-y)*10
+        out.append(Point(1,1,i*100,i,round(x,2),round(y,2),angle,angle,speed,0.))
+    return out
+
+
+class Trace:
+    def __init__(self):
+        self.points = deque(maxlen=MAX_POINTS)
+        self.part = 0
+        self.previous = None
+        self.state = '未连接'
+        self.live = False
+
+    def pause(self, message):
+        self.previous = None
+        self.live = False
+        self.state = message
+
+    def sample(self, bridge):
+        if not bridge or not bridge.alive:
+            self.pause('已断开' if self.points else '未连接')
+            return
+        if not getattr(bridge,'ops_v2',False):
+            self.pause('需要 OP2')
+            return
+        link = bridge.ops_link
+        breaks, sample = link.read()
+        if sample is None:
+            self.pause('等待 OP2' if not self.points else '数据中断')
+            return
+        sent, a = sample
+        elapsed = time.monotonic() - sent
+        if not a[12] or elapsed < 0 or ((a[0]-a[1]) & 0xffffffff) + 1000*elapsed >= MAX_AGE_MS:
+            self.pause('读数过期')
+            return
+        if not a[13]:
+            self.pause('等待零偏')
+            return
+        key = (link, breaks, a[15], a[17:])
+        self.live, self.state = True, '实时'
+        if self.previous is not None and self.previous[0] == key:
+            _, seq, tick = self.previous
+            step = (a[2]-seq) & 65535
+            if not step and tick == a[1]:
+                return
+            if not (1 <= step <= 2 and 0 < ((a[1]-tick)&0xffffffff) <= 270):
+                self.part += 1
+        else:
+            self.part += 1
+        self.previous = (key,a[2],a[1])
+        self.points.append(Point(self.part,a[15],a[1],a[2],a[3]/100,a[4]/100,
+                                 a[5]/1000,a[6]/1000,a[8]/1000,a[9]/1000))
+
+
+def timeline(points):
+    elapsed = [0.]
+    for prev, current in zip(points,points[1:]):
+        dt = (current.tick_ms-prev.tick_ms)&0xffffffff
+        # Do not play through the minutes between separate experiments.
+        if current.part != prev.part or current.epoch != prev.epoch or not 1<=dt<=500:
+            dt = 300
+        elapsed.append(elapsed[-1]+dt/1000)
+    return elapsed
+
+
+def projection(points, swap, width, height, zoom, minimum=100):
+    """Fit both axes at a common mm/pixel scale. Magnification follows the last fix."""
+    xs, ys = zip(*(p.xy(swap) for p in points)) if points else ((0,), (0,))
+    dx, dy = max(xs)-min(xs), max(ys)-min(ys)
+    scale = min((width-90)/max(minimum,dx), (height-86)/max(minimum,dy))
+    if zoom > 1:
+        cx, cy = xs[-1], ys[-1]
+        scale *= zoom
+    else:
+        cx, cy = (max(xs)+min(xs))/2, (max(ys)+min(ys))/2
+    spacing = 60/scale
+    power = 10**math.floor(math.log10(spacing))
+    grid = min(i*power for i in (1,2,5,10) if i*power >= spacing)
+    return width/2-cx*scale, height/2+cy*scale, scale, grid
+
+
+class TrackPanel:
+    WIDTH, HEIGHT = 448, 268
+
+    def __init__(self, parent, log, folder, focus):
+        self.log, self.folder, self.focus = log, folder, focus
+        self.trace = Trace()
+        self.playback = None
+        self._key = None
+        self._connected = self._driving = False
+        self.swap = False
+        self.zoom = 1
+        self.frame = tk.Frame(parent, bg=BG)
+        self.frame.pack(side='left',padx=(10,0))
+        self.header = tk.Canvas(self.frame, width=self.WIDTH, height=76,
+                                bg=BG, highlightthickness=0)
+        self.header.pack()
+        self.plot = tk.Canvas(self.frame, width=self.WIDTH, height=self.HEIGHT,
+                              bg=PLOT, highlightthickness=0)
+        self.plot.pack()
+        self.footer = tk.Canvas(self.frame, width=self.WIDTH, height=36,
+                                bg=BG, highlightthickness=0)
+        self.footer.pack()
+        for widget in (self.plot,self.header,self.footer):
+            widget.bind('<Button-1>',lambda _: self.focus())
+        self.plot.bind('<MouseWheel>', self._wheel)
+        self.plot.bind('<Button-3>', self._pause)
+        self.footer.bind('<Button-1>', self._seek)
+        self.footer.bind('<B1-Motion>', self._seek)
+        self._paused = None
+        bar = tk.Frame(self.frame, bg=BG, height=40, width=self.WIDTH)
+        bar.pack()
+        bar.pack_propagate(False)
+        self.buttons = {}
+        for i,(label,command) in enumerate((
+                ('演示',self.demo),('实测',self.history),('回放',self.load),('换轴',self.exchange),
+                ('全图',self.magnify),('清空',self.clear),('导出',self.save))):
+            btn = tk.Button(bar, text=label, command=command, font=(FONT,9),
+                            takefocus=False, relief='flat', bd=0, bg='#22414c',
+                            activebackground='#305966', fg=FG, activeforeground=FG,
+                            disabledforeground='#70909b',cursor='hand2')
+            btn.place(x=9+62*i, y=4, width=56, height=28)
+            self.buttons[label] = btn
+        self.update(None, False)
+
+    def new_session(self):
+        self.exit_playback()
+        self.trace.pause('等待 OP2')
+        self.zoom = 1
+        self._key = None
+
+    def exit_playback(self):
+        self.playback = None
+        self._key = None
+        self.buttons['演示'].configure(text='演示')
+
+    def play(self, points, label):
+        if self._connected or self._driving:
+            return
+        self.zoom = 1
+        self._times = timeline(points)
+        self._paused = None
+        self.playback = (points, label, time.monotonic())
+        self.buttons['演示'].configure(text='退出')
+        self._key = None
+        self.focus()
+
+    def demo(self):
+        if self.playback is not None:
+            self.exit_playback()
+            self.focus()
+        elif not self._connected and not self._driving:
+            self.play(demo_path(),'模拟演示')
+
+    def history(self):
+        if self._connected or self._driving:
+            return
+        try:
+            self.play(read_csv(HISTORY),'历史实测')
+            self.log('12 月 24 日实测短行程 · 8 段独立采样，间隔压缩，坐标单位 mm。')
+        except (OSError,csv.Error,ValueError) as exc:
+            self.log('实测记录读取失败 · '+str(exc)[:100])
+
+    def _pause(self, event):
+        if self.playback:
+            pts,name,start = self.playback
+            if self._paused is None:
+                self._paused = time.monotonic()
+            else:
+                self.playback = (pts, name, start+time.monotonic()-self._paused)
+                self._paused = None
+            self._key = None
+
+    def _seek(self, event):
+        self.focus()
+        if self.playback:
+            fraction = min(1.,max(0.,(event.x-10)/(self.WIDTH-20)))
+            pts,name,_ = self.playback
+            now = self._paused if self._paused is not None else time.monotonic()
+            self.playback = (pts,name,now-fraction*self._times[-1])
+            self._key = None
+
+    def load(self):
+        if self._connected or self._driving:
+            return
+        path = filedialog.askopenfilename(parent=self.frame,title='回放导出的 OPS 轨迹',
+            initialdir=str(self.folder if self.folder.exists() else self.folder.parent.parent),
+            filetypes=[('轨迹 CSV','*.csv')])
+        if path:
+            try:
+                self.play(read_csv(path),'文件回放')
+            except (ValueError, OSError, csv.Error) as exc:
+                self.log('回放失败 · ' + str(exc)[:100])
+        self.focus()
+
+    def exchange(self):
+        self.swap = not self.swap
+        self.buttons['换轴'].configure(text='还原轴' if self.swap else '换轴')
+        self.focus()
+
+    def _wheel(self, event):
+        self.zoom = min(16,max(1,self.zoom * 2 if event.delta>0 else self.zoom//2))
+        self._zoom_text()
+
+    def magnify(self):
+        self.zoom = self.zoom*2 if self.zoom<8 else 1
+        self._zoom_text()
+        self.focus()
+
+    def _zoom_text(self):
+        self.buttons['全图'].configure(text=f'×{self.zoom}' if self.zoom>1 else '全图')
+
+    def clear(self):
+        if self._driving or self.playback is not None:
+            return
+        self.trace = Trace()
+        self.zoom = 1
+        self._key = None
+        self.log('已清空画面轨迹，设备坐标保持不变。')
+        self.focus()
+
+    def save(self):
+        if self._driving or self.playback is not None or not self.trace.points:
+            return
+        try:
+            path = write_csv(tuple(self.trace.points),self.folder)
+            self.log('已导出设备原轴轨迹 · ' + str(path))
+        except OSError as exc:
+            self.log('轨迹导出失败 · ' + str(exc))
+        self.focus()
+
+    def update(self, bridge, driving):
+        connected = bridge is not None
+        self._connected, self._driving = connected, driving
+        if connected and self.playback is not None:
+            self.exit_playback()
+        if self.playback is None:
+            self.trace.sample(bridge)
+            live, state = self.trace.live, self.trace.state
+            data = self.trace.points
+            count = len(data)
+        else:
+            data, state, start = self.playback
+            now = self._paused if self._paused is not None else time.monotonic()
+            count = bisect_right(self._times, max(0.,now-start)+1e-6)
+            live = True
+            if state=='历史实测':
+                part=data[count-1].part
+                if 1 <= part <= len(ACTIONS):
+                    state += f'  {part}/8  {ACTIONS[part-1]}'
+            if self._paused is not None:
+                state += ' · 暂停'
+            elif count == len(data):
+                state += ' · 完成'
+        current = data[count-1] if count else None
+        key = (connected,driving,self.swap,self.zoom,state,count,current,live)
+        if self._key == key:
+            return
+        self._key = key
+        self._zoom_text()
+        for label in ('演示','实测','回放'):
+            self.buttons[label].configure(state='disabled' if connected or driving else 'normal')
+        for label in ('清空','导出'):
+            self.buttons[label].configure(state='disabled' if driving or self.playback or not count else 'normal')
+        self.draw(list(data)[:count],state,live)
+
+    def draw(self, points, state, live):
+        p, top, bottom = self.plot, self.header, self.footer
+        for canvas in (p, top, bottom):
+            canvas.delete('all')
+        w,h = self.WIDTH,self.HEIGHT
+        def text(c,x,y,value,color=FG,size=9,align='w',bold=False,mono=False):
+            family = 'Consolas' if mono else FONT
+            c.create_text(x,y,anchor=align,text=value,fill=color,
+                          font=(family,size,'bold' if bold else 'normal'))
+        now = points[-1] if points and live else None
+        tone = GOLD if self.playback else TEAL if live else GOLD if points else MUTED
+        text(top,13,16,'OPS   位置轨迹',size=11,bold=True)
+        text(top,w-14,16,'●  '+state,tone,9,'e',True)
+        x,y = now.xy(self.swap) if now else (None,None)
+        axes = ('Y','X') if self.swap else ('X','Y')
+        for col, (name, value, suffix) in enumerate((
+                (axes[0],x,' mm'),(axes[1],y,' mm'),('航向',now.heading_deg if now else None,'°'))):
+            at = (14,160,310)[col]
+            text(top,at,39,name+suffix,MUTED)
+            text(top,at,60,'—' if value is None else f'{value:+.2f}',
+                 GOLD if col==2 else FG,12,'w',True,True)
+
+        is_history = self.playback and self.playback[1]=='历史实测'
+        ox,oy,s,grid = projection(points,self.swap,w,h,self.zoom,4 if is_history else 100)
+        step = s*grid
+        for center,extent,vertical in ((ox,w,True),(oy,h,False)):
+            first = math.ceil(-center/step)
+            last = math.floor((extent-center)/step)
+            for k in range(first,last+1):
+                pos = round(center + k*step)
+                coords = (pos,0,pos,h) if vertical else (0,pos,w,pos)
+                p.create_line(*coords,fill='#385866' if k==0 else GRID)
+                if points and vertical and 45<pos<w-26:
+                    text(p,pos,h-10,f'{k*grid:g}',MUTED,8,'center',mono=True)
+                if points and not vertical and 25<pos<h-26:
+                    text(p,6,pos,f'{-k*grid:g}',MUTED,8,mono=True)
+        if not points:
+            p.create_oval(w/2-19,h/2-48,w/2+19,h/2-10,outline='#3e6672',width=2)
+            p.create_line(w/2-8,h/2-21,w/2,h/2-39,w/2+8,h/2-21,w/2,h/2-25,w/2-8,h/2-21,
+                          fill=TEAL,width=2,joinstyle='round')
+            text(p,w/2,h/2+15,'等待 OPS 位置数据',FG,12,'center',True)
+            hint = '串口断开时可点下方“演示”或“回放”' if not self._connected else '车身保持静止，等待连续有效的补偿航向'
+            text(p,w/2,h/2+43,hint,MUTED,9,'center')
+        else:
+            # Only join consecutive fixes from the same segment. Bound drawing
+            # work even for a CSV containing thousands of detached segments.
+            segments, coords, previous, last_part = [], [], None, None
+            for point in points:
+                px,py=point.xy(self.swap)
+                pixel=(round(ox+s*px),round(oy-s*py))
+                if (previous is None or point.part != last_part or point.epoch != previous.epoch
+                        or ((point.seq-previous.seq)&65535) != 1
+                        or not 0 < (point.tick_ms-previous.tick_ms)&0xffffffff <= 270):
+                    coords=[]
+                    segments.append(coords)
+                if not coords or coords[-2:] != list(pixel):
+                    coords.extend(pixel)
+                previous,last_part=point,point.part
+            for line in segments[-128:]:
+                if len(line)>=4:
+                    p.create_line(*line,fill='#13444c' if live else '#233943',width=5,
+                                  joinstyle='round',capstyle='round')
+                    color = TEAL if line is segments[-1] else '#419f9f'
+                    p.create_line(*line,fill=color if live else '#6e8c96',width=2,
+                                  joinstyle='round',capstyle='round')
+                else:
+                    px,py=line
+                    p.create_oval(px-2,py-2,px+2,py+2,fill=MUTED,outline='')
+            sx,sy=segments[-min(128,len(segments))][:2]
+            p.create_oval(sx-5,sy-5,sx+5,sy+5,outline=TEAL,fill=PLOT,width=2)
+            ex,ey=segments[-1][-2:]
+            if math.hypot(ex-sx,ey-sy)>46:
+                text(p,sx,sy-16,'起点' if len(points)<MAX_POINTS and len(segments)<=128 else '首点',TEAL,8,'center')
+            if now:
+                # Reflect both unit vectors along with the world axes. Raw
+                # heading and exported coordinates are always device-native.
+                yaw = math.radians(now.heading_deg)
+                for angle,color,length in ((yaw+math.pi/2,GREEN,23),(yaw,GOLD,33)):
+                    dx,dy=math.cos(angle),math.sin(angle)
+                    if self.swap:
+                        dx,dy=dy,dx
+                    p.create_line(ex,ey,ex+dx*length,ey-dy*length,fill=color,
+                                  width=2,arrow='last',arrowshape=(8,10,4))
+                p.create_oval(ex-5,ey-5,ex+5,ey+5,fill=GOLD,outline=PLOT,width=1)
+            else:
+                p.create_oval(ex-5,ey-5,ex+5,ey+5,outline=MUTED,width=2)
+                text(p,w/2,18,'轨迹已暂停 · 保留历史点',GOLD,9,'center',True)
+        text(p,9,12,'↑ '+axes[1]+'    → '+axes[0],MUTED,9)
+        text(p,w-10,12,f'{grid:g} mm / 格',MUTED,8,'e')
+        speed = math.hypot(now.vx_mm_s,now.vy_mm_s) if now else None
+        if self.playback:
+            end=10+(w-20)*self._times[len(points)-1]/max(.001,self._times[-1])
+            bottom.create_line(10,31,w-10,31,fill=GRID,width=3)
+            bottom.create_line(10,31,end,31,fill=TEAL,width=3)
+            bottom.create_oval(end-3,28,end+3,34,fill=TEAL,outline='')
+        text(bottom,12,17,f'{len(points)} 点',FG,9,bold=True)
+        text(bottom,92,17,'速度 —' if speed is None else f'{speed:.1f} mm/s',MUTED,9)
+        text(bottom,238,17,'➜ +X',GOLD,9)
+        text(bottom,302,17,'➜ +Y',GREEN,9)
+        text(bottom,w-12,17,'换轴' if self.swap else '原轴',TEAL,9,'e')
+

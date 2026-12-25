@@ -200,7 +200,9 @@ class TestAssist(unittest.TestCase):
             self.assertGreater(h.applied,0)
             for j in range(3):
                 clock.advance(.095)
-                publish(b,i,-i*80,{'0':tick,'1':tick,'2':(65533+i)&65535,'16':(0xfffffffa+i)&0xffffffff})
+                row = values(i,-i*80,**{'0':tick,'1':tick,'2':(65533+i)&65535,'16':(0xfffffffa+i)&0xffffffff})
+                rx = b.ops_link.accept(packet(b.ops_link.request(),row))
+                self.assertEqual(rx is None,j==2)
                 out = h.apply(clock(),{'back'},cfg,r,r,b,False)
             self.assertIsNotNone(h.reason)
             self.assertEqual(out,r)
@@ -210,8 +212,11 @@ class TestAssist(unittest.TestCase):
         with gui_app(clock) as app:
             b = bridge()
             app.bridge = b
-            app.use_heading.set(True)
             publish(b,0,-179998,{'3':-9000000,'4':-8500000,'17':56,'18':122})
+            app.ctrl = make_ctrl()[1]
+            feed_healthy(app.ctrl)
+            app.toggle_arm()
+            self.assertTrue(app.armed)
             text, _ = ops_display.label(b)
             self.assertIn('四轮零速更新',text)
             self.assertIn('待标定',text)
@@ -233,18 +238,18 @@ class TestAssist(unittest.TestCase):
         with gui_app(clock) as app:
             br, ctrl = make_ctrl()
             app.bridge, app.ctrl = br, ctrl
-            self.assertFalse(app.use_heading.get())
-            app.heading_box.invoke()
-            self.assertFalse(app.use_heading.get())
+            self.assertFalse(hasattr(app,'heading_box'))
+            br.ops_v2 = False
+            app.toggle_arm()
+            self.assertFalse(app.armed)
             br.ops_v2, br.ops_link = True, ops_display.OpsLink()
             feed_healthy(ctrl)
-            app.heading_box.invoke()
             app.toggle_arm()
             self.assertFalse(app.armed)
             publish(br,0)
             app.toggle_arm()
             self.assertTrue(app.armed)
-            self.assertTrue(app.heading_box.instate(['disabled']))
+            self.assertIs(ctrl.ops_guard,app.binding)
             app.active = {'forward'}
             for i in range(14):
                 feed_healthy(ctrl,rpm=20 if i else 0)
@@ -257,16 +262,16 @@ class TestAssist(unittest.TestCase):
             ctrl.motors[4].speed_at = clock() - .25
             publish(br,14,1710)
             app._drive()
-            self.assertEqual(app.heading.reason,'轮速反馈延迟')
-            self.assertTrue(app.armed)
-            self.assertEqual(app.speeds['RF'],app.speeds['LF'])
+            self.assertFalse(app.armed)
+            self.assertEqual(app.speeds,ZERO)
+            self.assertEqual({mid for mid,frame in br.frames if frame==x42s.FRAME_STOP},{1,2,3,4})
             app.active.clear()
             app._drive()
             self.assertIsNone(app.heading.ref)
             self.assertEqual(app.speeds,ZERO)
             app.keys.focused = lambda:False
             app._drive()
-            self.assertFalse(app.armed or app.use_heading.get())
+            self.assertFalse(app.armed)
             self.assertTrue(all(not x for x in app.sent.values()))
 
     def test_model_sweep(self):
@@ -368,7 +373,6 @@ class TestAssist(unittest.TestCase):
             clock.advance(.10)
             feed_healthy(ctrl)
             publish(br,0)
-            app.heading_box.invoke()
             app.toggle_arm()
             self.assertTrue(app.armed)
             app.active = {'right'}
@@ -385,7 +389,7 @@ class TestAssist(unittest.TestCase):
             self.assertLess(abs(app.speeds['RF']),app.speeds['RR'])
             br.wheel_timeout = True
             app._drive()
-            self.assertFalse(app.armed or app.use_heading.get())
+            self.assertFalse(app.armed)
             self.assertIsNone(app.heading.ref)
             self.assertEqual(app.speeds,ZERO)
             self.assertEqual({mid for mid,frame in br.frames if frame[:2]==b'\xfe\x98'}, {1,2,3,4})

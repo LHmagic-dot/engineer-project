@@ -41,6 +41,8 @@ static uint8_t status_latch;
 #define WHEEL_TIMEOUT_MS 500u
 static uint32_t wheel_at[4], queued_at[CTX_N];
 static uint8_t wheel_expired, wheel_submitted;
+static bool ops_trip;
+bool CanBridge_OpsTrip(void) { return ops_trip; }
 static uint32_t submitted_at[4];
 
 /* A submitted nonzero F6 may be followed by exactly one braking interval.
@@ -222,6 +224,13 @@ static void check_wheel_deadlines(void)
   (void)CanBridge_RecentWheelMask(now);
   (void)CanBridge_BrakingWheelMask(now);
   uint8_t late = 0;
+  /* Also check queued requests. An OPS outage invalidates the entire drive
+   * vector, even when PC keepalives and new speed commands keep arriving. */
+  uint8_t active = (uint8_t)(motion_mask[0] & 0x1eu);
+  if (active && !OpsPort_DriveReady(now)) {
+    ops_trip = true;
+    late |= active;
+  }
   for (unsigned a = 1; a <= 4; ++a)
     if ((motion_mask[0] & (1u << a)) && (uint32_t)(now - wheel_at[a-1]) >= WHEEL_TIMEOUT_MS)
       late |= (uint8_t)(1u << a);
@@ -275,6 +284,7 @@ void CanBridge_Init(void)
   memset(motion_mask, 0, sizeof motion_mask);
   memset(&stats, 0, sizeof stats);
   can_open = false;
+  ops_trip = false;
   status_latch = 0;
   wheel_expired = wheel_submitted = 0;
   memset(brakes,0,sizeof brakes);
@@ -313,6 +323,8 @@ bool CanBridge_Open(void)
   memset(mb_busy, 0, sizeof mb_busy);
   wheel_expired = wheel_submitted = 0;
   memset(brakes,0,sizeof brakes);
+  OpsPort_NewSession();
+  ops_trip = false;
   can_open = true;
   return true;
 }
@@ -392,7 +404,7 @@ bool CanBridge_Send(const CanFrame_t *f)
       (f->dlc != 7u || f->data[1] > 1u || f->data[5] || f->data[6] != ZDT_CHECK))
     return false;
   uint8_t a = moving_wheel(f);
-  if (a && wheel_expired) return false;
+  if (a && (wheel_expired || !OpsPort_DriveReady(HAL_GetTick()))) return false;
   if (!ctx_push(f)) { status_latch |= 0x02u; return false; }
   if (a) wheel_at[a-1] = HAL_GetTick();
   if (a || !is_wheel_frame(f) || f->data[0] == ZDT_CMD_POS) motion_track(f);

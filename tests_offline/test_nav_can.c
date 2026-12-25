@@ -68,12 +68,17 @@ static const char *input="";
 static char reply[512];
 static unsigned used, previews;
 static bool blocked;
+#ifndef TEST_OPS_PIPELINE
 static unsigned ops_mask,ops_print,ops_reply;
+static bool ops_ready=true;
+bool OpsPort_DriveReady(uint32_t now){(void)now;return ops_ready;}
+void OpsPort_NewSession(void){}
 void OpsPort_Wheel(unsigned a,unsigned rpm,uint32_t at){
  if(a>=1 && a<=4 && rpm==0 && at==123)ops_mask|=1u<<a;
 }
 void OpsPort_Print(void){ops_print++;}
 void OpsPort_Reply(uint16_t token){ops_reply=token;}
+#endif
 void App_ReportTask(void){previews++;}
 bool Mechanism_Command(const char *s,unsigned n){(void)s;(void)n;return false;}
 void Mechanism_Stop(void){}
@@ -88,6 +93,30 @@ bool Uart1_Write(const void *p,uint32_t n){
 }
 void Uart1_Puts(const char *s){(void)Uart1_Write(s,(uint32_t)strlen(s));}
 static void command(const char *s){input=s;used=0;reply[0]=0;Slcan_Service();}
+#ifndef TEST_OPS_PIPELINE
+static int test_ops_stop(void){
+ const CanFrame_t move={.id=0x200,.ext=1,.dlc=7,.data={0xf6,0,0,20,10,0,0x6b}};
+ CanFrame_t zero=move, second=move;zero.data[3]=0;second.id=0x300;
+ tick=0;sent=0;CanBridge_Init();Slcan_Init();check(CanBridge_Open());
+ ops_ready=false;check(!CanBridge_Send(&move));check(CanBridge_Send(&zero));
+ command("T000002007F60000140A006B\r");check(strstr(reply,"W,OPS"));
+ CanBridge_Service();check(sent==1 && sent_frames[0].data[3]==0);
+ ops_ready=true;check(CanBridge_Send(&move));CanBridge_Service();
+ check(sent==2 && sent_frames[1].data[3]==20);
+ check(CanBridge_Send(&second));
+ ops_ready=false;CanBridge_NoteHostActivity();CanBridge_Service();
+ check(sent==4 && sent_frames[2].data[0]==0xfe && sent_frames[3].data[0]==0xfe);
+ check(CanBridge_WheelTimeoutMask()==12 && CanBridge_OpsTrip());
+ command("");check(strstr(reply,"W,OPS_LOCK"));
+ ops_ready=true;check(!CanBridge_Send(&move) && CanBridge_Send(&zero));
+ check(CanBridge_Open() && !CanBridge_Send(&move));
+ advance_tick=true;CanBridge_Close();advance_tick=false;
+ check(CanBridge_Open() && !CanBridge_OpsTrip() && CanBridge_Send(&move));
+ ops_ready=false;CanBridge_Service();check(CanBridge_OpsTrip());
+ ops_ready=true;CanBridge_Init();
+ puts("PASS OP2 required: no start, zero allowed, queued + active wheels stopped, latched until reconnect");
+ return 0;
+}
 static int test_wire_timeout(void){
  static FakeRegisters registers;
  hcan1.Instance=&registers;
@@ -259,7 +288,7 @@ int main(void){
  CanBridge_Init();Slcan_Init();
  for(unsigned k=1;k<=4;k++) CanBridge_ObserveWheelSpeed(k,0,false,123);
  check(ops_mask==30);
- command("L?\r");check(!strcmp(reply,"LOPS2\r"));
+ command("L?\r");check(!strcmp(reply,"LOPS2G\r"));
  command("P?\r");check(ops_print==1 && sent==0);
  command("P2BEEF\r");check(ops_reply==0xbeef && sent==0);
  command("P2xx00\r");check(ops_reply==0xbeef && !CanBridge_IsOpen() && sent==0);
@@ -327,7 +356,10 @@ int main(void){
   check(used==sizeof expected&&memcmp(raw,expected,sizeof expected)==0);
  }
  check(test_command_deadline()==0);
+ check(test_ops_stop()==0);
  check(test_wire_timeout()==0);
  check(test_braking()==0);
  puts("nav CAN: passive observer, low-priority read requests and 500ms watchdog passed");return 0;
 }
+
+#endif /* TEST_OPS_PIPELINE */

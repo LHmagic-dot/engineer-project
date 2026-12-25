@@ -1,0 +1,66 @@
+"""Fail-closed, per-unlock OP2 binding shared by the GUI and motor writer."""
+import threading
+import time
+
+import heading_assist
+
+
+def wheel_issue(motors, *, at_rest=False):
+    if set(motors) != {1,2,3,4}:
+        return '轮组不完整'
+    now = time.monotonic()
+    for motor in motors.values():
+        if motor.speed_at is None or now - motor.speed_at >= .240:
+            return '四轮转速反馈延迟'
+        if at_rest and (motor.rpm != 0 or motor.target_rpm):
+            return '等待四轮实际停稳'
+    return None
+
+
+def startup(bridge):
+    if not getattr(bridge, 'ops_v2', False) or not bridge.alive:
+        return '需要四轮版 OP2 固件', None
+    if getattr(bridge, 'ops_trip', False):
+        return '主控已锁定，请停稳后断开重连', None
+    reading = heading_assist.feedback(bridge, time.monotonic())
+    if not reading:
+        return '等待有效的 OPS 补偿航向', None
+    segment, row = reading
+    if row[14] != 2:
+        return '等待 OPS 四轮零速更新', None
+    return None, (bridge.ops_link, segment)
+
+
+class DriveBinding:
+    """A good packet alone cannot release a trip. Only a new operator action can."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._session = None
+        self._fault = None
+
+    def begin(self, bridge):
+        with self._lock:
+            self._fault, self._session = startup(bridge)
+            return self._fault
+
+    def end(self):
+        with self._lock:
+            self._session = None
+
+    def check(self, bridge):
+        with self._lock:
+            if self._session is None:
+                return self._fault or 'OPS 未解锁'
+            failure = None
+            if getattr(bridge, 'ops_trip', False):
+                failure = '主控 OPS 保护触发，请停稳后断开重连'
+            else:
+                reading = heading_assist.feedback(bridge, time.monotonic())
+                if reading is None:
+                    failure = 'OPS 已过期或航向无效'
+                elif (bridge.ops_link, reading[0]) != self._session:
+                    failure = 'OPS 连接中断或数据不连续'
+            if failure:
+                self._session = None
+                self._fault = failure
+            return failure

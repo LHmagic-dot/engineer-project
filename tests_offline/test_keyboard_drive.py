@@ -15,6 +15,16 @@ import drive  # noqa: E402
 import x42s  # noqa: E402
 
 
+class ValidOps:
+    """Fresh 10 Hz stationary telemetry for legacy, non-OPS GUI tests only."""
+    def read(self):
+        now = time.monotonic()
+        n = int(now * 10)
+        tick = n * 100 & 0xffffffff
+        data = (tick, tick, n & 65535, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 1, n, 0,0,0,0,0)
+        return 0, (now-.005, data)
+
+
 class FakeBridge:
     """记录 send() 的假串口桥，接口和 x42s.SlcanBridge 一致。"""
 
@@ -23,6 +33,8 @@ class FakeBridge:
         self.lock = threading.Lock()
         self.on_frame = None
         self.alive = True
+        self.ops_v2 = self.ops_supported = True
+        self.ops_link = ValidOps()
 
     def send(self, ext_id, data):
         with self.lock:
@@ -237,8 +249,15 @@ def test_gui_strafe_start_only_from_confirmed_rest():
             feed_healthy(ctrl)
             clock.advance(.10)
             feed_healthy(ctrl)
-            if moving:feed_speed(ctrl,2,3)
+            if moving:
+                feed_speed(ctrl,2,3)
+                app.toggle_arm()
+                assert not app.armed and not br.speed_frames()
+                feed_healthy(ctrl)
             app.toggle_arm()
+            assert app.armed
+            # Retain the old launch assertion for motion *after* a valid unlock.
+            if moving:feed_speed(ctrl,2,3)
             app.active={action}
             app._drive()
             assert app.speeds==ZERO
@@ -271,6 +290,7 @@ def test_gui_strafe_handoff_and_cancellation():
         app.active={'right'}
         seq=[]
         for i in range(9):
+            if i in (3,6): feed_healthy(ctrl)  # wheel feedback now required within 240 ms
             app._drive()
             seq.append(app.speeds.copy())
             clock.advance(.04)
@@ -980,6 +1000,7 @@ def test_gui_trajectory_preserves_ratios_and_zero_reset():
             app.tick()
         assert app.speeds == {"LF": 10, "RF": 40, "LR": 10, "RR": 40}  # ratio intact
 
+        feed_healthy(ctrl)  # keep the independent 240 ms wheel guard fresh
         held.clear()                               # zero requested: reset + immediate 0
         app.active = app.keys.actions()
         br.clear()
@@ -1120,6 +1141,8 @@ def test_gui_fault_recovery_is_explicit_and_separate_from_enter():
         clock.advance(.04)
         br.mechanism_status=(clock(),status(mix=1,uack=1))
         arm.tick()
+        assert not app.armed and '停稳' in app._banner()[0]
+        feed_healthy(ctrl)  # the old 27 RPM reading must not be accepted at unlock
         app._redraw()
         assert not app.armed and 'Enter' in app._banner()[0]
         from types import SimpleNamespace
@@ -1164,6 +1187,7 @@ def test_gui_combined_control_both_orders_and_stop():
             assert any(app.speeds.values()) and arm.parallel.values==[3500,150,150]
             if hold:
                 axis_keys.remove(ord('J'))
+                feed_healthy(ctrl)
                 for mask,expected in [('06',[0,150,150]),('00',[0,0,0])]:
                     if mask=='00':axis_keys.clear()
                     clock.advance(.05)
@@ -1254,6 +1278,7 @@ def test_gui_stalled_tick_emergency_stops():
         original_log = app.log
         app.log = lambda message: (logs.append(message), original_log(message))
         clock.advance(0.3)                         # stalled UI tick > 0.25 s
+        feed_healthy(ctrl)  # the CAN reader is healthy while the GUI stalls
         app.tick()
         assert not app.armed
         assert app.speeds == ZERO and app.requested_speeds == ZERO

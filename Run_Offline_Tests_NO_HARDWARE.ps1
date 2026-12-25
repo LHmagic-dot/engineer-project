@@ -1,16 +1,16 @@
-param([string]$Gcc = 'gcc', [string]$Python = 'python')
+﻿param([string]$Gcc = 'gcc', [string]$Python = 'python')
 $ErrorActionPreference='Stop'
 $root=$PSScriptRoot
 $out=Join-Path $root 'cmake-build-debug\host_tests'
 [IO.Directory]::CreateDirectory($out)|Out-Null
-
 $env:PYTHONPATH=(Join-Path $root 'pc_remote')+';'+(Join-Path $root 'tests_offline')
 $env:PYTHONIOENCODING='utf-8';$env:PYTHONDONTWRITEBYTECODE='1';$env:TMP=$out;$env:TEMP=$out
 Push-Location $root
 try{
  $cases=@(
- @{name='competition_task';sources=@('tests_offline/test_competition_task.c','Core/Src/competition_task.c')}
+ @{name='ops_pipeline';sources=@('tests_offline/test_ops_pipeline.c','Core/Src/ops.c')}
  @{name='ops_port';sources=@('tests_offline/test_ops_port.c','Core/Src/ops.c')}
+ @{name='competition_task';sources=@('tests_offline/test_competition_task.c','Core/Src/competition_task.c')}
  @{name='pi_task';sources=@('tests_offline/test_pi_task.c','Core/Src/competition_task.c')}
  @{name='pi_dma';sources=@('tests_offline/test_pi_dma.c')}
  @{name='yaw_point_hold_bound';sources=@('-DRC_YAW_NATIVE_SPEED_SERVO=1','-DRC_YAW_HIGH_SPEED_OPERATION=1','-DRC_YAW_TELEOP_VELOCITY=1','-DRC_YAW_POINT_DELAY_MS=18','-DRC_YAW_COMMISSIONING=1','tests_offline/test_yaw_point_hold_bound.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/yaw_point_plan.c','Core/Src/velocity_reference.c')},
@@ -68,7 +68,8 @@ try{
  }
  & $Python -B ops/verify.py
  if($LASTEXITCODE -ne 0){throw 'OPS stream regression failed'}
- foreach($test in @('test_ops_heading.py','test_arm_coordinates.py','test_compact_ack.py','test_extension_prepare.py','test_parallel_client.py','test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
+ foreach($test in @('test_ops_heading.py','test_ops_track.py','test_arm_coordinates.py','test_compact_ack.py','test_extension_prepare.py','test_parallel_client.py','test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
+  if (($test -eq 'test_ops_track.py' -or $test -eq 'test_remote_ui.py') -and -not (Test-Path -LiteralPath 'validation_track_20261224/实测短行程.csv')) { Write-Output "$test : NOT RUN (local historical track data absent)"; continue }
   & $Python -B (Join-Path 'tests_offline' $test)
   if($LASTEXITCODE -ne 0){throw "Python test failed: $test"}
  }

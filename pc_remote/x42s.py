@@ -23,7 +23,7 @@ class SlcanBridge:
     """Talks to the STM32 CAN bridge firmware over a serial port."""
 
     # Legacy offline bridge adapters may implement only the original L2 interface.
-    ops_v2 = ops_supported = False
+    ops_v2 = ops_supported = ops_trip = False
     ops_sample = None
 
     def __init__(self, port, baud=115200):
@@ -53,6 +53,7 @@ class SlcanBridge:
         self._recorder = None
         self.recording_errors = 0
         self._running = True
+        self._channel_started = False
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -117,6 +118,9 @@ class SlcanBridge:
     def _handle_line(self, line):
         self._record('rx_line', {'line':line})
         line = line.strip()
+        if line in ('W,OPS','W,OPS_LOCK'):
+            self.ops_trip = True
+            return
         if line == 'W,TIMEOUT':
             self.wheel_timeout = True
             return
@@ -181,12 +185,19 @@ class SlcanBridge:
                 self._reply_cv.wait(left)
 
     # ----------------------------------------------------------- public API
-    def open_channel(self):
+    def open_channel(self, *, require_ops=False):
         self._write("\r\r")
         time.sleep(0.05)
         version = self._command("V", "V")
         if version != "V1013":
             raise BridgeError(f"unexpected firmware version {version!r}")
+        if require_ops:
+            # Read capabilities before opening CAN or sending any motor setup.
+            answer = self._command('L?',('LOPS2','LNAV1','L DISABLED_OPS_NOT_INSTALLED',
+                                          'L LEGACY_DISABLED OPS_USE_P?'),timeout=.3)
+            if answer != 'LOPS2G':
+                raise BridgeError('需要带停车保护的四轮 OP2 固件（LOPS2G），未打开 CAN')
+        self._channel_started = True
         self._command("C", "")
         self._command("S6", "")
         errors_before = self.errors
@@ -195,16 +206,19 @@ class SlcanBridge:
             raise BridgeError("bridge refused to open CAN (HSE clock missing or bus stuck)")
         # Prior connection's timeout is cleared only by the C/S6/O handshake.
         self.wheel_timeout = False
+        self.ops_trip = False
         self.ops_v2 = self.ops_supported = False
         self.ops_sample = None
         self.ops_link = ops_display.OpsLink()
         try:
             reply = self._command('L?', ('LOPS2','LNAV1','L DISABLED_OPS_NOT_INSTALLED','L LEGACY_DISABLED OPS_USE_P?'), timeout=0.3)
             self.sensor_supported = reply == 'LNAV1'
-            self.ops_v2 = reply == 'LOPS2'
+            self.ops_v2 = reply in ('LOPS2', 'LOPS2G')
             self.ops_supported = self.ops_v2 or reply == 'L LEGACY_DISABLED OPS_USE_P?'
         except BridgeError:
-            self.sensor_supported = False  # Older bridge firmware remains usable.
+            self.sensor_supported = False  # read-only tools may use older bridges
+        if require_ops and (not self.ops_v2 or reply != 'LOPS2G'):
+            raise BridgeError('OP2 通道复核失败，禁止驾驶')
 
     def request_telemetry(self):
         if self.ops_v2:
@@ -230,7 +244,7 @@ class SlcanBridge:
 
     def close(self):
         try:
-            if self._running:
+            if self._running and self._channel_started:
                 self._write("C\r")
                 time.sleep(0.1)
         except (serial.SerialException, OSError):
@@ -338,6 +352,7 @@ class MotorController:
         self.log = log
         self._lock = threading.Lock()
         self._running = True
+        self.ops_guard = None
         self._deadman_timeout = None   # set by feed(); None = dead-man switch off
         self._last_feed = 0.0
         bridge.on_frame = self._on_frame
@@ -351,8 +366,20 @@ class MotorController:
         self._thread.start()
 
     # ---------------------------------------------------------------- commands
+    def _guard_ok_locked(self):
+        if self.ops_guard is None:
+            return True
+        reason = self.ops_guard.check(self.bridge)
+        if not reason:
+            return True
+        self._stop_all_locked()
+        self.log(reason + '，已请求四轮急停')
+        return False
+
     def set_target(self, addr, rpm):
         with self._lock:
+            if rpm and not self._guard_ok_locked():
+                return False
             m = self.motors[addr]
             if rpm != m.target_rpm:
                 m.finish_after = None
@@ -369,6 +396,8 @@ class MotorController:
         """
         with self._lock:
             for addr, rpm in targets.items():
+                if rpm and not self._guard_ok_locked():
+                    return False
                 m = self.motors[addr]
                 rpm = int(rpm)
                 if rpm == m.target_rpm:
@@ -405,18 +434,21 @@ class MotorController:
         once this method starts no older speed frame can be sent after it. If one
         wheel's send fails the remaining wheels are still stopped.
         """
-        first_error = None
         with self._lock:
-            for m in self.motors.values():
-                m.target_rpm = 0
-                m.zero_resends = 0
-                m.finish_after = None
-            for a in self.motors:
-                try:
-                    self.bridge.send(a << 8, FRAME_STOP)
-                except Exception as exc:  # noqa: BLE001 - stop every remaining wheel
-                    if first_error is None:
-                        first_error = exc
+            self._stop_all_locked()
+
+    def _stop_all_locked(self):
+        first_error = None
+        for m in self.motors.values():
+            m.target_rpm = 0
+            m.zero_resends = 0
+            m.finish_after = None
+        for a in self.motors:
+            try:
+                self.bridge.send(a << 8, FRAME_STOP)
+            except Exception as exc:  # noqa: BLE001 - attempt all wheels
+                if first_error is None:
+                    first_error = exc
         if first_error is not None:
             raise first_error
 
@@ -509,6 +541,15 @@ class MotorController:
                 plan.append((m.addr, FRAME_STOP))
         return plan
 
+    def _refresh_locked(self, now):
+        # Check each command immediately before the write, not just in Tk.
+        plan = self._speed_plan(now)
+        for addr, frame in plan:
+            if self.motors[addr].target_rpm and not self._guard_ok_locked():
+                return []
+            self.bridge.send(addr << 8, frame)
+        return plan
+
     def _loop(self):
         cycle = 0
         tripped = False
@@ -528,10 +569,7 @@ class MotorController:
                         tripped = True
                     elif t0 - self._last_feed <= (self._deadman_timeout or 0):
                         tripped = False
-                    plan = self._speed_plan(t0)
-                    # Sent while holding the lock so set_targets() can't interleave.
-                    for addr, frame in plan:
-                        self.bridge.send(addr << 8, frame)
+                    plan = self._refresh_locked(t0)
                 # Four speed proofs every 100 ms, leaving room for a lost reply
                 # inside the MCU's unchanged 300 ms feedback deadline.
                 codes = [READ_SPEED]

@@ -17,6 +17,33 @@ static uint32_t tail,last,latest[4];
 static uint8_t seen,turning;
 static Ops state;
 static bool running;
+/* Foreground-only. Never carry proof of rest from a previous CAN session. */
+static bool qualified;
+static uint32_t proof_at, proof_epoch;
+void OpsPort_NewSession(void){
+    qualified=false;
+    seen=turning=0;
+    state.quiet=0;
+    state.view.learning=0;
+}
+static bool wheels_fresh(uint32_t now){
+    if(seen!=15)return false;
+    for(unsigned i=0;i<4;i++)if(now-latest[i]>=240u)return false;
+    return true;
+}
+static bool usable(uint32_t now){
+    const OpsView *v=&state.view;
+    return CanBridge_IsOpen() && v->live && v->calibrated &&
+           now-v->at<230u && now-state.learned_at<60000u &&
+           wheels_fresh(now) && !CanBridge_WheelTimeoutMask();
+}
+bool OpsPort_DriveReady(uint32_t now){
+    if(!qualified || proof_epoch!=state.view.epoch || now-proof_at>=230u || !usable(now)){
+        qualified=false;
+        return false;
+    }
+    return true;
+}
 void OpsPort_Wheel(unsigned a,unsigned rpm,uint32_t at){
     if(a<1 || a>4)return;
     uint8_t bit=(uint8_t)(1u<<(a-1));
@@ -26,8 +53,7 @@ void OpsPort_Wheel(unsigned a,unsigned rpm,uint32_t at){
 static OpsQuiet rest(uint32_t now){
     if(CanBridge_WheelTimeoutMask()||CanBridge_RecentWheelMask(now))return OPS_NO;
     if(!CanBridge_IsOpen()){seen=turning=0;return OPS_IDLE;}
-    if(seen!=15 || turning)return OPS_NO;
-    for(unsigned i=0;i<4;i++)if(now-latest[i]>=240u)return OPS_NO;
+    if(turning || !wheels_fresh(now))return OPS_NO;
     return OPS_WHEELS_ZERO;
 }
 static void start(uint32_t now){
@@ -43,7 +69,7 @@ static void start(uint32_t now){
 }
 void OpsPort_Init(void){
     Ops_Init(&state);
-    seen=turning=0;running=false;
+    OpsPort_NewSession();running=false;
     __HAL_RCC_GPIOB_CLK_ENABLE();__HAL_RCC_DMA1_CLK_ENABLE();__HAL_RCC_USART3_CLK_ENABLE();
     GPIO_InitTypeDef g={0};
     g.Pin=GPIO_PIN_11;g.Mode=GPIO_MODE_AF_PP;g.Pull=GPIO_PULLUP;
@@ -97,7 +123,15 @@ static void report(bool protected_reply,uint16_t token){
         if(snprintf(buf+n,7,",%04X\r",(unsigned)crc)!=6)return;
         n+=6;
     }
-    Uart1_Write(buf,(uint32_t)n);
+    /* Only successfully queued OP2 telemetry can renew the local drive gate.
+       P? and unrelated traffic never qualify. The PC independently validates
+       each reply and stops on CRC, token or continuity failure. */
+    if(Uart1_Write(buf,(uint32_t)n) && protected_reply){
+        bool was_ready=OpsPort_DriveReady(now);
+        qualified=ok && usable(now) && (was_ready ||
+                  (a.learning==OPS_WHEELS_ZERO && rest(now)==OPS_WHEELS_ZERO));
+        if(qualified){proof_at=now;proof_epoch=a.epoch;}
+    }
 }
 void OpsPort_Print(void){report(false,0);}
 void OpsPort_Reply(uint16_t token){report(true,token);}
