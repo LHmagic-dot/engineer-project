@@ -404,6 +404,11 @@ bool CanBridge_Send(const CanFrame_t *f)
       (f->dlc != 7u || f->data[1] > 1u || f->data[5] || f->data[6] != ZDT_CHECK))
     return false;
   uint8_t a = moving_wheel(f);
+#if RC_ENCODER_MANUAL
+  if (a && (f->data[2] || f->data[3]>120u || f->data[4]!=10u)) return false;
+  if (is_wheel_frame(f) && f->dlc==5u && f->data[0]==0xf3u && f->data[2] &&
+      ((motion_mask[0]&0x1eu) || !EncoderPort_MayEnable(HAL_GetTick()))) return false;
+#endif
   if (a && (wheel_expired || !OpsPort_DriveReady(HAL_GetTick()))) return false;
   if (!ctx_push(f)) { status_latch |= 0x02u; return false; }
   if (a) wheel_at[a-1] = HAL_GetTick();

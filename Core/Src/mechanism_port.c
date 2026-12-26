@@ -103,6 +103,26 @@ static bool current_waiting,current_sent,current_seen;
 static uint32_t current_request,current_at;
 static uint16_t current_ma;
 static uint32_t status_request[2],speed_request[2],pos_request[2];
+/* Passive SWD diagnostics since boot. tx_ok counts completed 3C queries,
+   rx any addressed extended data, valid matched fresh 3C responses.
+   CAN ACK alone does not identify a responding motor. No control use. */
+static volatile struct {uint32_t tx_ok,rx,valid;} step_diag[2];
+/* Record the last wire image even when its packet layout is not recognized.
+   Fixed-size, foreground-only, no change to filters, queries or permissives. */
+typedef struct {
+ uint32_t count,at;
+ uint8_t part,dlc,data[8];
+} StepWire;
+static volatile StepWire step_wire[2][7];
+static void observe_step(unsigned axis,uint32_t id,unsigned dlc,const uint8_t *data,uint32_t now){
+ static const uint8_t code[]={0x3c,0x35,0x36,0x27,0x1a,0x31};
+ unsigned k=0;
+ while(k<sizeof code && (!dlc || code[k]!=data[0]))k++;
+ volatile StepWire *s=&step_wire[axis][k];
+ s->part=(uint8_t)id;s->dlc=(uint8_t)dlc;
+ for(unsigned i=0;i<8;i++)s->data[i]=i<dlc?data[i]:0;
+ s->at=now;s->count++;step_diag[axis].rx++;
+}
 static uint8_t diag_speed_valid,diag_pos_valid;
 static int16_t diag_speed_rpm10[2];
 static uint32_t diag_speed_at[2],diag_pos_at[2],diag_pos_mag[2];
@@ -137,7 +157,12 @@ static bool step_configured(unsigned i){
  (step_sign[i]==1||step_sign[i]==-1) && RC_AXIS_SPEED_LIMIT_RPM10>0 && RC_AXIS_SPEED_LIMIT_RPM10<=100;
 }
 static bool yaw_configured(void){return (RC_YAW_24V_WIRING_AND_ENVELOPE_VERIFIED && limits_valid(MR_YAW))||manual_without_external_limits(MR_YAW);}
+/* Independent of enable/stop proof: two solicited, separated, recent
+ * samples in the same idle interval. Never used to create a preparation. */
+static uint8_t parked_speed,parked_position;
+static uint32_t parked_speed_at[2],parked_position_at[2];
 static void diag_invalidate(void){
+ parked_speed=parked_position=0;
  XO_Reset(&extend_observer);
  current_seen=current_waiting=current_sent=false;
  current_request=current_at=current_ma=0;
@@ -165,7 +190,7 @@ static void collect_tx_completions(void){
   if(pending[i]){
    pending[i]=false;if(!(snapshot&ok))can_fault(5);
    else for(unsigned a=0;a<2;a++)if(pending_owner[i]==step_id[a]){
-    if(pending_command[i]==0x3c)status_sent[a]=true;
+    if(pending_command[i]==0x3c){status_sent[a]=true;step_diag[a].tx_ok++;}
     if(pending_command[i]==0x35)speed_sent[a]=true;
     if(pending_command[i]==0x36)pos_sent[a]=true;
     if(a==1 && pending_command[i]==0x27 && current_waiting)current_sent=true;
@@ -246,6 +271,24 @@ static bool step_query(unsigned i,uint8_t command,uint32_t now){
  else speed_sent[i]=false;
  *waiting=true;*requested=now;return true;
 }
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+/* Reorder (never add) one diagnostic slot when a queued reversal can take
+ * its next stop sample. Give each threshold just one early query. A missing
+ * or nonzero reply returns to the fair sweep, with normal timeout handling.
+ * The RX gate still requires two distinct, confirmed replies at 100/+40 ms. */
+static bool due_stop_query(uint32_t now){
+ if(!parallel_monitor || !step_stopping)return false;
+ for(unsigned i=0;i<2;i++){
+  if(!(step_stopping&step_stop_sent&(1u<<i)))continue;
+  uint32_t due=zero_samples[i]?zero_at[i]+40u:stop_started[i]+100u;
+  if((uint32_t)(now-due)>=0x80000000u ||
+     (uint32_t)(speed_request[i]-due)<0x80000000u ||
+     (uint32_t)(now-speed_request[i])<20u)continue;
+  if(step_query(i,0x35,now))return true;
+ }
+ return false;
+}
+#endif
 static bool init_can2(void){
  if(!RC_CAN2_PB13_PB12_CONFIRMED || (RC_CAN2_COMMON_BITRATE!=500000u&&RC_CAN2_COMMON_BITRATE!=1000000u) || HAL_RCC_GetPCLK1Freq()!=42000000u)return false;
  __HAL_RCC_GPIOB_CLK_ENABLE();__HAL_RCC_CAN1_CLK_ENABLE();__HAL_RCC_CAN2_CLK_ENABLE();
@@ -672,6 +715,7 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
   if(f->dlc==3&&(f->data[0]==0xf6||f->data[0]==0xfe||f->data[0]==0xf3)&&
      f->data[1]!=0x02&&((step_moving|step_stopping|step_enabling)&(1u<<i)))port_fault=true;
   if(f->dlc==4&&f->data[0]==0x3c&&status_waiting[i]&&status_sent[i]&&(uint32_t)(now-status_request[i])<100u){
+   step_diag[i].valid++;
    status_waiting[i]=false;step_seen|=(uint8_t)(1u<<i);step_at[i]=now;step_health[i]=f->data[1];step_status[i]=f->data[2];
    if(!AF_ZdtHealthy(step_health[i],step_status[i]))step_prepared&=(uint8_t)~(1u<<i);
    if(i==1&&((step_health[i]&0x3fu)!=3u||(step_status[i]&0x0cu)))extend_open_verified=extend_x_verified=false;
@@ -680,7 +724,14 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
    * Unsolicited, stale, wrong-sign, wrong-length and bad-checksum frames never update the cache. */
   if(f->dlc==7&&f->data[0]==0x36&&f->data[1]<=1&&pos_waiting[i]&&pos_sent[i]&&(uint32_t)(now-pos_request[i])<100u){
    pos_waiting[i]=false;
-   diag_pos_mag[i]=((uint32_t)f->data[2]<<24)|((uint32_t)f->data[3]<<16)|((uint32_t)f->data[4]<<8)|(uint32_t)f->data[5];
+   uint32_t mag=((uint32_t)f->data[2]<<24)|((uint32_t)f->data[3]<<16)|((uint32_t)f->data[4]<<8)|(uint32_t)f->data[5];
+   uint8_t bit=(uint8_t)(1u<<i);
+   uint32_t gap=now-diag_pos_at[i];
+   parked_position&=(uint8_t)~bit;
+   if((diag_pos_valid&bit)&&gap>=40u&&gap<200u&&diag_pos_mag[i]==mag&&diag_pos_negative[i]==f->data[1]){
+    parked_position|=bit;parked_position_at[i]=diag_pos_at[i];
+   }
+   diag_pos_mag[i]=mag;
    diag_pos_negative[i]=f->data[1];diag_pos_at[i]=now;diag_pos_valid|=(uint8_t)(1u<<i);
    if(i==1){
     XO_Update(&extend_observer,diag_pos_mag[i],diag_pos_negative[i]!=0,now);
@@ -694,7 +745,13 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
    /* Live speed diagnostics update outside stopping; they are not stop proof. */
    if(rpm10)stationary_samples[i]=0;
    else if(stationary_samples[i]<2&&(!stationary_samples[i]||(uint32_t)(now-stationary_at[i])>=40u)){stationary_samples[i]++;stationary_at[i]=now;}
-   diag_speed_rpm10[i]=rpm10;diag_speed_at[i]=now;diag_speed_valid|=(uint8_t)(1u<<i);
+   uint8_t bit=(uint8_t)(1u<<i);
+   uint32_t gap=now-diag_speed_at[i];
+   parked_speed&=(uint8_t)~bit;
+   if((diag_speed_valid&bit)&&gap>=40u&&gap<200u&&!diag_speed_rpm10[i]&&!rpm10){
+    parked_speed|=bit;parked_speed_at[i]=diag_speed_at[i];
+   }
+   diag_speed_rpm10[i]=rpm10;diag_speed_at[i]=now;diag_speed_valid|=bit;
    if((parallel_monitor||(i==1&&RC_EXTEND_HOST_TRACKING_ENABLED))&&(step_moving&(1u<<i))){
     /* Keep an immediate absolute ceiling; sustained ID6 overspeed is measured
        from position above, rather than an isolated native velocity impulse. */
@@ -737,15 +794,36 @@ bool MP_GetYawTraceEntry(unsigned index,MP_YawTraceEntry *entry){
  *entry=yaw_trace[(yaw_trace_head+MP_YAW_TRACE_CAPACITY-yaw_trace_info.count+index)%MP_YAW_TRACE_CAPACITY];
  return true;
 }
+bool MP_CanKeepPreparation(uint32_t now,uint32_t since){
+ /* Read-only. A host-lease reset may reuse both live preparations, never
+  * enable a motor, recover a bus, or re-create authorization after a gap. */
+ uint32_t interval=now-since;
+ if(interval>=0x80000000u||MP_Fault()||MP_Busy()||step_moving||servo_started||parallel_monitor||
+    yaw.point_pending||yaw.trial_pending_ms||yaw.armed||step_reference_active||
+    !MP_ChassisStoppedSince(now,since)||(MP_ReadyMask(now)&7u)!=7u||
+    (parked_speed&parked_position&diag_speed_valid&diag_pos_valid&3u)!=3u)return false;
+ if(yaw.state!=DM_IDLE&&(!(MP_StoppedMask(now)&1u)||yaw.state!=DM_DONE||now-yaw.last_rx>=interval))return false;
+ for(unsigned i=0;i<2;i++){
+  if(diag_speed_rpm10[i]||now-step_at[i]>=interval||
+     now-parked_speed_at[i]>=interval||now-parked_position_at[i]>=interval||
+     now-parked_speed_at[i]>=300u||now-parked_position_at[i]>=300u||
+     now-diag_speed_at[i]>=200u||now-diag_pos_at[i]>=200u)return false;
+ }
+ return true;
+}
 bool MP_Reset(void){
- yaw_trace_finish(); /* Preserve a completed session even before the next poll. */
- if(yaw_read_waiting||yaw_read_cooling||calibration_active||mode_waiting||pid_write_waiting)return false;
+ bool recover_bus=can2_fault||(can2_ready&&(mechanism_can2.Instance->ESR&(CAN_ESR_BOFF|CAN_ESR_EPVF)));
+ /* A rejected UR while still stopping must not invalidate the ongoing
+  * controller. A faulted bus still needs recovery for its pending FE. */
+ if(yaw_read_waiting||yaw_read_cooling||calibration_active||mode_waiting||pid_write_waiting||
+    step_moving||step_enabling||servo_started||servo_stopping||DM_Active(&yaw)||
+    (step_stopping&&!recover_bus))return false;
+ yaw_trace_finish();
  pid_waiting=pid_sent=pid_valid=pid_write_ack=config_valid=info_valid=system_valid=false;
  extend_open_verified=extend_x_verified=false;
  stationary_samples[0]=stationary_samples[1]=0;step_reference_active=0;XT_Reset(&extend_tracker);
  step_prepared=0;
- if(step_moving||step_enabling||servo_stopping||DM_Active(&yaw))return false;
- if(can2_fault||(can2_ready&&(mechanism_can2.Instance->ESR&(CAN_ESR_BOFF|CAN_ESR_EPVF)))){
+ if(recover_bus){
   if(can2_ready){abort_owner(0);(void)HAL_CAN_Stop(&mechanism_can2);}
   yaw_probe_seen=false;yaw_probe_waiting=false;step_seen=0;
   memset(status_waiting,0,sizeof status_waiting);memset(speed_waiting,0,sizeof speed_waiting);
@@ -873,6 +951,9 @@ void MP_Service(uint32_t now){
  /* Dispatch before emitting new queries, so old queued frames cannot answer a new request. */
  for(unsigned i=0;i<8&&HAL_CAN_GetRxFifoFillLevel(&mechanism_can2,CAN_RX_FIFO0);i++){
   CAN_RxHeaderTypeDef h;CanFrame_t f={0};if(HAL_CAN_GetRxMessage(&mechanism_can2,CAN_RX_FIFO0,&h,f.data)!=HAL_OK){can_fault(6);break;}
+  if(h.IDE==CAN_ID_EXT && h.RTR==CAN_RTR_DATA){
+   for(unsigned a=0;a<2;a++)if((h.ExtId>>8)==step_id[a])observe_step(a,h.ExtId,h.DLC,f.data,now);
+  }
   if(can2_fault||delayed||h.RTR!=CAN_RTR_DATA||h.DLC>8)continue;
   f.id=h.IDE==CAN_ID_EXT?h.ExtId:h.StdId;f.ext=h.IDE==CAN_ID_EXT;f.dlc=(uint8_t)h.DLC;
   if(f.ext){pid_receive(&f,now);step_receive(&f,now);}
@@ -932,6 +1013,9 @@ void MP_Service(uint32_t now){
     if(yaw_send(0,&stopped))yaw_probe_tx=now;
    }else if(yaw_send(0,&read)){yaw_probe_tx=now;yaw_probe_waiting=true;}
   }else{
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+   if(due_stop_query(now))return;
+#endif
    bool sample_current=(parallel_monitor||calibration_active) && !step_stopping && !step_enabling;
    unsigned slots=sample_current?7u:(monitor?6u:2u);
    unsigned slot=(query_slot++)%slots;

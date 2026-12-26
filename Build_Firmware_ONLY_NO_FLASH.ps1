@@ -1,8 +1,11 @@
-﻿$ErrorActionPreference='Stop'
-$cmake='D:\Clion\CLion 2025.1.3\bin\cmake\win\x64\bin\cmake.exe'
+param([ValidateSet('factory','ki001','ki002','kp2','baseline','speed','speed_p_only','speed_high','speed_teleop','speed_teleop_bw80','speed_point_delay18','speed_remote_trial','speed_remote')][string]$YawNativeProfile='speed_remote',[switch]$WithOPS,[string]$CMakeExecutable='cmake',[string]$NinjaExecutable='ninja')
+$manual=if($WithOPS){'OFF'}else{'ON'}
+$ErrorActionPreference='Stop'
+$cmake=$CMakeExecutable
 $source=$PSScriptRoot
-$build=Join-Path $PSScriptRoot 'cmake-build-debug'
-& $cmake -S $source -B $build -G Ninja '-DCMAKE_MAKE_PROGRAM=D:/Clion/CLion 2025.1.3/bin/ninja/win/x64/ninja.exe' -DCMAKE_BUILD_TYPE=Debug
+$directory='cmake-build-debug'
+$build=Join-Path $PSScriptRoot $directory
+& $cmake -S $source -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$NinjaExecutable" -DCMAKE_BUILD_TYPE=Debug "-DRC_YAW_NATIVE_PROFILE=$YawNativeProfile" "-DRC_ENCODER_MANUAL=$manual" '-DRC_YAW_BREAKAWAY_CAP_MNM=0' '-DRC_YAW_HOST_SPEED_CAP_MNM=0'
 if($LASTEXITCODE -ne 0){throw 'Configure failed'}
 & $cmake --build $build
 if($LASTEXITCODE -ne 0){throw 'Build failed'}

@@ -50,6 +50,60 @@ def yaw_trim(r, base):
 
 
 class TestLink(unittest.TestCase):
+    def test_more_frequent_ops_preserves_outstanding_token(self):
+        with fake_monotonic(FakeClock()) as clock:
+            b=x42s.SlcanBridge.__new__(x42s.SlcanBridge)
+            b.ops_link=ops_display.OpsLink()
+            b.ops_v2=True
+            sent=[]
+            b._write=sent.append
+            b.poll_ops()
+            clock.advance(.050)
+            b.poll_ops()
+            self.assertEqual(len(sent),1)
+            clock.advance(.022)
+            self.assertTrue(b.ops_link.accept(packet(sent[0], values(0,0))))
+            generation=b.ops_link.read()[0]
+            b.poll_ops()
+            clock.advance(.081)
+            b.poll_ops()
+            self.assertEqual(len(sent),3)
+            self.assertGreater(b.ops_link.read()[0],generation)
+            self.assertIsNone(b.ops_link.read()[1])
+            self.assertIsNone(b.ops_link.accept(packet(sent[1],values(1,0))))
+            self.assertIsNone(b.ops_link.read()[1])
+
+    def test_motor_loop_ops_first_and_between_polls(self):
+        from unittest.mock import patch
+        with fake_monotonic(FakeClock()) as clock:
+            br,ctrl=make_ctrl()
+            events=[]
+            br.ops_v2=True
+            ctrl._running=True
+            def ops():
+                events.append(('ops',round(clock(),3)))
+            br.poll_ops=ops
+            def send(addr,data):
+                events.append((data[0],round(clock(),3)))
+            br.send=send
+            def sleep(dt):
+                clock.advance(dt)
+                if clock()>=1000.199:ctrl._running=False
+            with patch.object(x42s.time,'sleep',sleep):
+                ctrl._loop()
+            self.assertEqual(events[0],('ops',1000.0))
+            self.assertEqual([at for name,at in events if name=='ops'],[1000,1000.05,1000.1,1000.15])
+            self.assertEqual([at for name,at in events if name==0x35],[1000]*4+[1000.1]*4)
+            self.assertEqual([at for name,at in events if name==0x36],[1000]*4)
+
+    def test_verified_cold_bias_limit(self):
+        import time
+        for bias, cal, learn, ok in [(62000,1,2,True),(-90000,1,0,True),(90001,1,2,False),
+                                     (-91000,1,2,False),(66000,0,2,False),(60000,1,1,False)]:
+            b = bridge()
+            publish(b,0,changes={'7':bias,'13':cal,'14':learn})
+            self.assertEqual(ha.feedback(b,time.monotonic()) is not None,ok)
+
     def test_real_firmware_reply(self):
         exe = Path(__file__).resolve().parents[1]/'cmake-build-debug/host_tests/ops_port.exe'
         wire = subprocess.check_output([str(exe), 'wire']).decode('ascii').rstrip('\r')

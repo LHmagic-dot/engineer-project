@@ -76,6 +76,7 @@ void OpsPort_NewSession(void){}
 void OpsPort_Wheel(unsigned a,unsigned rpm,uint32_t at){
  if(a>=1 && a<=4 && rpm==0 && at==123)ops_mask|=1u<<a;
 }
+void OpsPort_Position(unsigned a,const uint8_t p[7],uint32_t t){(void)a;(void)p;(void)t;}
 void OpsPort_Print(void){ops_print++;}
 void OpsPort_Reply(uint16_t token){ops_reply=token;}
 #endif

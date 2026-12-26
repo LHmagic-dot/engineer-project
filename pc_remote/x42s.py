@@ -10,6 +10,7 @@ import serial
 import serial.tools.list_ports
 from sensor_view import TelemetryStore
 import ops_display
+from encoder_link import EncoderLink
 
 CHECK = 0x6B
 COUNTS_PER_REV = 65536  # Emm 0x36 position: 65536 counts per motor shaft revolution
@@ -23,7 +24,7 @@ class SlcanBridge:
     """Talks to the STM32 CAN bridge firmware over a serial port."""
 
     # Legacy offline bridge adapters may implement only the original L2 interface.
-    ops_v2 = ops_supported = ops_trip = False
+    ops_v2 = ops_supported = ops_trip = encoder_v1 = False
     ops_sample = None
 
     def __init__(self, port, baud=115200):
@@ -118,7 +119,11 @@ class SlcanBridge:
     def _handle_line(self, line):
         self._record('rx_line', {'line':line})
         line = line.strip()
-        if line in ('W,OPS','W,OPS_LOCK'):
+        if line.startswith('EN1'):
+            if self.encoder_v1:
+                self.encoder_link.accept(line)
+            return
+        if line in ('W,OPS','W,OPS_LOCK','W,ENC','W,ENC_LOCK','W,ENC_LIMIT'):
             self.ops_trip = True
             return
         if line == 'W,TIMEOUT':
@@ -185,18 +190,20 @@ class SlcanBridge:
                 self._reply_cv.wait(left)
 
     # ----------------------------------------------------------- public API
-    def open_channel(self, *, require_ops=False):
+    def open_channel(self, *, require_ops=False, require_drive=False):
         self._write("\r\r")
         time.sleep(0.05)
         version = self._command("V", "V")
         if version != "V1013":
             raise BridgeError(f"unexpected firmware version {version!r}")
-        if require_ops:
+        protected = require_ops or require_drive
+        wanted = ('LOPS2G',) if require_ops else ('LOPS2G','LENC1G')
+        if protected:
             # Read capabilities before opening CAN or sending any motor setup.
-            answer = self._command('L?',('LOPS2','LNAV1','L DISABLED_OPS_NOT_INSTALLED',
+            answer = self._command('L?',('LOPS2','LENC1','LNAV1','L DISABLED_OPS_NOT_INSTALLED',
                                           'L LEGACY_DISABLED OPS_USE_P?'),timeout=.3)
-            if answer != 'LOPS2G':
-                raise BridgeError('需要带停车保护的四轮 OP2 固件（LOPS2G），未打开 CAN')
+            if answer not in wanted:
+                raise BridgeError('需要带停车保护的四轮固件（'+' / '.join(wanted)+'），未打开 CAN')
         self._channel_started = True
         self._command("C", "")
         self._command("S6", "")
@@ -210,18 +217,35 @@ class SlcanBridge:
         self.ops_v2 = self.ops_supported = False
         self.ops_sample = None
         self.ops_link = ops_display.OpsLink()
+        self.encoder_link = EncoderLink()
+        self.encoder_v1 = False
+        reply = None
         try:
-            reply = self._command('L?', ('LOPS2','LNAV1','L DISABLED_OPS_NOT_INSTALLED','L LEGACY_DISABLED OPS_USE_P?'), timeout=0.3)
+            reply = self._command('L?', ('LOPS2','LENC1','LNAV1','L DISABLED_OPS_NOT_INSTALLED','L LEGACY_DISABLED OPS_USE_P?'), timeout=0.3)
             self.sensor_supported = reply == 'LNAV1'
             self.ops_v2 = reply in ('LOPS2', 'LOPS2G')
             self.ops_supported = self.ops_v2 or reply == 'L LEGACY_DISABLED OPS_USE_P?'
         except BridgeError:
             self.sensor_supported = False  # read-only tools may use older bridges
-        if require_ops and (not self.ops_v2 or reply != 'LOPS2G'):
-            raise BridgeError('OP2 通道复核失败，禁止驾驶')
+        if protected and reply != answer:
+            self.ops_v2 = False
+            raise BridgeError('四轮固件复核失败，禁止驾驶')
+        self.encoder_v1 = reply == 'LENC1G'
+
+    def poll_ops(self):
+        if self.encoder_v1:
+            query = self.encoder_link.request()
+            if query is not None:
+                self._write(query)
+        elif self.ops_v2:
+            query = self.ops_link.request(skip_pending=True)
+            if query is not None:
+                self._write(query)
 
     def request_telemetry(self):
-        if self.ops_v2:
+        if self.encoder_v1:
+            self.poll_ops()
+        elif self.ops_v2:
             self._write(self.ops_link.request())
         elif self.ops_supported:
             self._write('P?\r')
@@ -292,6 +316,7 @@ class MotorState:
         self.zero_pair = (None, None)
         self.rpm = None
         self.position = None        # accumulated counts, signed
+        self.position_sample = None # immutable (rx time, counts) for synchronous batches
         self.status_h = None        # 0x3C byte 1: encoder/calibration/protection flags
         self.status_m = None        # 0x3C byte 2: enable/in-position/stall flags
         # Single serial reader publishes immutable samples for GUI fault snapshots.
@@ -368,6 +393,10 @@ class MotorController:
     # ---------------------------------------------------------------- commands
     def _guard_ok_locked(self):
         if self.ops_guard is None:
+            if getattr(self.bridge,'encoder_v1',False):
+                self._stop_all_locked()
+                self.log('尚未绑定 EN1 手动会话，已拒绝转速请求')
+                return False
             return True
         reason = self.ops_guard.check(self.bridge)
         if not reason:
@@ -508,6 +537,7 @@ class MotorController:
             p = int.from_bytes(data[2:6], "big")
             m.position = -p if data[1] else p
             m.position_at = time.monotonic()
+            m.position_sample = (m.position_at,m.position)
         elif code == READ_STATUS and len(data) == 4 and checksum_ok:
             m.status_h, m.status_m = data[1], data[2]
             m.status_at = time.monotonic()
@@ -570,6 +600,12 @@ class MotorController:
                     elif t0 - self._last_feed <= (self._deadman_timeout or 0):
                         tripped = False
                     plan = self._refresh_locked(t0)
+                # Give OP2 a place ahead of the burst of wheel telemetry. A
+                # 10 Hz source and 10 Hz polling can line up a full frame late.
+                guarded = getattr(self.bridge,'ops_v2',False) or getattr(self.bridge,'encoder_v1',False)
+                poll = getattr(self.bridge, 'poll_ops', None) if guarded else None
+                if poll:
+                    poll()
                 # Four speed proofs every 100 ms, leaving room for a lost reply
                 # inside the MCU's unchanged 300 ms feedback deadline.
                 codes = [READ_SPEED]
@@ -582,7 +618,15 @@ class MotorController:
                         self.bridge.send(addr << 8, frame_read(code))
                 if not plan:
                     self.bridge.keepalive()
-                if cycle % 2 == 0 or getattr(self.bridge, 'ops_v2', False):
+                if poll:
+                    # Same worker, no concurrent reader or extra motor commands.
+                    # Skip the extra poll if already late. Keep the wheel cadence.
+                    due = t0 + self.PERIOD / 2
+                    if time.monotonic() < due:
+                        time.sleep(max(0., due - time.monotonic()))
+                        if self._running and self.bridge.alive and time.monotonic() - due < .015:
+                            poll()
+                elif cycle % 2 == 0 or getattr(self.bridge, 'ops_v2', False):
                     request = getattr(self.bridge, 'request_telemetry', None)
                     if request:
                         request()

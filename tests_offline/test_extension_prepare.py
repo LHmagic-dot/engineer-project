@@ -79,6 +79,45 @@ class PreparationTests(unittest.TestCase):
         self.reply('mechanism_status', status())
         self.reply('mechanism_status', status(ready='04'))
 
+    def test_en1_never_pipelines_diagnostics_behind_status(self):
+        # Real trace. US at t=0, U + UM at 29 ms. Formerly UT, U?, UQ0,
+        # UT, U? could then precede a PE at +37 ms (108 ms to its reply).
+        self.bridge.encoder_v1 = True
+        self.prep.start(self.bridge,self.now)
+        self.assertEqual(self.bridge.writes,['US','UM?'])
+        self.reply('mechanism_status',status(ready='03'),.0244)
+        self.reply('mechanism_mode','UM,state=0',.0042)
+        self.assertNotIn('UQ0',self.bridge.writes)
+        self.prep.tick(self.bridge,self.now+.06)
+        self.assertEqual(self.bridge.writes,['US','UM?','UQ0'])
+        self.now+=.06
+        self.reply('mechanism_status',status(busy=1),.022)
+        self.now+=.088
+        self.prep.tick(self.bridge,self.now)
+        self.assertEqual(self.bridge.writes[-1],'UT')
+        self.assertEqual(self.bridge.writes.count('U?'),0)
+        self.reply('mechanism_diagnostics',diagnostics(101),.046)
+        self.now+=.054
+        self.prep.tick(self.bridge,self.now)
+        self.assertEqual(self.bridge.writes[-1],'U?')
+        self.reply('mechanism_status',status(),.02)
+        self.now+=.09
+        self.prep.tick(self.bridge,self.now)
+        self.assertEqual(self.bridge.writes[-1],'UT')
+        self.reply('mechanism_diagnostics',diagnostics(309),.046)
+        self.assertNotIn('UC2',self.bridge.writes)
+        self.prep.tick(self.bridge,self.now+.04)
+        self.assertEqual(self.prep.phase,'config')
+        self.assertEqual(self.bridge.writes[-2:],['UC2','UC?'])
+
+    def test_en1_rejection_cancels_inside_poll_gap(self):
+        self.bridge.encoder_v1 = True
+        self.prep.start(self.bridge,self.now)
+        self.reply('mechanism_rejection',status(ok=0),.01)
+        self.assertFalse(self.prep.active)
+        self.assertEqual(self.prep.phase,'failed')
+        self.assertEqual(self.bridge.writes[-1],'US')
+
     def test_full_sequence_requires_ack_and_mode_readback(self):
         self.configured()
         self.assertEqual(self.prep.phase, 'mode_ack')
@@ -428,9 +467,11 @@ class PanelPreparationTests(unittest.TestCase):
             armed=False
             def __init__(self):self.bridge=Bridge();self.logs=[]
             def log(self,text):self.logs.append(text)
-            def emergency_stop(self,*args):self.mechanisms.stop()
+            def emergency_stop(self,*args,chassis_only=False):
+                if not chassis_only:self.mechanisms.stop()
         self.app=App();self.p=MechanismPanel(self.app);self.app.mechanisms=self.p
         self.p.bridge=self.app.bridge
+        self.p.client.receive(status(ready='01'),10.)
 
     def start(self):
         with patch('mechanism_panel.time.monotonic',return_value=10):self.p.enable_axis(2)
@@ -462,7 +503,7 @@ class PanelPreparationTests(unittest.TestCase):
     def test_id5_stays_direct_and_no_auto_preparation(self):
         with patch('mechanism_panel.time.monotonic',return_value=10):self.p.tick()
         self.assertNotIn('UQ0',self.app.bridge.writes)
-        self.p.enable_axis(1)
+        with patch('mechanism_panel.time.monotonic',return_value=10.02):self.p.enable_axis(1)
         self.assertEqual(self.app.bridge.writes[-2:],['UE1','U?'])
 
     def test_focus_loss_and_close_cancel_preparation(self):

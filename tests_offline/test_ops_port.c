@@ -50,9 +50,17 @@ static bool Uart1_Write(const void *p,uint32_t n){
 static unsigned seq;
 static unsigned mock_rpm;
 static bool corrupt_frame;
+static bool cold;
+static int32_t enc[4];
+static unsigned enc_mask;
+static void position(unsigned id,int32_t count){
+    uint32_t u=(uint32_t)(count<0?-(int64_t)count:count);
+    uint8_t p[7]={0x36,count<0,(uint8_t)(u>>24),(uint8_t)(u>>16),(uint8_t)(u>>8),(uint8_t)u,0x6b};
+    OpsPort_Position(id,p,tick);
+}
 static void feed(unsigned wheels){
     uint8_t f[38]={0xaa,0x55,2,1,30,(uint8_t)seq,(uint8_t)(seq>>8)};
-    int32_t yaw=-178100+(int32_t)(seq/3);
+    int32_t yaw=-178100+(int32_t)(cold?seq*6:seq/3);
     memcpy(f+15,&yaw,4);
     uint16_t crc=Ops_Crc16(f+2,33);
     f[35]=(uint8_t)crc;f[36]=(uint8_t)(crc>>8);f[37]=0xa5;
@@ -61,6 +69,7 @@ static void feed(unsigned wheels){
         tick+=10;
         if(j==9){
             for(unsigned i=1;i<=wheels;i++){
+                if(enc_mask&(1u<<(i-1)))position(i,enc[i-1]);
 #ifdef TEST_OPS_PIPELINE
                 CanBridge_ObserveWheelSpeed(i,(uint16_t)mock_rpm,false,tick);
 #else
@@ -125,6 +134,19 @@ int main(int argc,char **argv){
     assert(!OpsPort_Get(&v) && v.io==2);
     tick+=18;OpsPort_Service();assert(!OpsPort_Get(&v) && v.io==3);
     stream.NDTR=RING-129;OpsPort_Service();assert(!OpsPort_Get(&v) && v.io==4);
+    OpsPort_Init();cold=true;enc_mask=7;
+    for(int i=0;i<180;i++)feed(4);
+    assert(!OpsPort_Get(&v));
+    enc_mask=15;
+    for(int i=0;i<210;i++){enc[1]-=2;feed(4);}
+    assert(!OpsPort_Get(&v));
+    for(int i=0;i<90;i++)feed(4);
+    OpsPort_NewSession();
+    for(int i=0;i<100;i++)feed(4);
+    OpsPort_Reply(11);assert(!OpsPort_DriveReady(tick));
+    for(int i=0;i<65;i++)feed(4);
+    OpsPort_Reply(12);assert(OpsPort_DriveReady(tick));
+    assert(OpsPort_Get(&v) && v.learning==OPS_WHEELS_ZERO && v.bias_mdeg_s>59.f);
     if(argc==1)puts("PASS OPS PB11 model: DMA ring wrap, per-wheel rest, faults, recovery, OP1/OP2");
     return 0;
 }

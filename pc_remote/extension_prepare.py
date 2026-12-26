@@ -82,7 +82,18 @@ class ExtensionPreparation:
         self.message = self.MESSAGES[phase]
         self.requested = self.now
         self.last_poll = self.now
+        # EN1 shares the 115200 baud line with a wheel proof every 50 ms.
+        # A control command already returns U. Never queue a full UT behind
+        # it, nor start the next phase while diagnostics are draining.
+        if self.en1:
+            if phase == 'stop':
+                command, poll = 'US\rUM?\r', 'UM?\rU?\r'
+            elif phase == 'zero':
+                command = 'UQ0\r'
+            elif phase not in ('idle', 'recovery_settle'):
+                command = command.removesuffix('U?\r')
         self.poll = poll
+        self.next_diagnostics = True
         if phase in ('config', 'readback', 'recovery_config'):
             self.config_before = self._snapshot('mechanism_config', 'UC')
         if phase == 'firmware':
@@ -94,6 +105,7 @@ class ExtensionPreparation:
         if self.active:
             return False
         self.bridge = bridge
+        self.en1 = bool(getattr(bridge, 'encoder_v1', False))
         self.now = self.started = now
         self.active = True
         self.mode_state = None
@@ -197,6 +209,8 @@ class ExtensionPreparation:
             if d is not None and (int(d['pf']) or int(d['cf'])):
                 self._fail('ID6 准备失败：电机或 CAN2 故障')
                 return
+            if self.en1 and now-self.last_poll < .065:
+                return
             phase = self.phase
             if phase == 'stop':
                 mode = self._entry('mechanism_mode', 'UM')
@@ -259,7 +273,11 @@ class ExtensionPreparation:
                     self.phase = 'done'
                     self.message = 'ID6 已准备完成：X 固件、开环 600 mA、主控编码器跟踪'
             if self.active and self.phase == phase and now-self.last_poll >= self.POLL:
-                self._send(self.poll)
+                if self.en1 and phase in ('zero', 'recovery_settle'):
+                    self._send('UT\r' if self.next_diagnostics else 'U?\r')
+                    self.next_diagnostics = not self.next_diagnostics
+                else:
+                    self._send(self.poll)
                 self.last_poll = now
         except (ValueError, KeyError, TypeError, IndexError):
             self._fail('ID6 准备失败：主控反馈格式无效')

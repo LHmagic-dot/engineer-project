@@ -1,4 +1,4 @@
-"""Fail-closed, per-unlock OP2 binding shared by the GUI and motor writer."""
+"""Fail-closed, per-unlock OP2 or EN1 binding shared by the GUI and motor writer."""
 import threading
 import time
 
@@ -17,7 +17,20 @@ def wheel_issue(motors, *, at_rest=False):
     return None
 
 
-def startup(bridge):
+def manual(bridge):
+    return bool(getattr(bridge,'encoder_v1',False))
+
+
+def _manual_check(bridge, **kw):
+    if (not bridge.alive or getattr(bridge,'ops_v2',False)
+            or getattr(bridge,'wheel_timeout',False) or getattr(bridge,'ops_trip',False)):
+        return '四轮保护已触发，请停稳后断开重连', None
+    return bridge.encoder_link.check(**kw)
+
+
+def startup(bridge, *, allow_disabled=False):
+    if manual(bridge):
+        return _manual_check(bridge,start=True,allow_disabled=allow_disabled)
     if not getattr(bridge, 'ops_v2', False) or not bridge.alive:
         return '需要四轮版 OP2 固件', None
     if getattr(bridge, 'ops_trip', False):
@@ -41,6 +54,7 @@ class DriveBinding:
     def begin(self, bridge):
         with self._lock:
             self._fault, self._session = startup(bridge)
+            self._errors = getattr(bridge,"errors",0)
             return self._fault
 
     def end(self):
@@ -52,7 +66,15 @@ class DriveBinding:
             if self._session is None:
                 return self._fault or 'OPS 未解锁'
             failure = None
-            if getattr(bridge, 'ops_trip', False):
+            if manual(bridge):
+                failure, current = _manual_check(bridge)
+                if not failure and getattr(bridge,'errors',0)!=self._errors:
+                    failure = '串口拒绝指令或接收溢出，请停稳后重新解锁'
+                if not failure and current != self._session:
+                    failure = '四轮 EN1 数据不连续，请停稳后重新解锁'
+            elif len(self._session) != 2:
+                failure = '驾驶会话已改变，请停稳后重新连接'
+            elif getattr(bridge, 'ops_trip', False):
                 failure = '主控 OPS 保护触发，请停稳后断开重连'
             else:
                 reading = heading_assist.feedback(bridge, time.monotonic())

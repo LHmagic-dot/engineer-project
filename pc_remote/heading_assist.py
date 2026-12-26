@@ -7,6 +7,7 @@ TRANSLATE = frozenset(('forward', 'back', 'left', 'right'))
 FAULTS = frozenset(('航向不可用', '轮速反馈延迟', '轮组配置变化', '数据中断', '时序异常',
                     '偏角过大', '航向跳变'))
 MAX_AGE_MS = 230
+MAX_BIAS_UDPS = 90000  # Firmware requires stationary encoders for the extended range.
 MAX_ERROR = 6.0
 MAX_TRIM = 6  # peak reduction per affected wheel, effective yaw authority is half
 START_DELAY = .22
@@ -26,7 +27,7 @@ def feedback(bridge, now):
     age = ((a[0] - a[1]) & 0xffffffff) + 1000 * (now - sent)
     if now < sent or age >= MAX_AGE_MS or not (a[12] and a[13]):
         return None
-    if abs(a[7]) > 10000 or a[14] == 1:
+    if abs(a[7]) > MAX_BIAS_UDPS or a[14] == 1:
         return None
     return (breaks, a[15], a[17:]), a
 

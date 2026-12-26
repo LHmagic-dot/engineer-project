@@ -18,8 +18,8 @@ static void retry(PV_State *s){
   if(s->output(s->context,a,0))s->pending_stop&=(uint8_t)~(1u<<a);
 }
 void PV_Stop(PV_State *s,uint32_t now){
- (void)now;s->pending_stop|=s->active;s->armed=false;s->active=0;
- memset(s->dispatched,0,sizeof s->dispatched);
+ (void)now;s->pending_stop|=s->active;s->armed=false;s->active=0;s->paired_ramp=false;s->attempted=0;
+ memset(s->dispatched,0,sizeof s->dispatched);memset(s->step,0,sizeof s->step);
  memset(s->target,0,sizeof s->target);memset(s->phase,0,sizeof s->phase);memset(s->filter,0,sizeof s->filter);
  if(s->output)retry(s);
 }
@@ -47,27 +47,65 @@ bool PV_Command(PV_State *s,uint16_t seq,const int16_t value[3],uint32_t now){
  }
  memcpy(s->target,value,sizeof s->target);s->sequence=seq;s->have_sequence=true;s->last_command=now;return true;
 }
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+/* A finite quintic blend from the last accepted speed. Resolve short taps
+ * without accumulating a filter tail. Peak slope is 1.875*delta/duration:
+ * at most 28.85 RPM/s up, 39.90 RPM/s down before 0.1 RPM quantisation.
+ * Every reversal must still pass phase 2 and the port's two fresh zeros. */
+static void step_blend(PV_State *s,unsigned a,float goal,uint32_t now){
+ PV_Ramp *r=&s->step[a-MR_LIFT];
+ if(goal!=r->goal){
+  r->from=s->dispatched[a];r->goal=goal;r->at=now;
+ }
+ const float span=fabsf(goal-r->from);
+ const float duration=goal==0?fmaxf(40.f,.47f*span):fmaxf(80.f,.65f*span);
+ const float u=fminf(1.f,(float)(now-r->at)/duration);
+ const float w=u*u*u*(10.f+u*(6.f*u-15.f));
+ const float value=r->from+(goal-r->from)*w;
+ s->filter[a]=(PV_Filter){value,value,value};
+}
+#endif
 void PV_Poll(PV_State *s,uint32_t now,uint8_t ready,uint8_t stopped){
  if(s->pending_stop)retry(s);
  if(!s->armed)return;
  uint32_t dt=now-s->last_poll;s->last_poll=now;
  if(dt>30u){fault(s,PV_LOOP_LATE,255,now);return;}
  if((uint32_t)(now-s->last_command)>=150u){fault(s,PV_COMMAND_TIMEOUT,255,now);return;}
+ /* For a paired K+L start, use the slower response for both axes. The
+  * choice stays fixed until release so another key cannot accelerate a ramp. */
+ if(!s->phase[MR_LIFT]&&!s->phase[MR_EXTEND])
+  s->paired_ramp=s->target[MR_LIFT]&&s->target[MR_EXTEND];
  for(unsigned a=0;a<3;a++){
   if(s->phase[a]==2){if(stopped&(1u<<a)){
    /* Proved stop consumes the old yaw intent before any queued reversal. */
    if(a==MR_YAW&&!s->output(s->context,a,0)){fault(s,PV_OUTPUT_BLOCKED,a,now);return;}
    s->phase[a]=0;s->active&=(uint8_t)~(1u<<a);}else continue;}
+  /* Drop only an unsubmitted tap. Once a write was even attempted, its
+   * disposition may be unknown, so the normal stop proof remains mandatory. */
+  bool skip_unplayed=(a==MR_YAW);
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+  skip_unplayed=true;
+#endif
+  if(skip_unplayed&&s->phase[a]==1&&!(s->attempted&(1u<<a))&&!s->dispatched[a]&&
+     s->target[a]*s->direction[a]<=0){
+   s->phase[a]=0;s->active&=(uint8_t)~(1u<<a);
+   s->filter[a]=(PV_Filter){0};
+  }
   if(!s->phase[a]&&s->target[a]){
    if(!(ready&(1u<<a))){fault(s,PV_NOT_READY,a,now);return;}
+   s->attempted&=(uint8_t)~(1u<<a);
+   if(a!=MR_YAW)s->step[a-MR_LIFT]=(PV_Ramp){0};
    s->direction[a]=s->target[a]>0?1:-1;s->phase[a]=1;s->active|=(uint8_t)(1u<<a);
   }
   if(s->phase[a]!=1)continue;
   if(!(ready&(1u<<a))){fault(s,PV_NOT_READY,a,now);return;}
   float goal=s->target[a];if(goal*s->direction[a]<0)goal=0;
   if(RC_YAW_HIGH_SPEED_OPERATION&&a==MR_YAW)s->filter[a]=(PV_Filter){goal,goal,goal};
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+  else if(a!=MR_YAW)step_blend(s,a,goal,now);
+#endif
   else {
-   float tau=a==MR_YAW?.08f:goal==0?.06f:a==MR_EXTEND?.12f:.16f;
+   float tau=a==MR_YAW?.08f:goal==0?.06f:a==MR_EXTEND&&!s->paired_ramp?.12f:.16f;
    (void)PV_FilterStep(&s->filter[a],goal,(float)dt*.001f,tau);
   }
  }
@@ -80,8 +118,16 @@ void PV_Poll(PV_State *s,uint32_t now,uint8_t ready,uint8_t stopped){
   float cutoff=a==MR_YAW?.5f:9.5f;
   bool stopping=goal==0&&fabsf(s->filter[a].x1)<cutoff&&fabsf(s->filter[a].x2)<cutoff&&fabsf(s->filter[a].x3)<cutoff;
   int16_t effort=stopping?0:(int16_t)lroundf(s->filter[a].x3);
+  /* Keep the continuous filter, quantize only its output. Without this
+   * MP_Output maps even 1/1000 to a full minimum-speed step. */
+  if(a!=MR_YAW&&!stopping){
+   effort=(int16_t)(10*lroundf(s->filter[a].x3*.1f));
+   if(!effort&&goal!=0&&fabsf(goal)<10.f&&fabsf(s->filter[a].x3)>=.5f)
+    effort=goal>0?10:-10;
+  }
   /* Do not send zero (which initiates stop proof) during the first tiny ramp samples. */
   if(!stopping&&!effort){s->last_dispatch=now;s->cursor=(uint8_t)((a+1)%3);return;}
+  if(effort)s->attempted|=(uint8_t)(1u<<a);
   if(!s->output(s->context,a,effort)){
    if(!s->blocked){s->blocked=true;s->blocked_at=now;}
    else if((uint32_t)(now-s->blocked_at)>=50u)fault(s,PV_OUTPUT_BLOCKED,a,now);

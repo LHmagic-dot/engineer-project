@@ -201,6 +201,22 @@ class BindTests(unittest.TestCase):
             ctrl.set_targets({1:8})
             self.assertEqual(br.speed_frames(),[(1,8)])
 
+    def test_large_bias_requires_continuity_and_wheel_proof(self):
+        with fake_monotonic(FakeClock()) as clock:
+            for bias, learn, ok in [(62000,0,True), (63800,2,True), (63000,0,False),
+                                    (-62000,2,False), (67000,2,False), (0,2,False)]:
+                br=bridge()
+                publish(br,0,0,{'7':62000})
+                guard=ops_guard.DriveBinding()
+                self.assertIsNone(guard.begin(br))
+                clock.advance(.1)
+                publish(br,1,0,{'7':bias,'14':learn})
+                self.assertEqual(guard.check(br) is None,ok)
+                if not ok:
+                    clock.advance(.1)
+                    publish(br,2,0,{'7':62000,'14':2})
+                    self.assertIsNotNone(guard.check(br))
+
     def test_untrusted_stream_transitions(self):
         with fake_monotonic(FakeClock()) as clock:
             for override in ({'1':500},{'16':100},{'17':1},{'18':1},{'2':6},

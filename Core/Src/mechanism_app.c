@@ -259,7 +259,16 @@ bool Mechanism_Command(const char *s,unsigned n){
  }
  else if(n==2&&s[1]=='S'){Mechanism_Stop();ok=true;}
  else if(n==2&&s[1]=='R'){
-  ok=!wheel_stop_pending&&MP_ChassisStill(now)&&MP_Reset()&&MR_Reset(&state)&&PV_Reset(&parallel);
+  /* Reject an active reset before mutating the port. Only an explicit UR
+   * after a pure lease expiry or a healthy idle UR can retain both axes. */
+  bool idle=state.valid&&!state.armed&&state.active_axis==255&&!state.stop_pending_mask&&
+            !parallel.armed&&!parallel.active&&!parallel.pending_stop&&!wheel_stop_pending;
+  bool expired=app_fault_recorded&&!strcmp(app_fault_reason,"COMMAND_TIMEOUT")&&
+     ((state.fault_reason==MR_COMMAND_TIMEOUT&&parallel.fault_reason==PV_FAULT_NONE)||
+      (parallel.fault_reason==PV_COMMAND_TIMEOUT&&state.fault_reason==MR_FAULT_NONE));
+  bool healthy=!app_fault_recorded&&!state.fault&&!parallel.fault&&!MP_Fault();
+  bool keep=idle&&(expired||healthy)&&MP_CanKeepPreparation(now,expired?app_fault_at:now-300u);
+  ok=idle&&MP_ChassisStill(now)&&(keep||MP_Reset())&&MR_Reset(&state)&&PV_Reset(&parallel);
   if(ok)clear_fault_diagnostic();
  }
  else if(n==5&&s[1]=='I'&&(s[4]=='1'||s[4]=='2')){

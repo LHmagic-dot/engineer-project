@@ -11,6 +11,7 @@ from tkinter import filedialog
 from typing import NamedTuple
 
 from heading_assist import MAX_AGE_MS
+from linked_replay import LinkedReplay
 
 HISTORY = Path(__file__).resolve().parents[1]/'validation_track_20261224'/'实测短行程.csv'
 ACTIONS = ('前进','后退','前进','后退','左移','右移','逆时针','顺时针')
@@ -168,6 +169,44 @@ def projection(points, swap, width, height, zoom, minimum=100):
     return width/2-cx*scale, height/2+cy*scale, scale, grid
 
 
+def read_comparison(folder=HISTORY.parents[1]/'validation_manual_20261226'):
+    """Recompute spread from complete measured 0x36 bursts, in motor counts."""
+    runs = {}
+    with (folder/'trials.csv').open(encoding='ascii',newline='') as f:
+        for row in csv.DictReader(f):
+            if row['mode'] in ('shadow','biased'):
+                runs[int(row['run'])] = row
+    anchors = {n:{} for n in runs}
+    batch = {n:{} for n in runs}
+    traces = {n:[(0,0)] for n in runs}
+    with (folder/'events.csv').open(encoding='ascii',newline='') as f:
+        for row in csv.DictReader(f):
+            n = int(row['run'])
+            if n not in runs or row['op']!='36':
+                continue
+            ms,mid,pos = int(row['ms']),int(row['id']),int(row['value'])
+            if ms<0:
+                anchors[n][mid] = pos
+                continue
+            if mid not in anchors[n] or mid in batch[n]:
+                raise ValueError('缺少起点或四轮数据不完整')
+            batch[n][mid] = (ms,abs(pos-anchors[n][mid]))
+            if len(batch[n])==4:
+                ts,travel = zip(*batch[n].values())
+                if max(ts)-min(ts)>35 or max(ts)<=traces[n][-1][0]:
+                    raise ValueError('时间戳异常')
+                traces[n].append((max(ts),max(travel)-min(travel)))
+                batch[n].clear()
+    result = {}
+    for n,row in runs.items():
+        if (set(anchors[n])!={1,2,3,4} or len(traces[n])<2
+                or traces[n][-1][1]!=int(row['spread']) or int(row['rpm'])!=14):
+            raise ValueError('轮端回放记录与实测摘要不符')
+        result[row['action'],row['mode']] = traces[n]
+    return tuple((result[action,'shadow'],result[action,'biased'])
+                 for action in ('forward','back','left','right'))
+
+
 class TrackPanel:
     WIDTH, HEIGHT = 448, 268
 
@@ -200,15 +239,21 @@ class TrackPanel:
         bar = tk.Frame(self.frame, bg=BG, height=40, width=self.WIDTH)
         bar.pack()
         bar.pack_propagate(False)
+        self._bar = bar
+        self._manual = False
+        self.comparison = None
+        self.linked = None
+        self._note = tk.Label(self.frame,bg=BG,fg=MUTED,font=(FONT,9),
+            text='轮速来自电机编码器。轮胎打滑或轮径偏差会影响实际路径。')
         self.buttons = {}
         for i,(label,command) in enumerate((
-                ('演示',self.demo),('实测',self.history),('回放',self.load),('换轴',self.exchange),
+                ('联动',self.show_linked),('对照',self.compare),('演示',self.demo),('实测',self.history),('回放',self.load),('换轴',self.exchange),
                 ('全图',self.magnify),('清空',self.clear),('导出',self.save))):
             btn = tk.Button(bar, text=label, command=command, font=(FONT,9),
                             takefocus=False, relief='flat', bd=0, bg='#22414c',
                             activebackground='#305966', fg=FG, activeforeground=FG,
                             disabledforeground='#70909b',cursor='hand2')
-            btn.place(x=9+62*i, y=4, width=56, height=28)
+            btn.place(x=5+49*i, y=4, width=46, height=28)
             self.buttons[label] = btn
         self.update(None, False)
 
@@ -219,6 +264,13 @@ class TrackPanel:
         self._key = None
 
     def exit_playback(self):
+        if self.linked is not None:
+            self.linked = None
+            self.buttons['联动'].configure(text='联动')
+            self.buttons['换轴'].configure(text='还原轴' if self.swap else '换轴')
+            self._zoom_text()
+        self.comparison = None
+        self.buttons['对照'].configure(text='对照')
         self.playback = None
         self._key = None
         self.buttons['演示'].configure(text='演示')
@@ -226,6 +278,7 @@ class TrackPanel:
     def play(self, points, label):
         if self._connected or self._driving:
             return
+        self.exit_playback()
         self.zoom = 1
         self._times = timeline(points)
         self._paused = None
@@ -250,7 +303,59 @@ class TrackPanel:
         except (OSError,csv.Error,ValueError) as exc:
             self.log('实测记录读取失败 · '+str(exc)[:100])
 
+    def show_linked(self, overview=False):
+        if self._connected or self._driving:
+            return False
+        if self.linked and not overview:
+            self.linked.select(0)
+            self._key = None
+            self.focus()
+            return True
+        try:
+            trace = LinkedReplay(overview)
+        except (OSError, ValueError) as exc:
+            self.log('联动回放不可用 · ' + str(exc)[:96])
+            return False
+        self.exit_playback()
+        self.linked = trace
+        self.buttons['联动'].configure(text='重播')
+        self.buttons['换轴'].configure(text='上段')
+        self.buttons['全图'].configure(text='下段')
+        for label, button in self.buttons.items():
+            button.configure(state='disabled' if label in ('清空','导出') else 'normal')
+        self.focus()
+        return True
+
+    def compare(self, overview=False):
+        if self._connected or self._driving:
+            return
+        try:
+            pairs=read_comparison()
+        except (OSError,csv.Error,ValueError,KeyError,TypeError) as exc:
+            self.log('缺少有效的四轮对照记录 · '+str(exc)[:80])
+            return
+        self.exit_playback()
+        self.comparison=pairs
+        self._end=max(curve[-1][0] for pair in pairs for curve in pair)
+        self._cursor=self._end if overview else 0
+        self._playing=not overview
+        self._began=time.monotonic()
+        self.buttons['对照'].configure(text='重播')
+        self._key=None
+        self.focus()
+
     def _pause(self, event):
+        if self.linked:
+            self.linked.toggle()
+            self._key = None
+            return
+        if self.comparison:
+            if self._cursor==self._end:
+                self._cursor=0
+            self._playing=not self._playing
+            self._began=time.monotonic()-self._cursor*.003
+            self._key=None
+            return
         if self.playback:
             pts,name,start = self.playback
             if self._paused is None:
@@ -262,6 +367,16 @@ class TrackPanel:
 
     def _seek(self, event):
         self.focus()
+        if self.linked:
+            self.linked.seek((event.x-12)/(self.WIDTH-24))
+            self._key = None
+            return
+        if self.comparison:
+            frac=min(1.,max(0.,(event.x-12)/(self.WIDTH-24)))
+            self._cursor=round(frac*self._end)
+            self._began=time.monotonic()-self._cursor*.003
+            self._key=None
+            return
         if self.playback:
             fraction = min(1.,max(0.,(event.x-10)/(self.WIDTH-20)))
             pts,name,_ = self.playback
@@ -283,15 +398,24 @@ class TrackPanel:
         self.focus()
 
     def exchange(self):
+        if self.linked:
+            self.linked.select(-1)
+            self.focus()
+            return
         self.swap = not self.swap
         self.buttons['换轴'].configure(text='还原轴' if self.swap else '换轴')
         self.focus()
 
     def _wheel(self, event):
+        if self._manual or self.comparison or self.linked:return
         self.zoom = min(16,max(1,self.zoom * 2 if event.delta>0 else self.zoom//2))
         self._zoom_text()
 
     def magnify(self):
+        if self.linked:
+            self.linked.select(1)
+            self.focus()
+            return
         self.zoom = self.zoom*2 if self.zoom<8 else 1
         self._zoom_text()
         self.focus()
@@ -300,7 +424,7 @@ class TrackPanel:
         self.buttons['全图'].configure(text=f'×{self.zoom}' if self.zoom>1 else '全图')
 
     def clear(self):
-        if self._driving or self.playback is not None:
+        if self._driving or self.playback is not None or self.linked:
             return
         self.trace = Trace()
         self.zoom = 1
@@ -309,7 +433,7 @@ class TrackPanel:
         self.focus()
 
     def save(self):
-        if self._driving or self.playback is not None or not self.trace.points:
+        if self._driving or self.playback is not None or self.linked or not self.trace.points:
             return
         try:
             path = write_csv(tuple(self.trace.points),self.folder)
@@ -318,11 +442,150 @@ class TrackPanel:
             self.log('轨迹导出失败 · ' + str(exc))
         self.focus()
 
+    def _draw_comparison(self):
+        if self._playing:
+            self._cursor=min(self._end,round((time.monotonic()-self._began)/.003))
+            if self._cursor>=self._end:
+                self._playing=False
+        key=('AB',self._cursor//25,self._playing,self._cursor==self._end)
+        if key==self._key:
+            return
+        self._key=key
+        p,top,foot=self.plot,self.header,self.footer
+        for label in self.buttons:
+            enabled=label in ('联动','对照','演示','实测','回放')
+            self.buttons[label].configure(state='normal' if enabled else 'disabled')
+        for canvas in (p,top,foot):
+            canvas.delete('all')
+        def label(c,x,y,msg,color=FG,size=9,bold=False,right=False):
+            c.create_text(x,y,anchor='e' if right else 'w',text=msg,fill=color,
+                          font=(FONT,size,'bold' if bold else 'normal'))
+        w,h=self.WIDTH,self.HEIGHT
+        old,new=map(sum,zip(*((a[-1][1],b[-1][1]) for a,b in self.comparison)))
+        label(top,13,20,'四轮行程差',FG,13,True)
+        label(top,126,21,'14 RPM  ·  扰动实测',MUTED)
+        label(top,w-13,20,f'平均减少 {1-new/old:.1%}',TEAL,11,True,True)
+        for x,color,title in ((14,GOLD,'关闭同步'),(117,TEAL,'开启同步')):
+            top.create_line(x,54,x+18,54,fill=color,width=2)
+            label(top,x+23,54,title)
+        label(top,w-13,54,'最大轮差  /  编码器计数',MUTED,9,False,True)
+        left,right=59,w-104
+        def xat(ms):return left+(right-left)*ms/self._end
+        for i in (0,500,1000,1500,2000,2500):
+            x=xat(i)
+            p.create_line(x,0,x,h,fill=GRID)
+        peak=max(1,max(y for pair in self.comparison for curve in pair for _,y in curve))
+        for i,((before,after),name) in enumerate(zip(self.comparison,('前进','后退','左移','右移'))):
+            y=(i+.5)*h/4
+            label(p,13,y,name,FG,11,True)
+            p.create_line(left,y+22,right,y+22,fill='#38505a')
+            if i:p.create_line(0,y-h/8,w,y-h/8,fill=GRID)
+            for j,(curve,color) in enumerate(((before,GOLD),(after,TEAL))):
+                pts=[(ms,v) for ms,v in curve if ms<=self._cursor]
+                xy=[(xat(ms),y+22-45*v/peak) for ms,v in pts]
+                if len(xy)>1:p.create_line(*xy,fill=color,width=2)
+                x,yy=xy[-1]
+                p.create_oval(x-2,yy-2,x+2,yy+2,fill=color,outline='')
+                label(p,w-13,y-10+j*21,f'{pts[-1][1]:,}',color,11,True,True)
+            if self._cursor==self._end:
+                pct=1-after[-1][1]/before[-1][1]
+                label(p,w-63,y,f'↓{pct:.0%}',GREEN,9,True,True)
+        x=xat(self._cursor)
+        p.create_line(x,0,x,h,fill='#91aab0',dash=(2,4))
+        state='回放结束' if self._cursor==self._end else '慢放中' if self._playing else '已暂停'
+        label(foot,12,10,'离线对照  ·  '+state,MUTED)
+        label(foot,w-12,10,f'{self._cursor/1000:.2f} / {self._end/1000:.2f} s',FG,9,False,True)
+        x=12+(w-24)*self._cursor/self._end
+        foot.create_line(12,27,w-12,27,fill=GRID,width=3)
+        foot.create_line(12,27,x,27,fill=TEAL,width=3)
+        foot.create_oval(x-4,23,x+4,31,fill=TEAL,outline='')
+
+    def manual(self, rows, status, driving):
+        """Read-only EN1 plot. Never insert motor counts in a ground track."""
+        if not self._manual:
+            self.exit_playback()
+            self._bar.pack_forget()
+            self._note.pack(fill='x',ipady=9)
+            self._manual = True
+        self._connected,self._driving=True,driving
+        now=time.monotonic()
+        key=('manual',rows,status,driving,int(now*5))
+        if key==self._key:return
+        self._key=key
+        p,top,foot=self.plot,self.header,self.footer
+        for c in (p,top,foot):c.delete('all')
+        def text(c,x,y,s,color=FG,size=9,bold=False,right=False):
+            c.create_text(x,y,text=s,fill=color,anchor='e' if right else 'w',
+                          font=(FONT,size,'bold' if bold else 'normal'))
+        w,h=self.WIDTH,self.HEIGHT
+        text(top,14,21,'四轮同步',FG,14,True)
+        text(top,114,22,'EN1   /   无 OPS',TEAL,10,True)
+        text(top,w-14,22,'驾驶中' if driving else '已锁定',GREEN if driving else GOLD,10,True,True)
+        text(top,14,54,status,MUTED,10)
+        text(top,w-14,54,'前滚为正   RPM',MUTED,9,False,True)
+        lanes=[]
+        for label,mid,rev,history,trim in rows:
+            k=-1 if rev else 1
+            samples=[(t,k*target,k*v) for t,target,v in history if v!='FE' and 0<=now-t<=2.]
+            lanes.append((label,mid,samples,trim))
+        peak=max([10]+[max(abs(u),abs(v)) for _,_,samples,_ in lanes for _,u,v in samples])
+        peak=math.ceil(peak/10)*10
+        left,right=72,w-87
+        for i in range(5):
+            x=left+(right-left)*i/4
+            p.create_line(x,0,x,h,fill=GRID)
+        names={'LF':'左前','RF':'右前','LR':'左后','RR':'右后'}
+        for i,(label,mid,samples,trim) in enumerate(lanes):
+            y=(i+.5)*h/4
+            text(p,13,y-8,names[label],FG,11,True)
+            text(p,13,y+11,f'ID {mid}',MUTED)
+            p.create_line(left,y,right,y,fill='#36525e')
+            if i:p.create_line(0,i*h/4,w,i*h/4,fill=GRID)
+            for j,color in ((1,GOLD),(2,TEAL)):
+                # One Tk line per continuous stretch instead of a line for
+                # each pair of samples. Gaps still break the trace.
+                path=[]
+                last=None
+                for t,target,measured in samples:
+                    if last is not None and not 0 <= t-last < .24:
+                        if len(path)>=4:
+                            p.create_line(*path,fill=color,width=2 if j==2 else 1)
+                        path=[]
+                    x=right-(now-t)/2*(right-left)
+                    v=y-(target if j==1 else measured)*24/peak
+                    path.extend((x,v))
+                    last=t
+                if len(path)>=4:
+                    p.create_line(*path,fill=color,width=2 if j==2 else 1)
+                if last is not None and now-last<.24:
+                    p.create_oval(x-2,v-2,x+2,v+2,fill=color,outline='')
+            live=samples and now-samples[-1][0]<.24
+            text(p,w-14,y-9,f'{samples[-1][2]:+d}' if live else '—',TEAL if live else MUTED,12,True,True)
+            text(p,w-14,y+12,f'减 {trim}' if trim else '无修正',GOLD if trim else MUTED,9,False,True)
+        for x,color,title in ((14,GOLD,'目标'),(87,TEAL,'实测')):
+            foot.create_line(x,18,x+19,18,fill=color,width=2)
+            text(foot,x+25,18,title)
+        text(foot,w-14,18,f'最近 2 秒     ±{peak} RPM',MUTED,9,False,True)
+
     def update(self, bridge, driving):
+        if self._manual:
+            self._manual = False
+            self._note.pack_forget()
+            self._bar.pack()
+            self._key=None
         connected = bridge is not None
         self._connected, self._driving = connected, driving
-        if connected and self.playback is not None:
+        if (connected or driving) and (self.playback is not None or self.comparison or self.linked):
             self.exit_playback()
+        if self.linked:
+            key = self.linked.advance()
+            if key != self._key:
+                self.linked.draw(self.header, self.plot, self.footer, self.WIDTH)
+                self._key = key
+            return
+        if self.comparison:
+            self._draw_comparison()
+            return
         if self.playback is None:
             self.trace.sample(bridge)
             live, state = self.trace.live, self.trace.state
@@ -347,7 +610,9 @@ class TrackPanel:
             return
         self._key = key
         self._zoom_text()
-        for label in ('演示','实测','回放'):
+        for label in ('换轴','全图'):
+            self.buttons[label].configure(state='normal')
+        for label in ('联动','对照','演示','实测','回放'):
             self.buttons[label].configure(state='disabled' if connected or driving else 'normal')
         for label in ('清空','导出'):
             self.buttons[label].configure(state='disabled' if driving or self.playback or not count else 'normal')

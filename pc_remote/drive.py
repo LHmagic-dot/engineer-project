@@ -161,13 +161,16 @@ class WheelTrajectory:
     这三个量都是经过不同级数低通滤波的转速状态，不是位置、速度、加速度。对外输出
     取 x3：它是整形后的转速目标，x3 的一阶导数是加速度，二阶导数是加加速度（jerk）。
 
-    每个 40 ms 控制拍内假设目标转速 u 不变，用精确零阶保持解推进：
+    每个控制拍内假设目标转速 u 不变，按实际时间间隔用精确零阶保持解推进。
 
         h = dt / tau
         a = x1 - u, b = x2 - u, c = x3 - u
         x1 = u + a * exp(-h)
         x2 = u + (b + a*h) * exp(-h)
         x3 = u + (c + b*h + a*h*h/2) * exp(-h)
+
+    EN1 确认静止后的直行起步可调用 prime_straight_start()。它预置第一级最多 20 RPM，
+    保持初始输出和加速度为零。该次初始化会改变初始 jerk，运行中换向不会再次预置。
 
     每次 update() 先用"上一个目标"推进经过的时间，再接受新目标，所以换向/换挡时
     x1、x2、x3 都不会跳变；输出 x3、加速度 x3' 和 jerk x3'' 连续，只有 x3''' 在
@@ -211,6 +214,21 @@ class WheelTrajectory:
             raise ValueError("now must be finite")
         self._clear()
         self._now = now
+
+    def prime_straight_start(self):
+        """Start up to 20 RPM through two stages, the remainder through three.
+
+        Set only the internal first stage. Output and its initial slope are
+        still zero. With a constant request this is a sum of two monotone
+        step responses. Subsequent changes use the same continuous states.
+        """
+        if (self._now is None or any(any(stage.values()) for stage in
+                                     (self._x1, self._x2, self._x3))
+                or len(set(self._target.values())) != 1
+                or not all(20 <= abs(v) <= 120 for v in self._target.values())):
+            raise ValueError("straight launch requires rest and equal 20..120 RPM targets")
+        for w in self.wheels:
+            self._x1[w] = math.copysign(20., self._target[w])
 
     def resume_from(self, speeds, targets, now):
         """从实际已发送的速度继续整形，避免切换时跳到未受限的内部轨迹。"""

@@ -54,6 +54,13 @@ enable_language(C ASM)
 
 # Create an executable object type
 add_executable(${CMAKE_PROJECT_NAME})
+option(RC_ENCODER_MANUAL "Use EN1 wheel feedback instead of the OPS OP2 drive profile" ON)
+target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE RC_ENCODER_MANUAL=$<BOOL:${RC_ENCODER_MANUAL}>)
+if(RC_ENCODER_MANUAL)
+    target_sources(${CMAKE_PROJECT_NAME} PRIVATE Core/Src/encoder_port.c)
+else()
+    target_sources(${CMAKE_PROJECT_NAME} PRIVATE Core/Src/ops_port.c)
+endif()
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
@@ -76,7 +83,6 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/tjc6_screen.c
     Core/Src/tjc6_ui.c
     Core/Src/ops.c
-    Core/Src/ops_port.c
     Core/Src/nav_core.c
     Core/Src/nav_bus.c
     Core/Src/nav_io.c
@@ -146,7 +152,7 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra"
 )
 
-set_source_files_properties(Core/Src/ops.c Core/Src/ops_port.c Core/Src/competition_task.c Core/Src/nav_core.c Core/Src/nav_io.c Core/Src/nav_bus.c
+set_source_files_properties(Core/Src/ops.c Core/Src/ops_port.c Core/Src/encoder_port.c Core/Src/competition_task.c Core/Src/nav_core.c Core/Src/nav_io.c Core/Src/nav_bus.c
     PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-fstack-usage")
 
 # Remove wrong libob.a library dependency when using cpp files

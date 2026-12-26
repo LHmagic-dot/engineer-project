@@ -8,6 +8,17 @@
 #include "app.h"
 #include "nav_io.h"
 #include "ops_port.h"
+#if RC_ENCODER_MANUAL
+#define DRIVE_QUERY 'E'
+#define DRIVE_LINK "LENC1G\r"
+#define DRIVE_DENIED "W,ENC\r"
+#define DRIVE_LOCK "W,ENC_LOCK\r"
+#else
+#define DRIVE_QUERY '2'
+#define DRIVE_LINK "LOPS2G\r"
+#define DRIVE_DENIED "W,OPS\r"
+#define DRIVE_LOCK "W,OPS_LOCK\r"
+#endif
 #include "can.h"
 #include "can_bridge.h"
 #include "pi_link.h"
@@ -102,7 +113,7 @@ static void handle_frame_cmd(const char *s, unsigned n)
    * accept a vector when the sensor or its telemetry session is missing. */
   if (f.ext && !f.rtr && f.dlc == 7u && f.data[0] == 0xf6u &&
       (f.data[2] || f.data[3]) && !OpsPort_DriveReady(HAL_GetTick())) {
-    Uart1_Puts("W,OPS\r"); reply_bell(); return;
+    Uart1_Puts(DRIVE_DENIED); reply_bell(); return;
   }
   if (!Mechanism_AllowRaw(&f) || !CanBridge_Send(&f)) { reply_bell(); return; }
   Uart1_Puts(ext ? "Z\r" : "z\r");
@@ -160,7 +171,7 @@ static void handle_line(const char *s, unsigned n)
   case 'P': {
     uint32_t token;
     if (n == 2u && s[1] == '?') OpsPort_Print();
-    else if (n == 6u && s[1] == '2' && parse_hex(s+2,4,&token)) OpsPort_Reply((uint16_t)token);
+    else if (n == 6u && s[1] == DRIVE_QUERY && parse_hex(s+2,4,&token)) OpsPort_Reply((uint16_t)token);
     else reply_bell();
     break;
   }
@@ -193,7 +204,7 @@ static void handle_line(const char *s, unsigned n)
   }
   case 'E': handle_diag(); break;
   case 'L':
-    if(!RC_LEGACY_IMU_ENABLED){Uart1_Puts("LOPS2G\r");break;}
+    if(!RC_LEGACY_IMU_ENABLED){Uart1_Puts(DRIVE_LINK);break;}
     if (n == 1u) NavIo_PrintDiagnostics();
     else if (n == 2u && s[1] == '?') Uart1_Puts("LNAV1\r");
     else if (n == 2u && s[1] == '2') NavIo_PrintSensors();
@@ -235,13 +246,19 @@ void Slcan_Service(void)
   if (!CanBridge_WheelTimeoutMask()) wheel_timeout_reported = false;
   else if (!wheel_timeout_reported)
     wheel_timeout_reported = CanBridge_OpsTrip()
-        ? Uart1_Write("W,OPS_LOCK\r", sizeof("W,OPS_LOCK\r") - 1u)
+        ? Uart1_Write(DRIVE_LOCK, sizeof(DRIVE_LOCK) - 1u)
         : Uart1_Write("W,TIMEOUT\r", sizeof("W,TIMEOUT\r") - 1u);
 
   /* 把收到的 CAN 帧上报给 PC；发送队列满时留到下一轮，不丢帧 */
   CanFrame_t f;
   while (CanBridge_Peek(&f)) {
     if (!report_frame(&f)) break;   /* 队列满：保留该帧，下一轮再报 */
+    if (f.ext && !f.rtr && f.dlc==7 && !(f.id&255u) && f.id<=0x400u && f.data[0]==0x36)
+      OpsPort_Position(f.id>>8,f.data,f.received_ms);
+#if RC_ENCODER_MANUAL
+    if (f.ext && !f.rtr && !(f.id&255u) && f.id<=0x400u && f.dlc<=8)
+      EncoderPort_Observe(f.id>>8,f.data,f.dlc,f.received_ms);
+#endif
     Mechanism_OnCan(&f);
     CanBridge_Pop();
   }

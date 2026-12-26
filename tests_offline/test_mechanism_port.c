@@ -153,6 +153,7 @@ int HAL_CAN_GetRxMessage(CAN_HandleTypeDef *h,uint32_t f,CAN_RxHeaderTypeDef *hd
  assert(h->Instance==CAN2);(void)f;if(rx_tail==rx_head)return 1;CanFrame_t r=rx_queue[rx_tail++%32];
  *hdr=(CAN_RxHeaderTypeDef){.StdId=r.id,.ExtId=r.id,.IDE=r.ext?CAN_ID_EXT:CAN_ID_STD,.RTR=r.rtr?1:CAN_RTR_DATA,.DLC=r.dlc};memcpy(data,r.data,8);return 0;
 }
+#ifndef TEST_CAN1_REPLAY
 bool CanBridge_IsOpen(void){return true;}
 static uint8_t recent_wheels,wheel_timeout,braking_wheels;
 uint8_t CanBridge_BrakingWheelMask(uint32_t t){(void)t;return braking_wheels;}
@@ -161,6 +162,7 @@ uint8_t CanBridge_WheelTimeoutMask(void){return wheel_timeout;}
 uint8_t CanBridge_RecentWheelMask(uint32_t t){(void)t;return recent_wheels;}
 bool CanBridge_Send(const CanFrame_t *f){(void)f;can1_sends++;return true;}
 bool CanBridge_PriorityStop(uint8_t a){(void)a;can1_sends++;return true;}
+#endif
 #include "../Core/Src/mechanism_port.c"
 static void enqueue(CanFrame_t f){rx_queue[rx_head++%32]=f;}
 static void finish_all_tx(void){
@@ -317,6 +319,11 @@ int main(void){
  poll_at(1000);
  /* Enabled feedback after boot cannot substitute for operator preparation. */
  status_reply(5);poll_at(1010);assert(!(MP_ReadyMask(now)&2));
+ assert(step_diag[0].rx==1 && step_diag[1].rx==0);
+ assert(step_wire[0][0].count==1 && step_wire[0][0].dlc==4 &&
+        step_wire[0][0].data[0]==0x3c && step_wire[0][0].data[3]==0x6b);
+ assert(!step_wire[1][0].count);
+ assert(step_diag[0].tx_ok>=step_diag[0].valid && step_diag[1].valid==0);
  assert(!MP_Output(0,MR_LIFT,250));
  for(unsigned k=0;k<20&&(!status_waiting[0]||(uint32_t)(now-status_request[0])>=90u);k++)poll_at(now+10u);
  enqueue((CanFrame_t){.ext=1,.id=0x500,.dlc=4,.data={0x3c,3,0,0x6b}});poll_at(now+1u);
@@ -384,8 +391,32 @@ int main(void){
   poll_at(now+10u);if(yaw_probe_waiting)enqueue((CanFrame_t){.id=0,.dlc=8,.data={1,0,0x33,0x0a,1,0,0,0}});
  }
  assert((MP_ReadyMask(now)&7u)==7u);assert((MP_ReadyMask(now)&0x38u)==0);
+ {
+  uint32_t since=now-110;
+  for(unsigned i=0;i<4;i++){wheel_at[i]=now;wheel_rpm[i]=0;}
+  wheel_seen=15;
+  for(unsigned round=0;round<2;round++)for(unsigned i=0;i<2;i++){
+   uint32_t sample=now-60+60*round;
+   CanFrame_t f={.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=7,.data={0x36,0,0,0,0,13,0x6b}};
+   pos_waiting[i]=pos_sent[i]=true;pos_request[i]=sample;step_receive(&f,sample);
+   f=(CanFrame_t){.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=5,.data={0x35,0,0,0,0x6b}};
+   speed_waiting[i]=speed_sent[i]=true;speed_request[i]=sample;step_receive(&f,sample);
+   step_at[i]=now;
+  }
+  assert(MP_CanKeepPreparation(now,since));
+  assert(!MP_CanKeepPreparation(now,now-50));
+  diag_speed_rpm10[0]=1;assert(!MP_CanKeepPreparation(now,since));diag_speed_rpm10[0]=0;
+  step_stopping=2;assert(!MP_CanKeepPreparation(now,since));step_stopping=0;
+  port_fault=true;assert(!MP_CanKeepPreparation(now,since));port_fault=false;
+  can2.ESR=CAN_ESR_BOFF;assert(!MP_CanKeepPreparation(now,since));can2.ESR=0;
+  wheel_rpm[3]=1;assert(!MP_CanKeepPreparation(now,since));wheel_rpm[3]=0;
+  assert(!MP_CanKeepPreparation(now+300u,since));
+  assert(MP_CanKeepPreparation(now,since));
+ }
  assert(MP_Output(0,MR_LIFT,250));assert(last_frame.ext&&last_frame.id==0x500&&last_frame.data[5]==25);
- assert(MP_Output(0,MR_LIFT,0));confirm_stopped(0);
+ /* A refused reset is not permission to discard running preparation. */
+ assert(!MP_Reset()&&step_prepared==3&&extend_open_verified&&extend_x_verified);
+ assert(MP_Output(0,MR_LIFT,0));assert(!MP_Reset()&&step_prepared==3);confirm_stopped(0);
  refresh_status(1);diag_pos_at[1]=diag_speed_at[1]=now;assert(MP_Output(0,MR_EXTEND,-250));assert(last_frame.ext&&last_frame.id==0x600&&last_frame.data[1]==1&&last_frame.data[5]==25);
  assert(step_reference_active&2u); /* Single-axis commands also use host tracking. */
  /* A native velocity spike without measured displacement is not sustained overspeed. */
@@ -472,9 +503,11 @@ int main(void){
  enqueue((CanFrame_t){.ext=1,.id=0x100,.dlc=5,.data={0x35,0,0,0,0x6b}});poll_at(now+1u);assert(wheel_seen==0);
  /* Wrong IDE/packet/checksum/sign cannot become a good ZDT reply. */
  refresh_status(1);uint32_t before=step_at[1];
+ assert(step_diag[1].rx && step_diag[1].valid && step_diag[1].tx_ok);
+ uint32_t valid_before=step_diag[1].valid;
  CanFrame_t invalid={.id=0x600,.dlc=4,.data={0x3c,3,1,0x6b}};
  enqueue(invalid);invalid.ext=1;invalid.id=0x601;enqueue(invalid);invalid.id=0x600;invalid.data[3]=0;enqueue(invalid);
- poll_at(now+1u);assert(step_at[1]==before);
+ poll_at(now+1u);assert(step_at[1]==before && step_diag[1].valid==valid_before);
  assert(MP_Output(0,MR_EXTEND,250));assert(last_frame.ext&&last_frame.id==0x600&&last_frame.dlc==8&&last_frame.data[1]==1&&last_frame.data[5]==25);
  /* Failed stop submission is retained, retries target CAN2 ID6 only. */
  reject_stop=true;assert(!MP_Output(0,MR_EXTEND,0));assert(MP_Busy());poll_at(now+100u);assert(MP_Busy());

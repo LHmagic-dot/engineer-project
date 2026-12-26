@@ -47,6 +47,82 @@ class ParallelTest(unittest.TestCase):
     def ack(self,now,**changes):
         self.c.receive(status(1,1,self.c.sequence,**changes),now)
 
+    def test_linked_partial_releases_with_delayed_compact_acks(self):
+        # Deterministic jitter in PC sampling, compact replies and full status.
+        # Use the production panel profile and an independent direction latch.
+        import random
+        from mechanism_panel import keyboard_client
+        rng=random.Random(26)
+        tx=[]
+        c=keyboard_client(tx.append,lambda:"drive")
+        flags=dict(mix=1,uack=1,jh=1,ymax=5000)
+        c.receive(status(**flags),0)
+        c.sample(set(),False,0)
+        c.sample({0,1,2},False,.01)
+        self.assertEqual(tx.pop(),"UBH\r")
+        tok=0x80ff0012
+        c.receive(status(tok,1,vd=1,**flags),.02)
+        c.tick(.02);tx.clear()
+        expected=[3500,150,150]
+        keys={0,1,2}
+        at=last_full=last_vector=.02
+        due=.05
+        count=changes=0
+        for step in range(10000):
+            at+=rng.uniform(.014,.034)
+            if due is not None and due<=at:
+                c.receive(f"UK,V,{tok:08X},{c.sequence:04X}",due)
+                due=None
+            if at-last_full>.18:
+                seq=c.sequence if due is None else (c.sequence-1)&65535
+                c.receive(status(tok,1,seq,vm="07",vd=1,**flags),at)
+                last_full=at
+            if step%4==0:
+                mask=rng.randint(1,7)
+                fresh={i for i in range(3) if mask&(1<<i)}
+                reverse=bool(rng.randrange(2))
+                for i,magnitude in enumerate((3500,150,150)):
+                    if i not in fresh:expected[i]=0
+                    elif i not in keys:expected[i]=-magnitude if reverse else magnitude
+                changes+=int(fresh!=keys)
+                keys=fresh
+            c.sample(keys,reverse,at)
+            c.tick(at)
+            self.assertEqual(c.phase,"active")
+            self.assertLess(at-last_vector,.12)
+            if tx:
+                self.assertIsNone(due)
+                packet=tx.pop()
+                self.assertFalse(tx)
+                self.assertEqual(packet,f"UV{tok:08X}{c.sequence:04X}"+
+                                 "".join(f"{v:+05X}" for v in expected)+"\r")
+                last_vector=at;count+=1
+                due=at+rng.uniform(.003,.048)
+        self.assertGreater(count,3800)
+        self.assertGreater(changes,2000)
+        c.tick(at+.151)
+        self.assertEqual(tx,["US\r"])
+        self.assertFalse(c.busy())
+        c.sample(keys,False,at+.16)
+        self.assertEqual(len(tx),1)
+
+    def test_partial_release_preempts_periodic_renewal_but_never_outstanding_ack(self):
+        self.arm((0,1,2))
+        self.sample((0,2),now=.035)
+        self.c.tick(.035)
+        self.assertEqual(len(self.sent),2)
+        self.ack(.037)
+        self.c.tick(.038)
+        self.assertTrue(self.sent[-1].endswith('+00FA+0000+00FA\r'),self.sent)
+        self.ack(.039)
+        self.c.tick(.04)
+        self.assertEqual(len(self.sent),3)
+        self.sample(now=.041)
+        self.c.tick(.042)
+        self.assertTrue(self.sent[-1].endswith('+0000+0000+0000\r'))
+        self.c.tick(.1621)
+        self.assertEqual(self.sent[-1],'US\r')
+
     def test_entry_held_keys_must_release_before_start(self):
         self.sample((0,),now=.01)
         self.assertEqual(self.sent,[])
@@ -262,6 +338,22 @@ class PanelKeyboardTest(unittest.TestCase):
         self.assertTrue(hasattr(self.p,'parallel'), 'parallel panel integration missing')
         self.p.parallel.receive(status(),0)
 
+    def test_panel_explains_held_key_without_auto_start_after_busy(self):
+        self.p.parallel.receive(status(busy=1),.01)
+        self.p.check_keyboard(.02)
+        self.down={ord("K")}
+        self.p.check_keyboard(.04)
+        self.assertTrue(self.p.release_required)
+        self.p.parallel.receive(status(),.05)
+        self.p.check_keyboard(.06)
+        self.assertTrue(self.p.release_required)
+        self.assertFalse(self.p.parallel.busy())
+        self.down.clear();self.p.check_keyboard(.07)
+        self.assertFalse(self.p.release_required)
+        self.down={ord("K")};self.p.check_keyboard(.08)
+        self.assertTrue(self.p.parallel.busy())
+        self.assertFalse(any("UR" in x for x in self.app.bridge.writes))
+
     def test_panel_routes_compact_ack_before_next_tick(self):
         from unittest.mock import patch
         self.p.bridge=self.app.bridge;self.p.last_status=self.app.bridge.mechanism_status
@@ -434,6 +526,38 @@ class PanelKeyboardTest(unittest.TestCase):
         self.app.bridge.mechanism_fault=(1.01,'UF,source=APP,reason=CHASSIS_FEEDBACK,axis=255,at=123,why=STALE,wheel=3,rpm=12,age=301')
         with patch('mechanism_panel.time.monotonic',return_value=1.02):self.p.tick()
         for value in ('ID3','12 RPM','301 ms'):self.assertIn(value,self.p.fault_text)
+
+    def test_first_fault_archive_and_stepper_reason(self):
+        from unittest.mock import patch
+        archive=[]
+        self.app.archive_mechanism_fault=archive.append
+        self.app.bridge.mechanism_status=(1,status(fault=1))
+        self.app.bridge.mechanism_diagnostics=(.99,'UT,fr=1,fa=1,fs=89,fc=15')
+        with patch('mechanism_panel.time.monotonic',return_value=1):self.p.tick()
+        self.app.bridge.mechanism_fault=(1.01,'UF,source=APP,reason=PORT_FAULT,axis=255,at=123')
+        with patch('mechanism_panel.time.monotonic',return_value=1.02):self.p.tick()
+        self.assertFalse(archive)
+        self.app.bridge.mechanism_diagnostics=(1.04,'UT,pf=1,cf=0,yf=0,fr=1,fa=2,fs=-97,fc=-15')
+        for now in (1.05,1.1,1.2):
+            with patch('mechanism_panel.time.monotonic',return_value=now):self.p.tick()
+        self.assertEqual(len(archive),1)
+        self.assertIn('ID6',self.p.fault_text)
+        self.assertIn('-9.7',self.p.fault_text)
+        self.assertIn('PORT_FAULT',archive[0]['cause'])
+        self.assertIn('fs=-97',archive[0]['diagnostics'])
+        self.assertNotIn('UR',self.app.bridge.writes)
+
+    def test_uncertain_diagnostic_not_overwritten_by_previous_connection(self):
+        from unittest.mock import patch
+        archive=[]
+        self.app.archive_mechanism_fault=archive.append
+        self.app.bridge.mechanism_status=(1,status(fault=1))
+        self.app.bridge.mechanism_diagnostics=(.4,'UT,fr=1,fa=1,fs=89,fc=15')
+        for now in (1.,1.1,1.9,2.0):
+            with patch('mechanism_panel.time.monotonic',return_value=now):self.p.tick()
+        self.assertEqual(len(archive),1)
+        self.assertIsNone(archive[0]['diagnostics'])
+        self.assertIsNone(archive[0]['cause'])
 
     def test_driver_speed_fault_shows_detail_without_hiding_primary_reason(self):
         from unittest.mock import patch

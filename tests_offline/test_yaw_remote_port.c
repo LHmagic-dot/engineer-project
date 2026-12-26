@@ -49,7 +49,77 @@ static void linked_remote(void){
  wheel_command_seen=false;
  puts("PASS linked remote: moving start, parallel renewals, stop tail, stale wheel, expiry and unexpected motion");
 }
+static void tap_before_dispatch(unsigned cursor,unsigned hold,int sign){
+ /* A K/L or idle slot can leave yaw 26 ms away from its first dispatch.
+  * A cancelled J tap must not wait for DM_DONE if never submitted. */
+ remote_setup();yaw.state=DM_IDLE;yaw.manual=yaw.have_feedback=false;
+ assert(Mechanism_Command("UBH",3)&&parallel.armed);parallel.cursor=(uint8_t)cursor;
+ char v[40];snprintf(v,sizeof v,"UV%08lX0001%c0DAC+0000+0000",(unsigned long)token,sign>0?'+':'-');
+ assert(Mechanism_Command(v,29));uint32_t begin=now;
+ for(unsigned t=0;t<=80;t++){
+  now=begin+t;finish_all_tx();
+  if(t==hold){
+   snprintf(v,sizeof v,"UV%08lX0002+0000+0000+0000",(unsigned long)token);
+   assert(Mechanism_Command(v,29));
+  }
+  finish_all_tx();Mechanism_Service();
+ }
+ assert(yaw.state==DM_IDLE&&!parallel.fault&&!parallel.active&&!parallel.phase[0]);
+ snprintf(v,sizeof v,"UV%08lX0003%c0DAC+0000+0000",(unsigned long)token,sign>0?'-':'+');
+ assert(Mechanism_Command(v,29));
+ for(unsigned i=0;i<40&&yaw.state==DM_IDLE;i++){now++;finish_all_tx();Mechanism_Service();}
+ assert(yaw.state==DM_PRECHECK&&yaw.manual_velocity*sign<0&&!parallel.fault);
+ Mechanism_Stop();finish_all_tx();
+}
+/* Exercise the real APP/port reset path using the UI stop and reset sequence.
+ * Only a new zero intent is submitted in this test. No synthetic enable ACK. */
+static void lease_reset(bool stable){
+ remote_setup();yaw.state=DM_IDLE;yaw.manual=yaw.have_feedback=false;
+ wheel_command_seen=false;recent_wheels=braking_wheels=wheel_timeout=0;
+ assert(Mechanism_Command("UBH",3)&&parallel.armed);
+ uint32_t start=now,initial_token=token;unsigned first=sends;
+ char v[40];snprintf(v,sizeof v,"UV%08lX0001+0000+0000+0000",(unsigned long)token);
+ assert(Mechanism_Command(v,29)&&parallel.have_sequence);
+ for(unsigned ms=10;ms<=270;ms+=10){
+  now=start+ms;finish_all_tx();
+  for(unsigned i=0;i<4;i++)wheel_at[i]=now;
+  yaw_probe_at=now;
+  if(ms==170||ms==240)for(unsigned i=0;i<2;i++){
+   CanFrame_t f={.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=7,.data={0x36,0,0,0,0,13,0x6b}};
+   if(!stable&&ms==240&&i==1)f.data[5]++;
+   pos_waiting[i]=pos_sent[i]=true;pos_request[i]=now;step_receive(&f,now);
+   f=(CanFrame_t){.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=5,.data={0x35,0,0,0,0x6b}};
+   speed_waiting[i]=speed_sent[i]=true;speed_request[i]=now;step_receive(&f,now);
+   step_at[i]=now;
+  }
+  Mechanism_Service();
+  if(ms<150)assert(!state.fault&&parallel.armed);
+  else assert(state.fault&&parallel.fault_reason==PV_COMMAND_TIMEOUT&&!parallel.armed);
+ }
+ assert(!wheel_stop_pending&&app_fault_recorded&&MP_CanKeepPreparation(now,app_fault_at)==stable);
+ assert(Mechanism_Command("US",2)&&Mechanism_Command("US",2)&&Mechanism_Command("UR",2));
+ assert(Mechanism_Command("U?",2)&&!state.fault&&!parallel.fault&&!state.armed&&!parallel.armed);
+ assert(step_prepared==(stable?3:0)&&!app_fault_recorded&&token==initial_token);
+ assert(Mechanism_Command(v,29)&&!parallel.armed&&!parallel.active); /* stale vector */
+ for(unsigned i=first;i<sends;i++)if(sent_frames[i].ext){
+  assert(sent_frames[i].data[0]!=0xf3&&sent_frames[i].data[0]!=0xf6);
+ }
+ if(stable){
+  assert(Mechanism_Command("UBH",3)&&parallel.armed&&token!=initial_token);
+  assert(Mechanism_Command(v,29)&&!parallel.have_sequence);
+  assert(Mechanism_Command("US",2));
+ }
+ finish_all_tx();
+}
 int main(void){
+ lease_reset(true);lease_reset(false);
+ puts("PASS lease reset: explicit UR, stable proof retained, changed position rejected, no enable or motion");
+ /* Mechanism_Command services one idle slot at t=0 before accepting UV.
+  * At the exact next yaw slot a stop command may already follow a write. */
+ for(unsigned cursor=0;cursor<3;cursor++)
+  for(unsigned hold=1;hold<(3-cursor)*13;hold++)
+   for(int sign=-1;sign<=1;sign+=2)tap_before_dispatch(cursor,hold,sign);
+ puts("PASS 150 J taps cancelled before dispatch, both signs, all slots, next reverse accepted");
  linked_remote();
  remote_setup();assert(Mechanism_Command("UBH",3)&&parallel.armed&&strstr(app_reply,"jh=1"));
  {char v[40];snprintf(v,sizeof v,"UV%08lX0001+0DAC+0000+0000",(unsigned long)token);

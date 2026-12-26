@@ -14,7 +14,9 @@
 #define U USART3
 static volatile uint8_t bytes[RING] __attribute__((aligned(4)));
 static uint32_t tail,last,latest[4];
-static uint8_t seen,turning;
+static uint8_t seen,turning,enc_seen;
+static int64_t enc_anchor[4];
+static uint32_t enc_at[4];
 static Ops state;
 static bool running;
 /* Foreground-only. Never carry proof of rest from a previous CAN session. */
@@ -22,9 +24,8 @@ static bool qualified;
 static uint32_t proof_at, proof_epoch;
 void OpsPort_NewSession(void){
     qualified=false;
-    seen=turning=0;
-    state.quiet=0;
-    state.view.learning=0;
+    enc_seen=seen=turning=0;
+    Ops_ResetLearning(&state);
 }
 static bool wheels_fresh(uint32_t now){
     if(seen!=15)return false;
@@ -48,13 +49,34 @@ void OpsPort_Wheel(unsigned a,unsigned rpm,uint32_t at){
     if(a<1 || a>4)return;
     uint8_t bit=(uint8_t)(1u<<(a-1));
     latest[a-1]=at;seen|=bit;
-    if(rpm)turning|=bit;else turning&=(uint8_t)~bit;
+    if(rpm){
+        turning|=bit;enc_seen=0;Ops_ResetLearning(&state);
+    }else turning&=(uint8_t)~bit;
+}
+/* 0x36 signed magnitude, 65536 counts/rev. Compare against a fixed anchor,
+   not against the preceding sample: sub-RPM rolling accumulates. */
+void OpsPort_Position(unsigned a,const uint8_t p[7],uint32_t at){
+    if(a<1 || a>4 || p[0]!=0x36 || p[1]>1 || p[6]!=0x6b)return;
+    uint32_t u=((uint32_t)p[2]<<24)|((uint32_t)p[3]<<16)|((uint32_t)p[4]<<8)|p[5];
+    int64_t z=p[1]?-(int64_t)u:(int64_t)u;
+    unsigned i=a-1;uint8_t bit=(uint8_t)(1u<<i);
+    int64_t dx=z-enc_anchor[i];
+    if((enc_seen&bit) && (at-enc_at[i]>=360u || dx>48 || dx< -48)){
+        enc_seen=0;Ops_ResetLearning(&state);
+    }
+    if(!(enc_seen&bit))enc_anchor[i]=z;
+    enc_at[i]=at;enc_seen|=bit;
+}
+static bool encoders_still(uint32_t now){
+    if(enc_seen!=15)return false;
+    for(unsigned i=0;i<4;i++)if(now-enc_at[i]>=360u)return false;
+    return true;
 }
 static OpsQuiet rest(uint32_t now){
     if(CanBridge_WheelTimeoutMask()||CanBridge_RecentWheelMask(now))return OPS_NO;
     if(!CanBridge_IsOpen()){seen=turning=0;return OPS_IDLE;}
     if(turning || !wheels_fresh(now))return OPS_NO;
-    return OPS_WHEELS_ZERO;
+    return encoders_still(now)?OPS_ENCODERS_STILL:OPS_WHEELS_ZERO;
 }
 static void start(uint32_t now){
     U->CR1=0;U->CR3=0;D->CR&=~DMA_SxCR_EN;
@@ -129,7 +151,7 @@ static void report(bool protected_reply,uint16_t token){
     if(Uart1_Write(buf,(uint32_t)n) && protected_reply){
         bool was_ready=OpsPort_DriveReady(now);
         qualified=ok && usable(now) && (was_ready ||
-                  (a.learning==OPS_WHEELS_ZERO && rest(now)==OPS_WHEELS_ZERO));
+                  (a.learning==OPS_WHEELS_ZERO && rest(now)>=OPS_WHEELS_ZERO));
         if(qualified){proof_at=now;proof_epoch=a.epoch;}
     }
 }

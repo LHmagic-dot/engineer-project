@@ -31,6 +31,7 @@ class ParallelClient:
         self.compact_active = False
         self.linked = False
         self.zero_sequence = None
+        self.last_vector = (0, 0, 0)
 
     def busy(self):
         return self.phase != 'idle'
@@ -154,6 +155,7 @@ class ParallelClient:
             self.arm_at = now
             self.last_tick = now
             self.last_send = -1000.0
+            self.last_vector = (0, 0, 0)
             self.compact_active=bool(s.get('uack',0))
             linked_start='UBH\r' if self.keyboard_hold and not mouse and s.get('jh') else 'UBD\r'
             self.write(linked_start if self.linked else 'UBC\r' if self.compact_active else 'UB\r')
@@ -175,7 +177,10 @@ class ParallelClient:
         if not self.safe_values(s):
             self.cancel()
             return
-        if not self.in_flight and now - self.last_send >= .04:
+        # Release a component on the first tick after a matching ACK. Never
+        # bypass the outstanding vector, lease, freshness or token checks.
+        release = any(old and old*new <= 0 for old,new in zip(self.last_vector,self.values))
+        if not self.in_flight and (release or now - self.last_send >= .04):
             self.sequence = (self.sequence + 1) & 0xffff
             if any(self.values):
                 self.zero_sequence = None
@@ -183,5 +188,6 @@ class ParallelClient:
                 self.zero_sequence = self.sequence
             payload = ''.join(f'{"-" if value < 0 else "+"}{abs(value):04X}' for value in self.values)
             self.write(f'UV{self.token:08X}{self.sequence:04X}{payload}\r')
+            self.last_vector = tuple(self.values)
             self.last_send = now
             self.in_flight = True

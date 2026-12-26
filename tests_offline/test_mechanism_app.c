@@ -46,7 +46,10 @@ void MP_SetJogLease(bool allow,uint32_t now){(void)allow;(void)now;}
 bool MP_JogHolding(void){return false;}
 uint8_t MP_StoppedMask(uint32_t now){(void)now;return 7;}
 bool MP_Busy(void){return busy;} bool MP_Fault(void){return faulted;}
-bool MP_Reset(void){return !busy&&!faulted;}
+static unsigned hard_resets;
+static bool parked;
+bool MP_CanKeepPreparation(uint32_t t,uint32_t since){return parked&&!busy&&!faulted&&MP_ChassisStoppedSince(t,since);}
+bool MP_Reset(void){hard_resets++;return !busy&&!faulted;}
 void MP_StopAll(void){}
 void MP_EmergencyStop(uint32_t now){(void)now;faulted=true;}
 static unsigned trace_reads;
@@ -201,7 +204,9 @@ int main(void){
  command("UF?");assert(strstr(reply,"source=MR,reason=NEGATIVE_LIMIT,axis=2,at=0"));
  faulted=true;clock_ms=1;command("UF?");assert(strstr(reply,"reason=NEGATIVE_LIMIT,axis=2,at=0"));faulted=false;clock_ms=0;
  assert(wheel_stops==1);
+ parked=true;unsigned n_hard=hard_resets;
  negative=0;command("UR");assert(state.fault);clock_ms=100;command("UR");assert(!state.fault);
+ assert(hard_resets==n_hard+1); /* A limit always takes the full reset path. */
  command("UF?");assert(strstr(reply,"source=NONE,reason=NONE,axis=255,at=0"));
  f.id=0x100;assert(Mechanism_AllowRaw(&f));command("UA");assert(!state.armed);
  clock_ms=400;command("UA");assert(state.armed);
@@ -209,7 +214,9 @@ int main(void){
  clock_ms=550;Mechanism_Service();assert(state.fault&&output_effort==0);
  f.data[2]=f.data[3]=0;assert(Mechanism_AllowRaw(&f));f.data[3]=20;assert(!Mechanism_AllowRaw(&f));
  assert(!Mechanism_Command("E",1));
- clock_ms=650;command("UR");command("UA");assert(state.armed);
+ clock_ms=650;n_hard=hard_resets;command("UR");
+ assert(!state.fault&&!state.armed&&!parallel.armed&&hard_resets==n_hard);
+ command("UA");assert(state.armed);parked=false;
  command("UE2");assert(enabled_axis==1&&!state.armed); /* Preparation cannot run during an armed session. */
  /* Timeout configuration stays read-like during armed and faulted states. */
  command("UA");assert(state.armed);{CanFrame_t h=heartbeat(1);assert(Mechanism_AllowRaw(&h));}

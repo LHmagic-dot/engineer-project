@@ -157,7 +157,16 @@ try:
     panel.check_hold=saved_hold;panel.check_keyboard=saved_keyboard
     fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1].replace('busy=1','busy=0').replace('va=1','va=0').replace('vm=01','vm=00'))
     panel.tick()
+    before=len(fake.writes)
+    app.mechanisms.enable_axis(1);app.mechanisms.enable_axis(2)
+    assert len(fake.writes)==before and not panel.preparation.active
+    fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1].replace('ready=07','ready=01'))
+    panel.tick()
     app.mechanisms.enable_axis(1);assert fake.writes[-1]=='UE1\rU?\r'
+    app.mechanisms.enable_axis(2)
+    assert not app.mechanisms.preparation.active and fake.writes[-1]=='UE1\rU?\r'
+    fake.mechanism_status=(time.monotonic(),fake.mechanism_status[1].replace('ready=01','ready=03'))
+    panel.tick()
     app.mechanisms.enable_axis(2)
     assert app.mechanisms.preparation.active
     assert fake.writes[-1]=='US\rUM?\rUT\rU?\r'

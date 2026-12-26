@@ -21,9 +21,13 @@ class OpsLink:
         self._breaks += 1
         self._sent = None
 
-    def request(self):
+    def request(self, *, skip_pending=False):
         with self._lock:
             if self._sent is not None:
+                # Do not replace an in-flight token on the optional half-cycle.
+                # On timeout invalidate the session before any subsequent poll.
+                if skip_pending and 0 <= time.monotonic()-self._sent < .080:
+                    return None
                 self._invalidate()
             self._token = (self._token + 1) & 0xffff
             self._sent = time.monotonic()
@@ -35,6 +39,12 @@ class OpsLink:
         old_sent, prev = self._sample
         if a[15] != prev[15] or a[17:] != prev[17:] or sent - old_sent >= .230:
             return False
+        # A requalification can only establish a NEW drive session. The
+        # extended estimator tracks at gain .4 with a 10 mdeg/s innovation
+        # gate, and must hold its estimate throughout motion.
+        if a[13] and prev[13] and a[7] != prev[7] and max(abs(a[7]),abs(prev[7])) > 10000:
+            if a[14] != 2 or abs(a[7]-prev[7]) > 4001:
+                return False
         step = (a[2] - prev[2]) & 65535
         delta = (a[1] - prev[1]) & 0xffffffff
         if step == 0:
@@ -105,7 +115,7 @@ def label(bridge):
     age=((a[0]-a[1])&0xffffffff)+max(0,time.monotonic()-stamp)*1000
     if not a[12] or age>=260:
         return 'OPS    数据过期或不连续，已隐藏读数','#A33724'
-    state=('估计零偏中' if not a[13] else
+    state=('保持静止 · 核验零偏' if not a[13] else
            ['沿用最近零偏','静止估计','四轮零速更新'][a[14]])
     corrected=f'{a[6]/1000:+.3f}°' if a[13] else '待估计'
     mode = 'OPS' if getattr(bridge,'ops_v2',False) else 'OPS 只读'

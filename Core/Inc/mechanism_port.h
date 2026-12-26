@@ -118,6 +118,7 @@ uint8_t MP_StoppedMask(uint32_t now);
 bool MP_Busy(void);
 bool MP_Fault(void);
 bool MP_Reset(void);
+bool MP_CanKeepPreparation(uint32_t now,uint32_t since);
 void MP_StopAll(void);
 void MP_EmergencyStop(uint32_t now);
 /* Explicit operator preparation: stop confirmation precedes stepper enable. */
