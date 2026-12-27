@@ -1,6 +1,5 @@
 """Recording tests use fake serial traffic and temporary D-drive files only."""
 import json
-import math
 from pathlib import Path
 import tempfile
 import threading
@@ -134,6 +133,89 @@ class RecordingTests(unittest.TestCase):
         self.assertAlmostEqual(float(row['ax_g']),-.045)
         self.assertAlmostEqual(float(row['gz_rad_s']),1.)
         with self.assertRaises(FileExistsError):export_session(r.directory,output)
+
+    def test_en1_summary_retains_writer_refusals_and_fault_records(self):
+        import csv
+        r = self.recorder()
+        state = dict(profile='EN1', armed=True, axis_request=[650,130,130],
+                     axis_sent=[650,0,0], axis_ack_pending=True, axis_release_required=False)
+        r.record('control_state', state)
+        r.record('control_state', {**state, 'axis_sent':[650,130,0]})
+        r.record('control_state', {**state, 'axis_sent':[650,130,130]})
+        r.record('control_state', {**state, 'axis_ack_pending':False, 'axis_release_required':True})
+        r.record('control_state', {**state, 'axis_ack_pending':False, 'axis_release_required':True})
+        for line in ('UBH', 'UV000000020001+028A+0082+0082',
+                     'UV000000020002+0000+0000+0000', 'UV000000020003-028A+0082-0082',
+                     'US', 'UBH', 'UV000000030001+028A-0082+0082'):
+            r.record('tx_write', {'ascii':line+'\r', 'accepted_bytes':len(line)+1})
+        r.record('operator_action', {'action':'emergency_stop', 'reason':'手动锁定整车'})
+        r.record('tx_blocked', {'ascii':'UBH\r', 'reason':'方向不允许'})
+        r.record('operator_action', {'action':'emergency_stop', 'reason':'驾驶锁定'})
+        r.record('mechanism_fault', {'summary':'升降 ID5 就绪反馈丢失'})
+        r.stop()
+        self.events(r)
+        live = r.snapshot()['linked']
+        self.assertEqual(live['vectors'], 4)
+        self.assertEqual(live['direction_changes'], [1,0,1])
+        self.assertEqual(live['changed_while_pending'], 1)
+        self.assertEqual(live['release_prompts'], 1)
+        self.assertEqual(live['blocked'], 1)
+        self.assertEqual(live['stop_events'], 1)
+        self.assertEqual(live['manual_locks'], 1)
+        self.assertEqual(live['faults'], 1)
+        self.assertEqual(live['first_alert'], '方向不允许')
+        self.assertEqual(live['first_fault'], '升降 ID5 就绪反馈丢失')
+        status = json.loads((r.directory/'status.json').read_text('utf-8'))
+        exported = export_session(r.directory, self.root/'diagnostic')
+        self.assertEqual(status['linked'], live)
+        self.assertEqual(exported['linked'], live)
+        with (self.root/'diagnostic'/'commands.csv').open(encoding='utf-8', newline='') as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([s['kind'] for s in rows[-3:]],
+                         ['tx_blocked','operator_action','mechanism_fault'])
+        self.assertEqual(json.loads(rows[-3]['payload_json'])['reason'], '方向不允许')
+
+    def test_en1_summary_ignores_unproven_vectors_and_other_profiles(self):
+        for profile in ('OP2', 'EN1'):
+            with self.subTest(profile=profile):
+                r = self.recorder()
+                r.record('control_state', {'profile':profile, 'axis_request':[0,0,0]})
+                r.record('tx_write', {'ascii':'UV000000020001+028A+0082+0082\r','accepted_bytes':4})
+                r.record('tx_write', {'ascii':'UV-bad\r', 'accepted_bytes':7})
+                r.record('tx_error', {'error':'write failed'})
+                r.record('rx_overflow', {'limit_bytes':1024})
+                r.stop()
+                self.events(r)
+                self.assertTrue(r.snapshot()['complete'])
+                if profile == 'OP2':
+                    self.assertIsNone(r.snapshot().get('linked'))
+                else:
+                    diag = r.snapshot()['linked']
+                    self.assertEqual(diag['vectors'], 0)
+                    self.assertEqual(diag['write_errors'], 1)
+                    self.assertEqual(diag['overflows'], 1)
+                    self.assertEqual(diag['first_alert'], 'write failed')
+
+    def test_linked_summary_reported_once_after_lock(self):
+        from types import SimpleNamespace
+        from keyboard_drive import App
+        r = self.recorder()
+        r.record('control_state', {'profile':'EN1','axis_request':[0,0,0]})
+        r.record('tx_blocked', {'reason':'写入前已超时'})
+        r.record('mechanism_fault', {'summary':'回转故障'})
+        r.stop()
+        self.events(r)
+        logs = []
+        app = SimpleNamespace(recorder=r, btn_record=mock.Mock(), lbl_record=mock.Mock(),
+                              log=logs.append, armed=True, test_wheel=None)
+        App._refresh_recording(app)
+        self.assertEqual(logs, [])
+        app.armed = False
+        App._refresh_recording(app)
+        App._refresh_recording(app)
+        self.assertEqual(len(logs), 1)
+        self.assertIn('写入前已超时', logs[0])
+        self.assertIn('回转故障', logs[0])
 
     def test_logger_exception_cannot_break_transport(self):
         import x42s

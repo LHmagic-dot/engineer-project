@@ -2,7 +2,7 @@ import time
 import ctypes
 import tkinter as tk
 from tkinter import ttk
-from mechanism_client import ManualClient
+from mechanism_client import ManualClient, parse_status
 from ops_guard import INPUT_EXPIRED, linked_status_ok, manual
 from parallel_client import ParallelClient
 from extension_prepare import ExtensionPreparation
@@ -83,9 +83,24 @@ class MechanismPanel:
                                               axis_check=self.parallel.permits_write)
             reason = bridge.write_guarded(text, check)
             if reason:
+                # No byte of this start reached the wire. A positively idle
+                # device must not get a new APP/EMERGENCY fault just because
+                # sample() set the local phase to arming before this check.
+                # Unknown or active state keeps the original emergency path.
+                if text in ('UBH\r', 'UBD\r') and self._confirmed_idle_before_start(bridge):
+                    self.parallel.cancel(send=False)
                 raise LinkedWriteRefused(reason)
         else:
             bridge._write(text)
+
+    def _confirmed_idle_before_start(self, bridge):
+        entry = getattr(bridge, 'mechanism_status', None)
+        if (not entry or self.parallel.phase != 'arming' or bridge is not self.bridge
+                or not 0 <= time.monotonic() - entry[0] < .5):
+            return False
+        s = parse_status(entry[1])
+        return (linked_status_ok(s) and s['token'] == self.parallel.token and s['jh'] == 1
+                and not (s['va'] or s['busy'] or s['vm']) and not self.parallel.in_flight)
 
     def _refused(self, exc):
         self.app.emergency_stop(str(exc), chassis_only=(str(exc) == INPUT_EXPIRED))
@@ -101,6 +116,7 @@ class MechanismPanel:
         self.client.phase='idle'
         self.client.in_flight=False
         self.parallel.cancel(send=False)
+        self.release_required=False
         if self.app.bridge is not None and self.app.bridge.alive:
             try:self.write('US\r')
             except OSError as exc:self.app.log(f'机构停止命令未送达：{exc}')
@@ -158,12 +174,18 @@ class MechanismPanel:
             return '等待三轴联动反馈'
         if self.release_required:
             return '请松开全部 J/K/L 后重新按键'
+        if not self.parallel.busy() and (s['va'] or s['busy']):
+            return '三轴等待退出 · 等待主控确认停稳后再按'
         labels = []
         for i, label in enumerate(('J 回转', 'K 升降', 'L 伸缩')):
             v = self.parallel.values[i]
             bit = 1 << i
             if s['vm'] & bit and not s['ready'] & bit:
                 state = '等停'
+            elif v and self.parallel.phase == 'arming':
+                state = '等确认'
+            elif self.parallel.in_flight and v != self.parallel.last_vector[i]:
+                state = '等回包'
             elif v:
                 state = '请求＋' if v > 0 else '请求－'
             elif i == 0 and s.get('jh') == 2:
@@ -582,6 +604,7 @@ class MechanismPanel:
                 self.client=ManualClient(self.write)
                 self.parallel=keyboard_client(self.write,self.prepare_keyboard)
                 self.apply_speed_profile()
+                self.release_required=False
                 self.held_button=None;self.bridge=bridge;self.last_status=None;self.last_ack=None
                 self.fault_requested_at=None;self.last_fault_entry=None;self.fault_text=''
                 self.fault_source=None;self.last_fault_detail=None
@@ -685,4 +708,9 @@ class MechanismPanel:
                 self.app.emergency_stop(f'机构遥控异常：{exc}')
             else:
                 self.stop();self.app.log(f'机构遥控：{exc}')
-        finally:self.app.root.after(max(1,20-round(1000*(time.monotonic()-started))),self.tick)
+        finally:
+            # On Windows the old 20 ms request often sampled every 31 ms.
+            # Poll the live EN1 keyboard sooner. UV still waits for a matching
+            # reply and uses the existing 40 ms keepalive and input deadline.
+            interval = 10 if manual(self.app.bridge) and self.app.armed and not self.mouse_session else 20
+            self.app.root.after(max(1,interval-round(1000*(time.monotonic()-started))),self.tick)

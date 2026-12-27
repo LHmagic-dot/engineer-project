@@ -109,6 +109,8 @@ typedef struct {
  uint32_t trial_pending_ms,trial_run_ms;
  YP_Plan point_plan;bool point_pending,point_active;
  bool point_hold,point_arrived,jog_hold;
+ bool recheck_jog; /* Same-session precheck retry, never a motion request. */
+ bool linked_reversal; /* Only a new low-speed intent from a confirmed jog hold. */
  uint32_t command_history_at[4];float command_history_v[4];
  uint8_t command_history_count,command_history_head;
  VR_State remote_filter;
@@ -151,11 +153,13 @@ void DM_Emergency(DM_Controller *m,DM_Fault fault,uint32_t now);
 void DM_OnFrame(DM_Controller *m,const DM_Frame *frame,uint32_t now);
 /* Keyboard release only. The outer lease must come from accepted vectors. */
 bool DM_ReleaseJog(DM_Controller *m,uint32_t now);
+bool DM_JogSettled(const DM_Controller *m,uint32_t now);
 void DM_RenewJogHold(DM_Controller *m,uint32_t now);
 void DM_Poll(DM_Controller *m,uint32_t now);
 bool DM_Reset(DM_Controller *m);
 bool DM_CancelManual(DM_Controller *m,uint32_t now);
 bool DM_ManualJog(DM_Controller *m,float velocity,uint32_t now);
+bool DM_RetryLinkedJog(DM_Controller *m,float velocity,uint32_t now);
 bool DM_Active(const DM_Controller *m);
 const char *DM_StateName(DM_State state);
 const char *DM_FaultName(DM_Fault fault);

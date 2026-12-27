@@ -31,7 +31,7 @@ def metrics(sample):
     }
 
 
-def run(seconds=60.0):
+def run(seconds=60.0, recorder=None, plant=None):
     errors = []
 
     def deny(*a, **kw):
@@ -68,7 +68,12 @@ def run(seconds=60.0):
         panel.foreground = lambda w: True
         keys = set()
         actions = set()
-        panel.key_down = lambda key: key in keys
+        def read_key(key):
+            if plant is not None and key == ord("J") and app.armed:
+                plant.scans.append(time.monotonic())
+            return key in keys
+
+        panel.key_down = read_key
         app.keys.actions = actions.copy
         token = seq = vm = armed = 0
         vectors = []
@@ -83,6 +88,8 @@ def run(seconds=60.0):
         def capture(sampled_at=None):
             ticks.append(time.monotonic())
             actual(sampled_at)
+            if plant is not None and plant.uneven:
+                plant.track_sync(app)
 
         app._drive = capture
         redraw = app._redraw
@@ -124,7 +131,11 @@ def run(seconds=60.0):
                     if all(vals) and all(app.sent.values()):
                         vector_live.append(vals)
                     vm = sum(1 << i for i, x in enumerate(vals) if x)
-                    br.mechanism_ack = (time.monotonic(), f"UK,V,{token:08X},{seq:04X}")
+                    if plant is None:
+                        br.mechanism_ack = (
+                            time.monotonic(),
+                            f"UK,V,{token:08X},{seq:04X}",
+                        )
                 elif cmd == "US":
                     vm = armed = 0
                 elif cmd != "U?":
@@ -137,31 +148,44 @@ def run(seconds=60.0):
 
         def sink(data):
             line = data.decode("ascii")
+            if plant is not None:
+                plant.send(line)
             if line.startswith("T"):
                 frame = bytes.fromhex(line[10:-1])
                 if len(frame) != int(line[9]):
                     raise AssertionError("DLC")
                 record_frame(int(line[1:9], 16), frame)
             else:
-                send(line)
+                if not line.startswith("PE"):
+                    send(line)
             return len(data)
 
         br.ser = SimpleNamespace(write=sink)
         br._wlock = threading.Lock()
-        br._record = lambda name, data: (
-            blocked.append(data) if name == "tx_blocked" else None
-        )
+        app.recorder = recorder
+
+        def capture_event(name, data):
+            if name == "tx_blocked":
+                blocked.append(data)
+            if recorder is not None:
+                recorder.record(name, data)
+
+        br._record = capture_event
         for method in ("_write", "write_guarded", "send"):
             setattr(br, method, getattr(x42s.SlcanBridge, method).__get__(br))
         start = time.monotonic()
         last = last_wheel = start - 0.15
         pos = [0.0] * 4
         began = None
+        if plant is not None:
+            plant.connect(br)
 
         def source():
             nonlocal last, last_wheel, began
             now = time.monotonic()
-            if now - last > 0.029:
+            if plant is not None:
+                plant.poll(now)
+            elif now - last > 0.029:
                 last = now
                 br.encoder_link.accept(en(br.encoder_link, int(now * 1000)))
                 br.mechanism_status = (
@@ -180,7 +204,12 @@ def run(seconds=60.0):
                         ymax=5000,
                     ),
                 )
-            if now - last_wheel > 0.085:
+                if recorder is not None:
+                    recorder.record("rx_line", {"line": br.mechanism_status[1]})
+            if plant is not None and now - last_wheel > 0.08:
+                plant.feedback(ctrl)
+                last_wheel = now
+            elif plant is None and now - last_wheel > 0.085:
                 for i in range(4):
                     rpm = ctrl.motors[i + 1].target_rpm
                     pos[i] += rpm * (now - last_wheel) * 65536 / 60
@@ -189,30 +218,45 @@ def run(seconds=60.0):
             if began is None and now - start > 0.6:
                 app.toggle_arm()
                 if not app.armed:
-                    raise AssertionError("mock unlock refused")
+                    raise AssertionError(
+                        (
+                            "mock unlock refused",
+                            list(app._log_queue)[-4:],
+                            app.txt.get("1.0", "end")[-240:],
+                        )
+                    )
                 began = now
                 ticks.clear()
             if began is not None:
                 if not app.armed:
-                    raise AssertionError("unexpected lock or expiry")
+                    raise AssertionError(
+                        (
+                            "unexpected lock or expiry",
+                            list(app._log_queue)[-4:],
+                            app.txt.get("1.0", "end")[-240:],
+                        )
+                    )
                 t = now - began
                 actions.clear()
                 keys.clear()
                 if t < seconds:
-                    sign = int(t / 0.42) % 2
-                    if t % 0.42 < 0.35:
-                        keys.update(map(ord, "JKL"))
-                        if sign:
-                            keys.add(16)
-                        if int(t / 0.42) % 7 == 3:
-                            keys.remove(ord("K"))
-                    if t % 1.3 < 1.08:
-                        actions.add(
-                            ("forward", "back", "left", "right", "cw", "ccw")[
-                                int(t / 1.3) % 6
-                            ]
-                        )
-                    gear = int(t / 2.6) % 3
+                    if plant is not None:
+                        gear = plant.controls(t, keys, actions)
+                    else:
+                        sign = int(t / 0.42) % 2
+                        if t % 0.42 < 0.35:
+                            keys.update(map(ord, "JKL"))
+                            if sign:
+                                keys.add(16)
+                            if int(t / 0.42) % 7 == 3:
+                                keys.remove(ord("K"))
+                        if t % 1.3 < 1.08:
+                            actions.add(
+                                ("forward", "back", "left", "right", "cw", "ccw")[
+                                    int(t / 1.3) % 6
+                                ]
+                            )
+                        gear = int(t / 2.6) % 3
                     if app.gear != gear:
                         app.set_gear(gear)
                 elif t > seconds + 0.6:
@@ -272,5 +316,52 @@ def run(seconds=60.0):
             root.destroy()
 
 
+def recorded_run(seconds, plant=None):
+    """Include real background JSONL saves and reconcile the offline export."""
+    from tempfile import TemporaryDirectory
+
+    from sensor_log import SessionRecorder
+    from sensor_log_export import export_session
+
+    with TemporaryDirectory(prefix="linked_test_", dir=HERE.parent) as base:
+        recorder = SessionRecorder(
+            base, {"data_origin": "offline_test", "profile": "EN1"}
+        )
+        try:
+            measurements = run(seconds, recorder, plant)
+        finally:
+            recorder.stop("offline_stress")
+            if not recorder.wait(10):
+                raise AssertionError("writer did not finish")
+        saved = recorder.snapshot()
+        diag = saved["linked"]
+        if not saved["complete"] or saved["dropped"] or saved["error"]:
+            raise AssertionError(saved)
+        if (
+            diag["vectors"] != measurements["uv"]
+            or diag["first_alert"]
+            or diag["direction_changes"] != measurements["turns_requested"]
+        ):
+            raise AssertionError(diag)
+        export = export_session(recorder.directory, Path(base) / "export")
+        if not export["capture_complete"] or export["linked"] != diag:
+            raise AssertionError(export)
+        measurements["recording"] = {
+            "events": saved["written"],
+            "dropped": saved["dropped"],
+            "csv_rows": export["command_rows"],
+            "summary_matches": True,
+            "linked": diag,
+        }
+        return measurements
+
+
 if __name__ == "__main__":
-    print(json.dumps(run(float(sys.argv[1]) if len(sys.argv) > 1 else 60.0)))
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("seconds", type=float, nargs="?", default=60.0)
+    parser.add_argument("--record", action="store_true")
+    options = parser.parse_args()
+    runner = recorded_run if options.record else run
+    print(json.dumps(runner(options.seconds), ensure_ascii=False))

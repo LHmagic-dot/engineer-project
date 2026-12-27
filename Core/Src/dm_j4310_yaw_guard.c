@@ -1,8 +1,14 @@
 #include "dm_j4310_yaw_guard.h"
 #include <math.h>
 #include <string.h>
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL && RC_YAW_HIGH_SPEED_OPERATION && \
+    RC_YAW_TELEOP_VELOCITY && !RC_YAW_COMMISSIONING && !RC_YAW_HIGH_SPEED_TRIAL
+#define DM_LINKED_JOG 1
+#else
+#define DM_LINKED_JOG 0
+#endif
 _Static_assert(sizeof(float)==4,"Native packets require float32");
-enum {PH_READ,PH_WRITE,PH_BACK,PH_PROVE_WRITE,PH_PROVE_MODE,PH_OFF};
+enum {PH_READ,PH_WRITE,PH_BACK,PH_PROVE_WRITE,PH_PROVE_MODE,PH_OFF,PH_RECHECK};
 static const uint8_t reads[]={0x0a,0x14,0,0x3c,0x15,0x16,0x17,3,9,0x19,0x1a,0x1b,0x1c,0x1f,0x20,4,5,6};
 static const uint8_t writes[]={0x16,3,9,4,5,6,
 #if RC_YAW_NATIVE_KI_TUNING
@@ -65,7 +71,7 @@ static bool disable(DM_Controller *m,uint32_t now){
 }
 void DM_Emergency(DM_Controller *m,DM_Fault fault,uint32_t now){
  if(m->state==DM_FAULT)return;
- m->now=now;m->fault_velocity=m->have_feedback?m->feedback.velocity:0;m->fault=fault;m->command_velocity=0;m->jog_hold=false;
+ m->now=now;m->fault_velocity=m->have_feedback?m->feedback.velocity:0;m->fault=fault;m->command_velocity=0;m->jog_hold=false;m->linked_reversal=false;
  m->armed=false;m->waiting=false;m->manual_cancel=true;m->intent_latched=true;m->prepared=false;m->mode_verified=false;m->point_arrived=false;
  state(m,DM_FAULT,now);(void)disable(m,now);
 }
@@ -252,7 +258,10 @@ static bool read_value(DM_Controller *m,uint8_t reg,uint32_t u){
 static bool plan_writes(DM_Controller *m){
  /* Generate by register so independent optional writes cannot shift values.
   * PID candidates are absolute RAM targets, never multiplied on preparation. */
- for(unsigned i=0;i<DM_WRITE_COUNT;i++)switch(writes[i]){
+ for(unsigned i=0;i<DM_WRITE_COUNT;i++){
+  /* On a retry the discovery pass used this slot for the raw register. */
+  uint32_t observed=m->wanted[i];
+  switch(writes[i]){
  case 0x16:m->wanted[i]=bits(1);break;
  case 3:m->wanted[i]=bits(fminf(m->current_limit,m->config.current_fraction));break;
  case 9:m->wanted[i]=DM_TIMEOUT_COUNTS;break;
@@ -270,6 +279,8 @@ static bool plan_writes(DM_Controller *m){
 #endif
  case 0x0a:m->wanted[i]=DM_NATIVE_MODE;break;
  default:return false;
+  }
+  if(observed!=m->wanted[i])m->recheck_jog=false;
  }
  m->write_index=0;m->settle_tolerance=4*m->limits.pmax/65535.0f;
  return true;
@@ -285,9 +296,23 @@ static void parameter(DM_Controller *m,const DM_Frame *f,uint32_t now){
  uint32_t u=get32(f->data+4);m->parameter_register=f->data[3];m->parameter_bits=u;m->parameter_at=now;m->waiting=false;
  if(m->phase==PH_READ){
   if(!read_value(m,m->request_register,u)){DM_Emergency(m,DM_BAD_PARAMETER,now);return;}
+  if(m->recheck_jog){
+   for(unsigned i=0;i<DM_WRITE_COUNT;i++)if(writes[i]==m->request_register)m->wanted[i]=u;
+  }
   if(m->step==0)(void)disable(m,now);
   m->step++;
   if(m->step==sizeof reads){if(!plan_writes(m)){DM_Emergency(m,DM_BAD_CONFIG,now);return;}begin_proof(m,PH_PROVE_WRITE,now);}
+ }else if(m->phase==PH_RECHECK){
+  if(m->manual_cancel)return;
+  if(!m->recheck_jog||u!=m->wanted[m->write_index]||!read_value(m,writes[m->write_index],u)){
+   DM_Emergency(m,DM_BAD_PARAMETER,now);return;
+  }
+  /* No write or enable in this phase. Re-prove disabled before the
+   * mandatory mode write, ACK, readback, disabled proof and zero prime. */
+  if(++m->write_index==DM_WRITE_COUNT-1){
+   m->recheck_jog=false;
+   begin_proof(m,PH_PROVE_WRITE,now);
+  }
  }else if(m->phase==PH_WRITE){
   if(m->manual_cancel)return;
   if(u!=m->wanted[m->write_index]){DM_Emergency(m,DM_BAD_PARAMETER,now);return;}
@@ -336,7 +361,9 @@ void DM_OnFrame(DM_Controller *m,const DM_Frame *f,uint32_t now){
  if(m->state==DM_WAIT_DISABLED||m->state==DM_WAIT_OFF){
   if(!proof(m,now))return;
   if(m->state==DM_WAIT_OFF||m->manual_cancel){finish_disabled(m,now);return;}
-  if(m->phase==PH_PROVE_WRITE){m->phase=PH_WRITE;m->write_ack=false;state(m,DM_PRECHECK,now);}
+  if(m->phase==PH_PROVE_WRITE){
+   m->phase=m->recheck_jog?PH_RECHECK:PH_WRITE;m->write_ack=false;state(m,DM_PRECHECK,now);
+  }
   else {m->prepared=true;if(m->prepare_only){finish_disabled(m,now);return;}
    if(fabsf(fb.position)+DM_PMAX_MARGIN_RAD>=m->limits.pmax){DM_Emergency(m,DM_BAD_PARAMETER,now);return;}
    if(m->point_active&&fabsf(fb.position+m->point_plan.delta)+DM_PMAX_MARGIN_RAD>=m->limits.pmax){DM_Emergency(m,DM_TOO_FAR,now);return;}
@@ -390,7 +417,7 @@ void DM_OnFrame(DM_Controller *m,const DM_Frame *f,uint32_t now){
  }
 }
 void DM_Stop(DM_Controller *m,uint32_t now){
- m->jog_hold=false;m->now=now;m->intent_latched=true;
+ m->jog_hold=false;m->linked_reversal=false;m->now=now;m->intent_latched=true;
  if(m->state==DM_HOLDING||(m->point_hold&&m->state==DM_SETTLING)){m->point_arrived=false;m->manual_cancel=true;m->pre_disable_error=m->final_target-m->feedback.position;begin_proof(m,PH_OFF,now);return;}
  if(m->state==DM_RUNNING){
   if(DM_HIGH_SPEED_ENABLED&&m->trial_run_ms&&!m->trial_dwell_complete){DM_Emergency(m,DM_EMERGENCY,now);return;}
@@ -428,6 +455,71 @@ bool DM_ReleaseJog(DM_Controller *m,uint32_t now){
 void DM_RenewJogHold(DM_Controller *m,uint32_t now){
  if(m->jog_hold&&!m->manual_cancel&&(uint32_t)(now-m->manual_ms)<150u)m->manual_ms=now;
 }
+bool DM_JogSettled(const DM_Controller *m,uint32_t now){
+ if(!m->jog_hold||m->state!=DM_HOLDING||!m->point_arrived||
+    !m->have_feedback||m->feedback.status!=1||!(fabsf(m->feedback.velocity)<.01f)||
+    (uint32_t)(now-m->last_rx)>=DM_FEEDBACK_MS)return false;
+#if DM_LINKED_JOG
+ /* A disturbance can invalidate a proof while waiting for the next slot.
+  * Gate both the port's stopped bit and the final resume with the same data. */
+ return m->manual&&!m->manual_cancel&&!m->point_active&&!m->trial_run_ms&&
+  m->mode_verified&&!m->mode_uncertain&&m->mode==DM_NATIVE_MODE&&
+  (uint32_t)(now-m->last_rx)<=DM_MAX_GAP_MS&&(uint32_t)(now-m->manual_ms)<150u&&
+  fabsf(m->servo_velocity)<=1e-6f&&
+  fabsf(m->final_target-m->feedback.position)<=m->settle_tolerance;
+#else
+ return true;
+#endif
+}
+/* The linked keyboard holds J at 650 effort units. A confirmed reversal
+ * loses at least 100 ms to braking and 200 ms to stationary proof. Keep both.
+ * Use a short S-curve only for a fresh opposite edge. No extra travel or
+ * replay is ever scheduled after release. */
+#if DM_LINKED_JOG
+/* Symmetric S-curve. Acceleration ramps for 59 ms, is constant for 34 ms,
+ * then ramps down for 59 ms. At 0.065 rad/s: 0.699 rad/s^2, 11.85 rad/s^3.
+ * Evaluate from absolute elapsed time so skipped samples cannot add travel. */
+static float reversal_area(uint32_t ms,float *fraction){
+ const float rise=59.f,span=93.f,end=span+rise;
+ float t=(float)ms;
+ if(t<rise){
+  *fraction=t*t/(2.f*rise*span);
+  return t*(*fraction)/3.f;
+ }
+ if(t<=span){
+  float x=t-.5f*rise;
+  *fraction=x/span;
+  return (.5f*x*x+rise*rise/24.f)/span;
+ }
+ float r=fmaxf(0.f,end-t);
+ float tail=r*r/(2.f*rise*span);
+ *fraction=1.f-tail;
+ return t-.5f*end+r*tail/3.f;
+}
+static bool linked_reverse(const DM_Controller *m,float v,uint32_t now){
+ return (uint32_t)(now-m->state_at)<80u&&
+  m->manual_velocity*v<0&&fabsf(fabsf(m->manual_velocity)-.065f)<1e-6f&&
+  fabsf(fabsf(v)-.065f)<1e-6f;
+}
+#endif
+/* UBH may issue a new, opposite command after cancelling precheck. Never
+ * cache approval: read the entire driver again. Only an exact match of
+ * every planned register can select a second read-only verification pass. */
+bool DM_RetryLinkedJog(DM_Controller *m,float velocity,uint32_t now){
+#if DM_LINKED_JOG
+ bool retry=m&&m->state==DM_DONE&&m->manual&&m->manual_cancel&&!m->have_position&&
+  !m->point_pending&&!m->trial_pending_ms&&m->have_feedback&&m->fault==DM_OK&&
+  m->feedback.status==0&&fabsf(m->feedback.velocity)<.01f&&
+  (uint32_t)(now-m->last_rx)<DM_FEEDBACK_MS&&(uint32_t)(now-m->state_at)<150u&&
+  m->config.velocity*velocity<0&&fabsf(fabsf(m->config.velocity)-.065f)<1e-6f&&
+  fabsf(fabsf(velocity)-.065f)<1e-6f;
+ bool ok=DM_ManualJog(m,velocity,now);
+ if(ok&&retry&&m->state==DM_PRECHECK&&m->phase==PH_READ&&!m->step)m->recheck_jog=true;
+ return ok;
+#else
+ return DM_ManualJog(m,velocity,now);
+#endif
+}
 bool DM_ManualJog(DM_Controller *m,float velocity,uint32_t now){
  if(!m||!isfinite(velocity)||fabsf(velocity)>DM_COMMAND_LIMIT_RAD_S)return false;
  if(velocity==0){if(m->state==DM_DONE){m->intent_latched=false;m->manual_velocity=0;return true;}
@@ -437,6 +529,10 @@ bool DM_ManualJog(DM_Controller *m,float velocity,uint32_t now){
  if(m->jog_hold&&m->state==DM_HOLDING){
   if(m->manual_cancel||!m->have_feedback||m->feedback.status!=1||
      (uint32_t)(now-m->last_rx)>=DM_FEEDBACK_MS||(uint32_t)(now-m->manual_ms)>=150u)return false;
+#if DM_LINKED_JOG
+  if(!DM_JogSettled(m,now))return false;
+  m->linked_reversal=linked_reverse(m,velocity,now);
+#endif
   /* Resume from the measured angle without disabling or replaying old speed. */
   m->jog_hold=m->point_arrived=m->intent_latched=false;
   m->config.velocity=m->manual_velocity=velocity;
@@ -457,6 +553,9 @@ bool DM_ManualJog(DM_Controller *m,float velocity,uint32_t now){
   if(m->point_pending&&((velocity>0)!=(m->point_plan.delta>0)||fabsf(velocity)!=.5f))return false;
   m->config.velocity=velocity;if(!DM_Arm(m)||!start_intent(m,now,true))return false;}
  if(!m->manual||(m->state>DM_RUNNING&&m->state!=DM_HOLDING&&!(m->point_hold&&m->state==DM_SETTLING)))return false;
+#if DM_LINKED_JOG
+ if(velocity!=m->config.velocity)m->linked_reversal=false;
+#endif
  m->manual_velocity=velocity;m->manual_ms=now;return true;
 }
 void DM_Poll(DM_Controller *m,uint32_t now){
@@ -473,7 +572,7 @@ void DM_Poll(DM_Controller *m,uint32_t now){
  if(m->state==DM_PRECHECK){
   if(m->phase==PH_READ){if(m->step<sizeof reads)(void)request(m,0x33,reads[m->step],0,now);}
   else if(m->phase==PH_WRITE){if(m->manual_cancel){begin_proof(m,PH_OFF,now);return;}(void)request(m,0x55,writes[m->write_index],m->wanted[m->write_index],now);}
-  else if(m->phase==PH_BACK)(void)request(m,0x33,writes[m->write_index],0,now);
+  else if(m->phase==PH_BACK||m->phase==PH_RECHECK)(void)request(m,0x33,writes[m->write_index],0,now);
   return;
  }
  if(m->state==DM_WAIT_DISABLED||m->state==DM_WAIT_PRIMED||m->state==DM_WAIT_ENABLED||m->state==DM_WAIT_OFF){
@@ -504,8 +603,22 @@ void DM_Poll(DM_Controller *m,uint32_t now){
   float next;
 #if RC_YAW_HIGH_SPEED_OPERATION
   if(m->manual&&!m->trial_run_ms){VR_Output ref;
-   if(!VR_Advance(&m->remote_filter,goal,now-m->target_at,.08f,&ref)){DM_Emergency(m,DM_BAD_CONFIG,now);return;}
-   m->target_position+=ref.displacement;next=ref.velocity;
+#if DM_LINKED_JOG
+   if(goal!=m->config.velocity)m->linked_reversal=false;
+   if(m->linked_reversal){
+    float fraction;
+    float before=reversal_area(m->target_at-m->run_at,&fraction);
+    float after=reversal_area(now-m->run_at,&fraction);
+    m->target_position+=.001f*goal*(after-before);
+    next=goal*fraction;
+    m->remote_filter=(VR_State){next,next,next};
+    if(fraction>=1.f)m->linked_reversal=false;
+   }else
+#endif
+   {
+    if(!VR_Advance(&m->remote_filter,goal,now-m->target_at,.08f,&ref)){DM_Emergency(m,DM_BAD_CONFIG,now);return;}
+    m->target_position+=ref.displacement;next=ref.velocity;
+   }
   }else
 #endif
   {float rate=(fabsf(goal)>fabsf(m->command_velocity)?m->native_accel:-m->native_decel)*1000/m->gear_ratio;

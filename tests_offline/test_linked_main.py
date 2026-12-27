@@ -61,6 +61,29 @@ def linked(ready="07", enabled=True):
 
 
 class MainLinkedTest(unittest.TestCase):
+    def test_armed_en1_keyboard_scan_keeps_existing_vector_and_lease_guards(self):
+        with linked() as ctx:
+            app, panel, bridge, _ctrl, clock, _held, writes, update = ctx
+            # Inspect only the next schedule for this panel, excluding GUI timers.
+            def next_scan():
+                with patch.object(app.root, "after") as schedule:
+                    panel.tick()
+                return next(
+                    c.args[0] for c in schedule.call_args_list
+                    if len(c.args) > 1 and c.args[1] == panel.tick
+                )
+
+            with patch("mechanism_panel.time.monotonic", clock):
+                update(0.10)
+                self.assertEqual(next_scan(), 20)
+                app.toggle_arm()
+                self.assertTrue(app.armed and bridge.encoder_v1)
+                self.assertEqual(next_scan(), 10)
+                self.assertFalse(any(line.startswith("UV") for line in writes))
+                app.toggle_arm()
+                self.assertFalse(app.armed)
+                self.assertEqual(next_scan(), 20)
+
     def test_straight_launch_requires_fresh_zero_and_starts_at_zero(self):
         for action, zeroes, expected in [
             ("forward", True, 5),

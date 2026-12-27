@@ -141,6 +141,10 @@ void Mechanism_Service(void){
    }
   if(unsafe){parallel.fault=true;PV_Stop(&parallel,now);}
  }
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL && JOG_HOLD_SUPPORTED
+ parallel.linked_jog=parallel.armed&&hold_session;
+ parallel.yaw_holding=parallel.linked_jog&&MP_JogHolding();
+#endif
  PV_Poll(&parallel,now,MP_ReadyMask(now),MP_StoppedMask(now));
  record_module_faults();
  if(parallel.fault){state.fault=true;MP_SetParallelMonitor(false);}

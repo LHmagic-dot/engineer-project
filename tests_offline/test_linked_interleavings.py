@@ -333,6 +333,76 @@ class WriteTiming(unittest.TestCase):
             app.tick()
             self.assertFalse(app.armed or app.test_wheel)
 
+    def test_unsent_start_does_not_create_an_emergency_fault_on_proved_idle_axes(self):
+        for start in ("keys", "mouse"):
+            for change in (
+                "limit",
+                "fault",
+                "already_active",
+                "busy",
+                "stale",
+                "token",
+            ):
+                with self.subTest(start=start, change=change), linked() as ctx:
+                    app, p, br, _ctrl, clock, h, _w, up = ctx
+                    app.toggle_arm()
+
+                    def during_write(br=br, clock=clock, change=change):
+                        at, s = br.mechanism_status
+                        if change == "limit":
+                            s = s.replace("pos=00", "pos=02")
+                        if change == "fault":
+                            s = s.replace("fault=0", "fault=1")
+                        if change == "already_active":
+                            s = s.replace("va=0", "va=1").replace("vd=0", "vd=1")
+                        if change == "busy":
+                            s = s.replace("busy=0", "busy=1")
+                        if change == "stale":
+                            at = clock() - 0.51
+                        if change == "token":
+                            s = s.replace("token=00000000", "token=00000044")
+                        self.assertNotEqual((at, s), br.mechanism_status)
+                        br.mechanism_status = (at, s)
+
+                    out = self.attach(br, during_write)
+                    if start == "keys":
+                        h.add(75)
+                        up(0.026)
+                    else:
+                        p.press(1, 1, SimpleNamespace(instate=lambda _: False))
+                    self.assertTrue(br._wlock.fired)
+                    self.assertFalse(app.armed or p.parallel.busy() or p.mouse_session)
+                    self.assertFalse(
+                        any(q.startswith(("UB", "UV", "UR")) for q in out), out
+                    )
+                    self.assertEqual("UX\r" in out, change != "limit", out)
+                    self.assertIn("US\r", out)
+                    self.assertEqual(
+                        {int(q[6]) for q in out if q[10:12] == "FE"}, {1, 2, 3, 4}
+                    )
+                    self.assertFalse(
+                        any(m.target_rpm for m in app.ctrl.motors.values())
+                    )
+
+    def test_live_session_refusal_keeps_hard_emergency(self):
+        with linked() as (app, p, br, _ctrl, _c, h, _w, up):
+            app.toggle_arm()
+            h.add(75)
+            up()
+            up(token=2, va=1, vd=1)
+            self.assertTrue(p.parallel.busy())
+
+            def reject_direction():
+                at, s = br.mechanism_status
+                br.mechanism_status = (at, s.replace("pos=00", "pos=02"))
+
+            out = self.attach(br, reject_direction)
+            up(0.048, token=2, va=1, vd=1, seq=1, vm="02")
+            self.assertFalse(app.armed or p.parallel.busy())
+            self.assertIn("UX\r", out)
+            self.assertIn("US\r", out)
+            self.assertFalse(any(q.startswith(("UB", "UV", "UR")) for q in out))
+
     def test_revalidate_after_waiting_to_write(self):
         for part in ("start", "renew", "wheel", "refresh"):
             for delay in ("age", "reject", "driver", "lost"):
@@ -530,6 +600,73 @@ class TimerOrder(unittest.TestCase):
                 up()
                 self.assertFalse(any(q.startswith(("UB", "UV", "UR")) for q in w), w)
                 self.assertFalse(app.armed or p.parallel.busy())
+
+    def test_main_status_distinguishes_ack_wait_stop_hold_and_fault(self):
+        with linked() as (app, p, _br, _ctrl, c, held, w, up):
+            app.toggle_arm()
+            held.add(75)
+            up()
+            self.assertIn("K 升降 等确认", p.main_status())
+            up(token=2, va=1, vd=1)
+            held.update((74, 16))
+            up(0.024, token=2, va=1, vd=1, seq=0, vm="02")
+            self.assertIn("J 回转 等回包", p.main_status())
+            self.assertIn("K 升降 请求＋", p.main_status())
+            self.assertFalse(any(q.startswith("UV000000020002") for q in w))
+            up(0.023, token=2, va=1, vd=1, seq=1, vm="02")
+            self.assertIn("J 回转 请求－", p.main_status())
+            held.clear()
+            up(0.022, token=2, va=1, vd=1, seq=2, vm="03")
+            up(0.024, token=2, va=1, vd=1, seq=3, vm="02", mask="05", jh=2)
+            self.assertIn("J 回转 保持", p.main_status())
+            self.assertIn("K 升降 等停", p.main_status())
+            self.assertTrue(app.armed)
+            up(0.027, token=2, va=1, vd=1, seq=3, vm="00", busy=0)
+            self.assertFalse(p.parallel.busy())
+            self.assertIn("等待退出", p.main_status())
+            held.add(75)
+            c.advance(0.022)
+            p.tick()
+            self.assertIn("松开", p.main_status())
+            self.assertTrue(app.armed)
+            up(0.021, fault=1)
+            self.assertFalse(app.armed)
+            self.assertIn("故障锁定", app._banner()[0])
+            self.assertNotIn("UR\r", w)
+
+    def test_recording_marks_requests_held_back_by_a_pending_ack(self):
+        with linked() as (app, p, _br, _ctrl, _clock, held, _w, up):
+            app.toggle_arm()
+            held.add(75)
+            up()
+            up(token=2, va=1, vd=1)
+            held.add(74)
+            up(0.022, token=2, va=1, vd=1, seq=0, vm="02")
+            entries = []
+            app.recorder = SimpleNamespace(
+                snapshot=lambda: {"accepting": True},
+                record=lambda k, d: entries.append((k, d)) or True,
+            )
+            app._record_control_state()
+            app._record_control_state()
+            self.assertEqual(len(entries), 1)
+            k, s = entries[0]
+            self.assertEqual(k, "control_state")
+            self.assertEqual(s["axis_request"], [650, 130, 0])
+            self.assertEqual(s["axis_sent"], [0, 130, 0])
+            self.assertTrue(s["axis_ack_pending"])
+            self.assertFalse(s["axis_release_required"])
+            up(0.025, token=2, va=1, vd=1, seq=1, vm="02")
+            app._record_control_state()
+            self.assertEqual(entries[-1][1]["axis_sent"], [650, 130, 0])
+            up(0.021, token=2, va=1, vd=1, seq=2, vm="03")
+            app._record_control_state()
+            self.assertFalse(entries[-1][1]["axis_ack_pending"])
+            app.toggle_arm()
+            app._record_control_state()
+            self.assertIsNone(entries[-1][1]["axis_sent"])
+            self.assertFalse(p.release_required)
+            app.recorder = None
 
     def test_added_axes_do_not_wait_for_periodic_keepalive(self):
         with linked() as (app, p, _br, _ctrl, _c, held, w, up):

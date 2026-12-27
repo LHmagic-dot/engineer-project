@@ -18,7 +18,7 @@ static void retry(PV_State *s){
   if(s->output(s->context,a,0))s->pending_stop&=(uint8_t)~(1u<<a);
 }
 void PV_Stop(PV_State *s,uint32_t now){
- (void)now;s->pending_stop|=s->active;s->armed=false;s->active=0;s->paired_ramp=false;s->attempted=0;
+ (void)now;s->pending_stop|=s->active;s->armed=false;s->linked_jog=s->yaw_holding=false;s->active=0;s->paired_ramp=false;s->attempted=0;
  memset(s->dispatched,0,sizeof s->dispatched);memset(s->step,0,sizeof s->step);
  memset(s->target,0,sizeof s->target);memset(s->phase,0,sizeof s->phase);memset(s->filter,0,sizeof s->filter);
  if(s->output)retry(s);
@@ -38,6 +38,15 @@ bool PV_Command(PV_State *s,uint16_t seq,const int16_t value[3],uint32_t now){
  uint16_t delta=(uint16_t)(seq-s->sequence);
  if(s->have_sequence&&(!delta||delta>=0x8000u))return false;
  for(unsigned a=0;a<3;a++){int limit=a==MR_YAW?MR_YAW_MAX_EFFORT:250;if(value[a]<-limit||value[a]>limit)return false;}
+ /* MP_Service runs before PV_Poll. Accept the stop edge now so a
+  * just-enabled J cannot transmit its first speed after key-up. This
+  * path never dispatches a nonzero target or advances the K/L cursor. */
+ int16_t prior=s->dispatched[MR_YAW];
+ if(s->linked_jog&&s->phase[MR_YAW]==1&&(prior==650||prior==-650)&&
+    value[MR_YAW]*prior<=0){
+  if(!s->output(s->context,MR_YAW,0)){fault(s,PV_OUTPUT_BLOCKED,MR_YAW,now);return false;}
+  s->dispatched[MR_YAW]=0;s->phase[MR_YAW]=2;s->filter[MR_YAW]=(PV_Filter){0};
+ }
  /* Cancel stored acceleration on a stepper release/reversal. Starting from
   * the last accepted output prevents a short tap accelerating after key-up. */
  for(unsigned a=MR_LIFT;a<=MR_EXTEND;a++){
@@ -65,12 +74,41 @@ static void step_blend(PV_State *s,unsigned a,float goal,uint32_t now){
  s->filter[a]=(PV_Filter){value,value,value};
 }
 #endif
+static bool dispatch_axis(PV_State *s,unsigned a,uint32_t now){
+ if(s->phase[a]==1){
+  float goal=s->target[a];if(goal*s->direction[a]<0)goal=0;
+  /* The deployed X drivers resolve 0.1 RPM (10 effort units). Do not
+   * stretch sub-resolution tails into repeated minimum-speed commands. */
+  float cutoff=a==MR_YAW?.5f:9.5f;
+  bool stopping=goal==0&&fabsf(s->filter[a].x1)<cutoff&&fabsf(s->filter[a].x2)<cutoff&&fabsf(s->filter[a].x3)<cutoff;
+  int16_t effort=stopping?0:(int16_t)lroundf(s->filter[a].x3);
+  /* Keep the continuous filter, quantize only its output. Without this
+   * MP_Output maps even 1/1000 to a full minimum-speed step. */
+  if(a!=MR_YAW&&!stopping){
+   effort=(int16_t)(10*lroundf(s->filter[a].x3*.1f));
+   if(!effort&&goal!=0&&fabsf(goal)<10.f&&fabsf(s->filter[a].x3)>=.5f)
+    effort=goal>0?10:-10;
+  }
+  /* Do not send zero (which initiates stop proof) during the first tiny ramp samples. */
+  if(!stopping&&!effort)return true;
+  if(effort)s->attempted|=(uint8_t)(1u<<a);
+  if(!s->output(s->context,a,effort)){
+   if(!s->blocked){s->blocked=true;s->blocked_at=now;}
+   else if((uint32_t)(now-s->blocked_at)>=50u)fault(s,PV_OUTPUT_BLOCKED,a,now);
+   return false;
+  }
+  s->dispatched[a]=effort;
+  if(stopping){s->phase[a]=2;memset(&s->filter[a],0,sizeof s->filter[a]);}
+ }
+ return true;
+}
 void PV_Poll(PV_State *s,uint32_t now,uint8_t ready,uint8_t stopped){
  if(s->pending_stop)retry(s);
  if(!s->armed)return;
  uint32_t dt=now-s->last_poll;s->last_poll=now;
  if(dt>30u){fault(s,PV_LOOP_LATE,255,now);return;}
  if((uint32_t)(now-s->last_command)>=150u){fault(s,PV_COMMAND_TIMEOUT,255,now);return;}
+ bool reversing=s->phase[MR_YAW]==2&&s->target[MR_YAW]*s->direction[MR_YAW]<0;
  /* For a paired K+L start, use the slower response for both axes. The
   * choice stays fixed until release so another key cannot accelerate a ramp. */
  if(!s->phase[MR_LIFT]&&!s->phase[MR_EXTEND])
@@ -109,32 +147,25 @@ void PV_Poll(PV_State *s,uint32_t now,uint8_t ready,uint8_t stopped){
    (void)PV_FilterStep(&s->filter[a],goal,(float)dt*.001f,tau);
   }
  }
+ /* The J drive generates its own CAN frames every 10 ms. Starting a
+  * proved reversal needs no K/L slot. Keep the original
+  * dispatch order and deadlines for all other requests. */
+ bool wait=s->yaw_holding&&!(stopped&1u);
+ int16_t goal=s->target[MR_YAW];
+ bool resume=reversing&&s->yaw_holding&&(goal==650||goal==-650);
+ bool early=s->linked_jog&&!s->blocked&&!wait&&s->phase[MR_YAW]==1&&resume;
+ if(early&&!dispatch_axis(s,MR_YAW,now)){
+  /* An unsuccessful attempt has unknown disposition. Keep this axis at
+   * the head of the ordinary retry path, including its 50 ms fault. */
+  s->cursor=MR_YAW;return;
+ }
  if((uint32_t)(now-s->last_dispatch)<13u)return;
  unsigned a=s->cursor;
- if(s->phase[a]==1){
-  float goal=s->target[a];if(goal*s->direction[a]<0)goal=0;
-  /* The deployed X drivers resolve 0.1 RPM (10 effort units). Do not
-   * stretch sub-resolution tails into repeated minimum-speed commands. */
-  float cutoff=a==MR_YAW?.5f:9.5f;
-  bool stopping=goal==0&&fabsf(s->filter[a].x1)<cutoff&&fabsf(s->filter[a].x2)<cutoff&&fabsf(s->filter[a].x3)<cutoff;
-  int16_t effort=stopping?0:(int16_t)lroundf(s->filter[a].x3);
-  /* Keep the continuous filter, quantize only its output. Without this
-   * MP_Output maps even 1/1000 to a full minimum-speed step. */
-  if(a!=MR_YAW&&!stopping){
-   effort=(int16_t)(10*lroundf(s->filter[a].x3*.1f));
-   if(!effort&&goal!=0&&fabsf(goal)<10.f&&fabsf(s->filter[a].x3)>=.5f)
-    effort=goal>0?10:-10;
-  }
-  /* Do not send zero (which initiates stop proof) during the first tiny ramp samples. */
-  if(!stopping&&!effort){s->last_dispatch=now;s->cursor=(uint8_t)((a+1)%3);return;}
-  if(effort)s->attempted|=(uint8_t)(1u<<a);
-  if(!s->output(s->context,a,effort)){
-   if(!s->blocked){s->blocked=true;s->blocked_at=now;}
-   else if((uint32_t)(now-s->blocked_at)>=50u)fault(s,PV_OUTPUT_BLOCKED,a,now);
-   return;
-  }
-  s->dispatched[a]=effort;
-  if(stopping){s->phase[a]=2;memset(&s->filter[a],0,sizeof s->filter[a]);}
+ if(a!=MR_YAW||(!early&&!wait)){
+  if(!dispatch_axis(s,a,now))return;
+ }else if(s->blocked){
+  if((uint32_t)(now-s->blocked_at)>=50u)fault(s,PV_OUTPUT_BLOCKED,a,now);
+  return;
  }
  s->blocked=false;s->last_dispatch=now;s->cursor=(uint8_t)((a+1)%3);
 }

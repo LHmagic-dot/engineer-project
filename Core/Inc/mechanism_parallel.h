@@ -9,6 +9,7 @@ typedef struct {
  uint8_t active,phase[3],cursor,pending_stop;int16_t target[3],dispatched[3];int8_t direction[3];
  PV_Ramp step[2];PV_Filter filter[3];uint16_t sequence;uint32_t last_command,last_poll,last_dispatch;
  uint32_t blocked_at;bool blocked,paired_ramp;uint8_t attempted;
+ bool linked_jog,yaw_holding; /* UBH session and current port feedback only. */
  PV_FaultReason fault_reason;uint8_t fault_axis;uint32_t fault_at;
 } PV_State;
 const char *PV_FaultName(PV_FaultReason);

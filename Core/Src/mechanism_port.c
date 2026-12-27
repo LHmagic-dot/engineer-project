@@ -417,10 +417,10 @@ static bool step_reference(unsigned i,int *rpm10,uint32_t now){
  }
  step_reference_active|=2u;*rpm10=output;return true;
 }
-static bool jog_lease;
+static bool jog_lease,jog_precheck_cancelled;
 void MP_SetJogLease(bool allow,uint32_t now){
  jog_lease=allow&&parallel_monitor;
- if(jog_lease)DM_RenewJogHold(&yaw,now);
+ if(jog_lease)DM_RenewJogHold(&yaw,now);else jog_precheck_cancelled=false;
 }
 bool MP_JogHolding(void){return yaw.jog_hold&&yaw.state==DM_HOLDING;}
 bool MP_Output(void *context,unsigned axis,int16_t effort){
@@ -429,10 +429,18 @@ bool MP_Output(void *context,unsigned axis,int16_t effort){
  if(effort && (!(MP_ReadyMask(now)&(1u<<axis)) || (effort<0 && (neg&(1u<<axis))) || (effort>0 && (pos&(1u<<axis)))))return false;
  if(axis==MR_YAW){
   if(!can2_ready||!yaw_configured())return effort==0;
-  if(!effort&&yaw.manual&&yaw.state>=DM_PRECHECK&&yaw.state<=DM_WAIT_ENABLED)
-   return DM_CancelManual(&yaw,now);
+  if(!effort&&yaw.manual&&yaw.state>=DM_PRECHECK&&yaw.state<=DM_WAIT_ENABLED){
+   bool cancelled=DM_CancelManual(&yaw,now);
+   jog_precheck_cancelled=jog_lease&&cancelled;
+   return cancelled;
+  }
   bool new_session=effort&&(yaw.state==DM_IDLE||yaw.state==DM_DONE);
-  bool accepted=(!effort&&jog_lease)?DM_ReleaseJog(&yaw,now):DM_ManualJog(&yaw,(float)effort*0.0001f,now);
+  float v=(float)effort*0.0001f;
+  bool accepted;
+  if(!effort&&jog_lease)accepted=DM_ReleaseJog(&yaw,now);
+  else if(new_session&&jog_lease&&jog_precheck_cancelled)accepted=DM_RetryLinkedJog(&yaw,v,now);
+  else accepted=DM_ManualJog(&yaw,v,now);
+  if(new_session)jog_precheck_cancelled=false;
   if(accepted&&new_session&&yaw.state==DM_PRECHECK)yaw_trace_begin();
   yaw_trace_finish();return accepted;
  }
@@ -767,12 +775,11 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
   }
  }
 }
-void MP_SetParallelMonitor(bool enabled){parallel_monitor=enabled;jog_lease=false;if(!enabled){step_reference_active=0;XT_Reset(&extend_tracker);}}
+void MP_SetParallelMonitor(bool enabled){parallel_monitor=enabled;jog_lease=jog_precheck_cancelled=false;if(!enabled){step_reference_active=0;XT_Reset(&extend_tracker);}}
 uint8_t MP_StoppedMask(uint32_t now){
  uint8_t result=yaw.state==DM_DONE&&yaw.have_feedback&&yaw.feedback.status==0&&
   fabsf(yaw.feedback.velocity)<.01f&&(uint32_t)(now-yaw.last_rx)<300u?1u:0u;
- if(MP_JogHolding()&&yaw.point_arrived&&yaw.have_feedback&&yaw.feedback.status==1&&
-    fabsf(yaw.feedback.velocity)<.01f&&(uint32_t)(now-yaw.last_rx)<DM_FEEDBACK_MS)result|=1u;
+ if(DM_JogSettled(&yaw,now))result|=1u;
  for(unsigned i=0;i<2;i++)if((step_prepared&(1u<<i))&&!((step_moving|step_stopping|step_enabling)&(1u<<i)) &&
   (step_seen&(1u<<i))&&(uint32_t)(now-step_at[i])<300u)result|=(uint8_t)(1u<<(i+1));
  return result;

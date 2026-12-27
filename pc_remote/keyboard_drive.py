@@ -19,7 +19,7 @@ import ctypes
 from datetime import datetime
 import json
 import threading
-from dataclasses import asdict, replace
+from dataclasses import asdict
 import os
 from pathlib import Path
 import sys
@@ -313,6 +313,7 @@ class App:
             return
         try:
             metadata = session_metadata(PROJECT_ROOT, self.bridge.port_name, asdict(self.cfg), self.bridge.sensor_supported)
+            metadata['profile'] = 'EN1' if ops_guard.manual(self.bridge) else 'OP2'
             recorder = SessionRecorder(RECORDING_ROOT, metadata)
             self.recorder = recorder
             self._recorders.append(recorder)
@@ -404,6 +405,13 @@ class App:
             state['axis_efforts'] = list(parallel.axis_efforts)
             state['axis_request'] = list(parallel.values)
             state['axis_phase'] = parallel.phase
+            # Expose untransmitted key changes separately from accepted writes.
+            # A write is not a motor measurement. None denotes no active vector.
+            state['axis_sent'] = (list(parallel.last_vector)
+                                  if parallel.phase == 'active' and parallel.last_send >= parallel.arm_at
+                                  else None)
+            state['axis_ack_pending'] = parallel.in_flight
+            state['axis_release_required'] = self.mechanisms.release_required
             state['encoder_assist'] = {'span_counts':self.sync.span,'trim_rpm':self.sync.reduction.copy(),
                                        'samples':self.sync.samples,'state':self.sync.status()}
         state['ops_assist'] = {'enabled': self.armed and not manual, 'target_mdeg': self.heading.ref,
@@ -426,6 +434,23 @@ class App:
         else:
             mode = '记录中' if state['accepting'] else '已结束' if state['finished'] else '正在保存'
             self.lbl_record.configure(text=f"{mode}  {state['written']}条  丢{state['dropped']}", foreground='#b33a30' if state['dropped'] else '#20733b')
+
+            diag = state.get('linked')
+            if (diag and state['finished'] and not self.armed and not self.test_wheel
+                    and getattr(self, '_reported_recorder', None) is not self.recorder):
+                self._reported_recorder = self.recorder
+                turns = '/'.join(map(str, diag['direction_changes']))
+                notes = ['记录有缺失'] if state['dropped'] or diag['overflows'] else []
+                if diag['first_alert']:
+                    notes.append('首次提示 ' + diag['first_alert'])
+                if diag['first_fault'] and diag['first_fault'] != diag['first_alert']:
+                    notes.append('首个机构故障 ' + diag['first_fault'])
+                message = (f"联动记录 · J/K/L 指令换向 {turns} · 改键等回包 {diag['changed_while_pending']} 次"
+                           f" · 提示松键 {diag['release_prompts']} 次 · 拦截 {diag['blocked']} 次"
+                           f" · 写失败 {diag['write_errors']} 次 · 主动锁车 {diag['manual_locks']} 次"
+                           f" · 其他停车 {diag['stop_events']} 次"
+                           f" · 机构故障 {diag['faults']} 次")
+                self.log(' · '.join([message, *notes]))
 
     def show_sensors(self):
         if self.sensor_window is None or not self.sensor_window.exists():
@@ -1212,7 +1237,7 @@ class App:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='键盘开车：用键盘控制四轮麦克纳姆小车')
-    args = parser.parse_args(argv)
+    parser.parse_args(argv)
     root = tk.Tk()
     app = App(root)
     if not app.track.show_linked(overview=True):

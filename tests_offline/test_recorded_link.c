@@ -53,6 +53,7 @@ static int simulate(const Trace *tr, unsigned offset, unsigned variant, unsigned
     PV_Init(&pv, dispatch, &m);
     const uint32_t base = UINT32_MAX - 630u;
     check(PV_Arm(&pv, base, 7));
+    pv.linked_jog = true; /* measured UBH sessions */
     /* All 39 possibilities for next 13 ms slot and first of three axes. */
     pv.cursor = (uint8_t)(offset / 13u);
     pv.last_dispatch += offset % 13u;
@@ -75,6 +76,7 @@ static int simulate(const Trace *tr, unsigned offset, unsigned variant, unsigned
                 m.waiting &= ~bit;
             }
         }
+        pv.yaw_holding = (proved & 1u) != 0;
         PV_Poll(&pv, now, ready, proved);
         check(!pv.fault && pv.armed);
         for (unsigned a = 0; a < 3; ++a)

@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import queue
+import re
 import threading
 import time
 import uuid
@@ -37,7 +38,10 @@ def session_metadata(project, port, drive_config, sensor_supported):
     hashes = {}
     for rel in ('pc_remote/drive.py','pc_remote/drive_config.json','pc_remote/x42s.py',
                 'pc_remote/keyboard_drive.py','pc_remote/sensor_log.py',
-                'pc_remote/mechanism_client.py',
+                'pc_remote/mechanism_client.py','pc_remote/mechanism_panel.py',
+                'pc_remote/parallel_client.py','pc_remote/linked_unlock.py',
+                'pc_remote/ops_guard.py','pc_remote/encoder_link.py',
+                'Core/Src/mechanism_parallel.c','Core/Src/mechanism_port.c',
                 'Core/Inc/board_CAN2_1M_X35_ID5_X28_ID6_DM4310_MANUAL_JOG.h',
                 'Core/Inc/nav_config.h','Core/Src/nav_io.c'):
         path = project / rel
@@ -63,6 +67,87 @@ def session_metadata(project, port, drive_config, sensor_supported):
             'reference_semantics':'markers are manually reported references, never sensor truth'}
 
 
+class LinkedDiagnostics:
+    """Bounded EN1 counters. Run on the log writer or during offline export."""
+    _VECTOR = re.compile(r'UV([0-9A-F]{8})[0-9A-F]{4}' + r'([+-][0-9A-F]{4})' * 3 + r'\r')
+
+    def __init__(self, profile=None):
+        self.enabled = profile == 'EN1'
+        self._waiting = self._release = False
+        self._token = None
+        self._previous = [0, 0, 0]
+        self.stats = {'vectors':0, 'direction_changes':[0,0,0], 'changed_while_pending':0,
+                      'release_prompts':0, 'blocked':0, 'write_errors':0, 'manual_locks':0, 'stop_events':0,
+                      'faults':0, 'overflows':0, 'first_alert':'', 'first_fault':''}
+
+    def observe(self, kind, p):
+        if not isinstance(p, dict):
+            return
+        s = self.stats
+        if kind == 'control_state':
+            if p.get('profile') != 'EN1' or 'axis_request' not in p:
+                return
+            self.enabled = True
+            waiting = bool(p.get('axis_ack_pending') and p.get('axis_sent') != p['axis_request'])
+            release = bool(p.get('axis_release_required'))
+            s['changed_while_pending'] += waiting and not self._waiting
+            s['release_prompts'] += release and not self._release
+            self._waiting, self._release = waiting, release
+            return
+        if not self.enabled:
+            return
+        if kind == 'tx_write':
+            line = p.get('ascii')
+            if not isinstance(line, str) or p.get('accepted_bytes') != len(line):
+                return
+            if line in ('US\r','UX\r','UBH\r','UBD\r'):
+                self._token = None
+                return
+            match = self._VECTOR.fullmatch(line)
+            if not match:
+                return
+            # Compare consecutive nonzero writes within a single session.
+            if self._token != match[1]:
+                self._token = match[1]
+                self._previous = [0, 0, 0]
+            s['vectors'] += 1
+            for i in range(3):
+                value = int(match[i + 2], 16)
+                if value:
+                    s['direction_changes'][i] += value * self._previous[i] < 0
+                    self._previous[i] = value
+            return
+        if kind == 'tx_blocked':
+            s['blocked'] += 1
+            reason = p.get('reason') or '写入前拦截'
+        elif kind == 'tx_error':
+            s['write_errors'] += 1
+            reason = p.get('error') or '串口写入失败'
+        elif kind == 'mechanism_fault':
+            s['faults'] += 1
+            reason = p.get('summary') or '机构故障'
+            if not s['first_fault']:
+                s['first_fault'] = str(reason)[:160]
+        elif kind == 'operator_action' and p.get('action') == 'emergency_stop':
+            # Enter uses the same stop path as trips. Keep its record but
+            # do not let a normal lock hide the first subsequent alert.
+            if p.get('reason') in ('手动锁定整车','手动锁定底盘'):
+                s['manual_locks'] += 1
+                return
+            s['stop_events'] += 1
+            reason = p.get('reason') or '主动或保护停车'
+        elif kind == 'rx_overflow':
+            s['overflows'] += 1
+            reason = '串口接收溢出'
+        else:
+            return
+        if not s['first_alert']:
+            s['first_alert'] = str(reason)[:160]
+
+    def result(self):
+        return self.stats if self.enabled else None
+
+
 class SessionRecorder:
     def __init__(self, base_directory, metadata, queue_size=4096):
         if metadata.get('data_origin') not in ('live_serial','offline_test','replay'):
@@ -86,6 +171,7 @@ class SessionRecorder:
         self._accepted = self._written = self._dropped = 0
         self._error = ''
         self._complete = False
+        self._linked = None
         self._reason = ''
         self._thread = threading.Thread(target=self._run, name='sensor-log-writer', daemon=True)
         self._thread.start()
@@ -120,7 +206,7 @@ class SessionRecorder:
                     'finished':self._done.is_set(),'accepted':self._accepted,
                     'written':self._written,'dropped':self._dropped,
                     'queued':self._queue.qsize(),'error':self._error,
-                    'reason':self._reason,'directory':str(self.directory)}
+                    'reason':self._reason,'directory':str(self.directory),'linked':self._linked}
 
     def wait(self, timeout=None):
         """Offline/teardown helper. Never call from the driving UI tick."""
@@ -131,6 +217,7 @@ class SessionRecorder:
 
     def _run(self):
         try:
+            diagnostics = LinkedDiagnostics(self.metadata.get('profile'))
             with self.path.open('x', encoding='utf-8', newline='\n') as stream:
                 self._write_line(stream, {'seq':0,'kind':'session_start',
                     'host_monotonic_ns':self.started_ns,'payload':self.metadata})
@@ -142,6 +229,7 @@ class SessionRecorder:
                         event = None
                     if event is not None:
                         self._write_line(stream, event)
+                        diagnostics.observe(event['kind'], event['payload'])
                         with self._lock:
                             self._written += 1
                     if time.monotonic()-flushed >= .25:
@@ -155,6 +243,7 @@ class SessionRecorder:
                     'host_monotonic_ns':time.monotonic_ns(),'payload':stats})
                 stream.flush()
             with self._lock:
+                self._linked = diagnostics.result()
                 self._complete = True
         except Exception as exc:  # Disk/serialization failures must not escape into control.
             with self._lock:

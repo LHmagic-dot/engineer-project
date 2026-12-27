@@ -5,7 +5,7 @@ import json
 import math
 from pathlib import Path
 
-from sensor_log import FORMAT
+from sensor_log import FORMAT, LinkedDiagnostics
 from sensor_view import TelemetryStore
 
 WHEELS = {2:'LF',3:'RF',1:'LR',4:'RR'}
@@ -39,6 +39,7 @@ def export_session(session, output):
         'position_accuracy_validated':False,
         'warning':'Arrival timestamps are not sensor sampling timestamps. No calibrated pose is calculated.'}
     base = metadata['host_start_monotonic_ns']
+    diagnostics = LinkedDiagnostics(metadata.get('profile'))
     streams=[]
     imu_arrival_last=None
     arrival_intervals=[]
@@ -66,13 +67,15 @@ def export_session(session, output):
                     summary['damaged_json_lines']+=1;continue
                 if e['seq']!=expected_sequence:summary['sequence_errors']+=1
                 expected_sequence=e['seq']+1
+                diagnostics.observe(kind, payload)
                 if kind=='session_end':
                     summary['clean_session_end']=True;summary['recording_dropped']=payload.get('dropped')
                 elif kind=='rx_overflow':summary['serial_overflow_events']+=1
                 elif kind=='marker':
                     markers.writerow({**row,**{k:payload.get(k) for k in markers.fieldnames if k not in common}})
                     summary['marker_rows']+=1
-                elif kind in ('tx_write','tx_error','control_state','lifecycle','operator_action'):
+                elif kind in ('tx_write','tx_error','tx_blocked','mechanism_fault',
+                              'control_state','lifecycle','operator_action'):
                     commands.writerow({**row,'kind':kind,'payload_json':json.dumps(payload,ensure_ascii=False)})
                     summary['command_rows']+=1
                 elif kind=='rx_line':
@@ -131,6 +134,7 @@ def export_session(session, output):
                             summary['wheel_rows']+=1
                         except (ValueError,IndexError):
                             summary['invalid_can_frames']+=1
+        summary['linked'] = diagnostics.result()
         for endpoint in summary['wheel_endpoints'].values():
             endpoint['delta_counts']=endpoint['last_counts']-endpoint['first_counts']
         summary['capture_complete']=(summary['clean_session_end'] and summary['recording_dropped']==0

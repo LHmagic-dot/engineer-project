@@ -81,10 +81,12 @@ void OpsPort_Print(void){ops_print++;}
 void OpsPort_Reply(uint16_t token){ops_reply=token;}
 #endif
 void App_ReportTask(void){previews++;}
+#ifndef TEST_LINKED_PLANT
 bool Mechanism_Command(const char *s,unsigned n){(void)s;(void)n;return false;}
 void Mechanism_Stop(void){}
 void Mechanism_OnCan(const CanFrame_t *f){(void)f;}
 bool Mechanism_AllowRaw(const CanFrame_t *f){(void)f;return true;}
+#endif
 const PiLink_Stats_t *PiLink_Stats(void){static PiLink_Stats_t p;return &p;}
 const UartIo_Stats_t *UartIo_Stats(void){static UartIo_Stats_t u;return &u;}
 bool Uart1_ReadByte(uint8_t *b){if(!*input)return false;*b=(uint8_t)*input++;return true;}

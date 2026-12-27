@@ -1,7 +1,7 @@
 """Replay linked drives against the live Python guards and (optionally) the C harness.
 
-Only the archived, timestamped wire records and sampled UI states are used.
-Never construct a connection, launch a controller thread, or generate key events.
+The wire replay uses archived records. Separate models reuse their scan and
+ACK timings for synthetic key chords and rollover. No OS keys, ports or threads.
 PC event times include serial latency. They are not MCU or physical stop times.
 """
 
@@ -111,6 +111,97 @@ def timing_report(cases):
     print(
         f"PASS modelled chord onset: {faster}/{len(cases)} sooner, none later, "
         f"median/p95/max ms {stats(before)} -> {stats(after)}",
+        flush=True,
+    )
+
+
+def mixed_rollover(cases):
+    """Virtual key scans and ACKs through a full 16-bit session, no real I/O."""
+    out = []
+    effort = (650, 130, 130)
+    flags = {"mix": 1, "uack": 1, "jh": 1, "ymax": 5000, "xhost": 1}
+    client = ParallelClient(
+        out.append, lambda: "drive", axis_efforts=effort, keyboard_hold=True
+    )
+    client.receive(status(**flags), 0.0)
+    client.sample(set(), False, 0.0)
+    client.sample({0, 1, 2}, False, 0.01)
+    require(out == ["UBH\r"], out)
+    out.clear()
+    now = 0.025
+    client.receive(status(token=1, va=1, vd=1, **flags), now)
+    request, last = effort, (0, 0, 0)
+    seq = sent = mixed = changes = fallback = 0
+    next_ack = None
+    last_status = now
+    worst_gap = last_write = 0.0
+    for i in range(400000):
+        # Repeat samples from the measured periods and round trips. Every
+        # eleventh ACK comes via status only; inject an older ACK at each write.
+        if next_ack is not None and now >= next_ack:
+            if sent % 11:
+                client.receive(f"UK,V,00000001,{seq:04X}", next_ack)
+            else:
+                client.receive(status(1, 1, seq, vd=1, vm="07", **flags), next_ack)
+                last_status = next_ack
+                fallback += 1
+            require(not client.in_flight, ("ACK", sent))
+            next_ack = None
+        if now - last_status >= 0.18 and next_ack is None:
+            client.receive(status(1, 1, seq, vd=1, vm="07", **flags), now)
+            last_status = now
+        if sent >= 65538 and next_ack is None:
+            break
+        keys = {a for a, size in enumerate((17, 23, 31)) if (i + 4) % size > a} or {0}
+        shift = i % 7 in (1, 3, 4)
+        sign = -1 if shift else 1
+        # A held axis retains its direction when Shift changes.
+        request = tuple(
+            (request[a] or sign * e) if a in keys else 0 for a, e in enumerate(effort)
+        )
+        change = request != last
+        was_pending = next_ack is not None
+        client.sample(keys, shift, now)
+        client.tick(now, prompt_edges=True)
+        require(
+            client.linked and not client.blocked and tuple(client.values) == request, i
+        )
+        if change and not was_pending:
+            require(out, ("extra scan", i))
+        if out:
+            require(not was_pending and len(out) == 1, ("double send", i))
+            seq = (seq + 1) & 65535
+            expected = (
+                f"UV00000001{seq:04X}" + "".join(f"{v:+05X}" for v in request) + "\r"
+            )
+            require(out.pop() == expected, ("stale vector", sent))
+            worst_gap = max(worst_gap, now - last_write)
+            last, last_write = request, now
+            mixed += min(last) < 0 < max(last)
+            changes += change
+            next_ack = now + cases[sent % len(cases)][1]
+            sent += 1
+            client.receive(f"UK,V,00000001,{(seq - 1) & 65535:04X}", now)
+            require(client.in_flight, ("old ACK", sent))
+        now += cases[i % len(cases)][0]
+    require(
+        sent == 65538 and mixed and changes and worst_gap < 0.15,
+        (sent, mixed, changes, worst_gap),
+    )
+    client.sample(set(), False, now)
+    client.tick(now, prompt_edges=True)
+    require(out == ["UV000000010003+0000+0000+0000\r"], out)
+    now += 0.05
+    client.receive(
+        status(1, 1, 3, vd=1, busy=0, vm="00", **flags), now, sample_before_close=True
+    )
+    client.sample(set(), False, now)
+    client.tick(now, prompt_edges=True)
+    require(out[1:] == ["US\r"] and not client.busy() and not any(client.values), out)
+    print(
+        f"PASS mixed 16-bit wrap: {sent} vectors, {mixed} mixed signs, {changes} changes, "
+        f"{fallback} status ACKs, {sent} stale ACKs ignored, max gap {1000 * worst_gap:.2f} ms, "
+        f"{now:.1f} s simulated, zero then stop",
         flush=True,
     )
 
@@ -273,6 +364,7 @@ def main():
         for name in RECHECK + REVERSE:
             lines.extend(replay(name, summary, timing))
         timing_report(timing)
+        mixed_rollover(timing)
     require(
         summary["guarded"] == 2136
         and summary["moving_f6"] == 1504

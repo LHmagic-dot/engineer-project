@@ -3,7 +3,8 @@ $ErrorActionPreference='Stop'
 $root=$PSScriptRoot
 $out=Join-Path $root 'cmake-build-debug\host_tests'
 [IO.Directory]::CreateDirectory($out)|Out-Null
-$env:PATH=(Split-Path -Parent $Gcc)+';'+$env:PATH
+$gccDir=Split-Path -Parent $Gcc
+if($gccDir){$env:PATH=$gccDir+';'+$env:PATH}
 $env:PYTHONPATH=(Join-Path $root 'pc_remote')+';'+(Join-Path $root 'tests_offline')
 $env:PYTHONIOENCODING='utf-8';$env:PYTHONDONTWRITEBYTECODE='1';$env:TMP=$out;$env:TEMP=$out
 Push-Location $root
@@ -65,25 +66,37 @@ try{
  @{name='screen_recovery';sources=@('tests_offline/test_tjc6_recovery.c','Core/Src/tjc6_ui.c','Core/Src/tjc6_wire.c')}
  )
  foreach($case in $cases){
-  if ($case.name -eq 'screen_recovery' -and -not (Test-Path -LiteralPath 'Core/Src/tjc6_screen.c')) { Write-Output 'screen_recovery: NOT RUN (local display driver absent)'; continue }
-  if ($case.name -eq 'encoder_linked_replay' -and -not (Test-Path -LiteralPath 'validation_manual_20261226/events.csv')) { Write-Output 'encoder_linked_replay: NOT RUN (local measured events absent)'; continue }
   if ($case.name -eq 'recorded_link' -and (-not (Test-Path -LiteralPath 'validation_link_20261226/verify.py') -or -not (Test-Path -LiteralPath 'validation_link_20261226/evidence.zip'))) { Write-Output 'recorded_link: NOT RUN (private measured evidence absent)'; continue }
   $exe=Join-Path $out ($case.name+'.exe')
   & $Gcc @(@('-std=c11','-O2','-Wall','-Wextra','-Werror','-ICore/Inc')+$case.sources+@('-lm','-o',$exe))
   if($LASTEXITCODE -ne 0){throw "Compile failed: $($case.name)"}
-  if ($case.name -eq 'recorded_link') { & $Python -I -B tests_offline/replay_linked.py --with-c } else { & $exe }
+  if ($case.name -eq 'recorded_link') {
+   & $Python -I -B tests_offline/replay_linked.py --with-c
+  } else {
+   & $exe
+  }
   if($LASTEXITCODE -ne 0){throw "Test failed: $($case.name)"}
  }
  & $Python -B ops/verify.py
  if($LASTEXITCODE -ne 0){throw 'OPS stream regression failed'}
- foreach($test in @('test_wheel_sync.py','test_linked_main.py','test_linked_interleavings.py','test_encoder_manual.py','test_ops_heading.py','test_ops_track.py','test_arm_coordinates.py','test_compact_ack.py','test_extension_prepare.py','test_parallel_client.py','test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
-  if (($test -eq 'test_ops_track.py' -or $test -eq 'test_remote_ui.py') -and -not (Test-Path -LiteralPath 'validation_track_20261224/实测短行程.csv')) { Write-Output "$test : NOT RUN (local historical track data absent)"; continue }
-  & $Python -B (Join-Path 'tests_offline' $test)
+ # Keep even unmocked Tk constructors away from the host's serial ports.
+ $offlineRunner=@'
+import runpy, sys
+from unittest.mock import patch
+sys.argv = sys.argv[1:]
+with patch('serial.tools.list_ports.comports', return_value=[]), patch('serial.Serial', side_effect=AssertionError('no device access in host tests')):
+    runpy.run_path(sys.argv[0], run_name='__main__')
+'@
+ foreach($test in @('test_wheel_sync.py','test_linked_main.py','test_linked_interleavings.py','test_encoder_manual.py','test_ops_heading.py','test_ops_track.py','test_arm_coordinates.py','test_remote_bench_proof.py','test_compact_ack.py','test_yaw_validation.py','test_extension_prepare.py','test_parallel_client.py','test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
+  if ($test -in 'test_remote_bench_proof.py','test_yaw_validation.py' -and -not (Test-Path -LiteralPath (Join-Path 'tests_offline' $test))) { Write-Output "$test`: NOT RUN (local validation dependencies absent)"; continue }
+  & $Python -B -c $offlineRunner (Join-Path 'tests_offline' $test)
   if($LASTEXITCODE -ne 0){throw "Python test failed: $test"}
  }
  if ((Test-Path -LiteralPath 'validation_link_20261226/verify.py') -and (Test-Path -LiteralPath 'validation_link_20261226/evidence.zip')) {
   & $Python -B validation_link_20261226/verify.py
   if($LASTEXITCODE -ne 0){throw 'Linked drive capture regression failed'}
  }else{Write-Output 'Linked drive capture regression: NOT RUN (private measured evidence absent)'}
- Write-Output 'PASS: executed offline tests; see NOT RUN entries. Private fixtures excluded; no hardware access.'
+ & (Join-Path $root 'Run_Yaw_Reversal_NO_HARDWARE.ps1') -Gcc $Gcc -Python $Python
+ if($LASTEXITCODE -ne 0){throw 'Linked yaw bench failed'}
+ Write-Output 'PASS: offline tests only; no serial, flash or hardware access.'
 }finally{Pop-Location}

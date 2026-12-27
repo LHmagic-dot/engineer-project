@@ -256,8 +256,6 @@ class ManualUI(unittest.TestCase):
     def test_recorded_comparison_matches_encoder_counts_and_cannot_mix(self):
         from test_keyboard_drive import FakeClock, gui_app
         from ops_track import read_comparison
-        from pathlib import Path
-        if not (Path(__file__).resolve().parents[1]/"validation_manual_20261226"/"events.csv").is_file() or not (Path(__file__).resolve().parents[1]/"validation_manual_20261226"/"trials.csv").is_file(): self.skipTest("local captured comparison data not included")
         pairs=read_comparison()
         self.assertEqual([(a[-1][1],b[-1][1]) for a,b in pairs],
                          [(1558,596),(1782,644),(1712,526),(1714,620)])
