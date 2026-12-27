@@ -12,6 +12,7 @@ from typing import NamedTuple
 
 from heading_assist import MAX_AGE_MS
 from linked_replay import LinkedReplay
+from canvas_frame import CanvasFrame
 
 HISTORY = Path(__file__).resolve().parents[1]/'validation_track_20261224'/'实测短行程.csv'
 ACTIONS = ('前进','后退','前进','后退','左移','右移','逆时针','顺时针')
@@ -506,14 +507,14 @@ class TrackPanel:
             self.exit_playback()
             self._bar.pack_forget()
             self._note.pack(fill='x',ipady=9)
+            self._manual_frames = tuple(CanvasFrame(c) for c in (self.plot,self.header,self.footer))
             self._manual = True
         self._connected,self._driving=True,driving
         now=time.monotonic()
         key=('manual',rows,status,driving,int(now*5))
         if key==self._key:return
         self._key=key
-        p,top,foot=self.plot,self.header,self.footer
-        for c in (p,top,foot):c.delete('all')
+        p,top,foot=(c.begin() for c in self._manual_frames)
         def text(c,x,y,s,color=FG,size=9,bold=False,right=False):
             c.create_text(x,y,text=s,fill=color,anchor='e' if right else 'w',
                           font=(FONT,size,'bold' if bold else 'normal'))
@@ -567,8 +568,12 @@ class TrackPanel:
             text(foot,x+25,18,title)
         text(foot,w-14,18,f'最近 2 秒     ±{peak} RPM',MUTED,9,False,True)
 
+        for frame in self._manual_frames:
+            frame.finish()
+
     def update(self, bridge, driving):
         if self._manual:
+            self._manual_frames = ()
             self._manual = False
             self._note.pack_forget()
             self._bar.pack()

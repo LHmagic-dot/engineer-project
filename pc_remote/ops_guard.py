@@ -4,6 +4,11 @@ import time
 
 import heading_assist
 
+# Match the existing parallel-client update deadline. The writer checks the
+# original keyboard sample, not the latest telemetry or a serial keepalive.
+INPUT_MAX_AGE = .120
+INPUT_EXPIRED = "控制按键采样超时，松键后重新解锁"
+
 
 def wheel_issue(motors, *, at_rest=False):
     if set(motors) != {1,2,3,4}:
@@ -50,16 +55,38 @@ class DriveBinding:
         self._lock = threading.Lock()
         self._session = None
         self._fault = None
+        self._input_at = None
 
     def begin(self, bridge):
         with self._lock:
+            self._input_at = None
             self._fault, self._session = startup(bridge)
             self._errors = getattr(bridge,"errors",0)
             return self._fault
 
     def end(self):
         with self._lock:
+            self._input_at = None
             self._session = None
+
+    def _expire_input(self, now):
+        if self._input_at is not None and not 0 <= now-self._input_at < INPUT_MAX_AGE:
+            self._fault = INPUT_EXPIRED
+            self._session = self._input_at = None
+        return self._fault == INPUT_EXPIRED
+
+    def input_expired(self):
+        with self._lock:
+            return self._expire_input(time.monotonic())
+
+    def sample_input(self, at, moving):
+        """Only the keyboard owner can refresh or release the active wheel request."""
+        with self._lock:
+            now = time.monotonic()
+            if self._expire_input(now) or self._session is None:
+                return False
+            self._input_at = at if moving else None
+            return not self._expire_input(now)
 
     def check(self, bridge):
         with self._lock:
@@ -67,6 +94,8 @@ class DriveBinding:
                 return self._fault or 'OPS 未解锁'
             failure = None
             if manual(bridge):
+                if self._expire_input(time.monotonic()):
+                    return INPUT_EXPIRED
                 failure, current = _manual_check(bridge)
                 if not failure and getattr(bridge,'errors',0)!=self._errors:
                     failure = '串口拒绝指令或接收溢出，请停稳后重新解锁'

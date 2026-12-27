@@ -15,32 +15,42 @@ out=Path(__file__).resolve().parents[1]/'cmake-build-debug'/'ui_checked'
 out.mkdir(exist_ok=True)
 old=x42s.list_ports
 x42s.list_ports=lambda:[]
-def capture(window,path, *, client=False):
-    user32=ctypes.windll.user32
-    user32.SetThreadDpiAwarenessContext.argtypes=[ctypes.c_void_p]
-    user32.SetThreadDpiAwarenessContext.restype=ctypes.c_void_p
-    old_context=user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
-    try:
-        rect=wintypes.RECT()
-        hwnd=user32.GetParent(window.winfo_id())
-        if client:
-            origin=wintypes.POINT()
-            assert user32.ClientToScreen(hwnd,ctypes.byref(origin))
-            assert user32.GetClientRect(hwnd,ctypes.byref(rect))
-            rect.left,rect.top=origin.x,origin.y
-            rect.right+=origin.x
-            rect.bottom+=origin.y
-        else:
-            assert user32.GetWindowRect(hwnd,ctypes.byref(rect))
-        ImageGrab.grab(bbox=(rect.left,rect.top,rect.right,rect.bottom)).save(path)
-    finally:user32.SetThreadDpiAwarenessContext(old_context)
+def isolated(window):
+    # Render a mapped window without overlaying the operator's desktop.
+    window.attributes("-toolwindow", True)
+    window.attributes("-alpha", 0.0)
+
+def capture(window, path):
+    # Capture the test's own client area even when another app covers it.
+    user32 = ctypes.windll.user32
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    hwnd = user32.GetParent(window.winfo_id())
+    assert hwnd
+    image = ImageGrab.grab(window=hwnd)
+    assert image.width > 0 and image.height > 0
+    assert any(hi - lo > 80 for lo, hi in image.getextrema()), path
+    image.save(path)
+
 try:
+    isolated(root)
     app=kd.App(root)
+    root.protocol("WM_DELETE_WINDOW",root.destroy)
+    assert app.track.show_linked(overview=True)
+    app.track.update(None,False)
+    assert app.track.linked.name == "uiglgof40" and not app.track.linked.playing
     root.geometry('+25+25')
     root.update()
     assert app.bridge is None and app.ctrl is None and not app.armed
+    app._redraw()
+    keys = [app.canvas.itemcget(i, "text") for i in app.canvas.find_withtag("axis_key_label")]
+    assert keys == ["J", "K", "L"]
+    expected = min(app.cfg.gears[2], kd.LINK_SPEEDS[2])
+    labels = [app.canvas.itemcget(i,"text") for i in app.canvas.find_all() if app.canvas.type(i)=="text"]
+    assert f"联动  {expected} RPM" in labels and "EN1 连接预设" in labels
+    assert not app.armed and app.ctrl is None and app.bridge is None
     assert root.winfo_reqwidth()<=1280 and root.winfo_reqheight()<=800
-    root.lift();root.update();time.sleep(.15)
+    root.update();time.sleep(.15);root.update()
     capture(root,out/'chassis_remote_offline.png')
     # Capture a clearly marked offline route. This code never opens a port.
     app.track.buttons['演示'].invoke()
@@ -50,7 +60,7 @@ try:
     root.update();time.sleep(.15)
     assert app.track.playback and not app.track.trace.points
     assert app.bridge is None and app.ctrl is None and not app.armed
-    capture(root,out/'ops_demo.png',client=True)
+    capture(root,out/'ops_demo.png')
     app.track.buttons['实测'].invoke()
     pts, label, start = app.track.playback
     assert len(pts)==151 and label=='历史实测'
@@ -58,13 +68,14 @@ try:
     app.track.update(None,False)
     root.update()
     time.sleep(.15)
-    capture(root,out/'ops_history.png',client=True)
+    capture(root,out/'ops_history.png')
     app.track.buttons['演示'].invoke()
     app.track.update(None,False)
     assert app.track.playback is None
     app.mechanisms.open()
     window=app.mechanisms.window
-    window.geometry('+40+40');window.lift();window.update();time.sleep(.15)
+    isolated(window)
+    window.geometry('+40+40');window.update();time.sleep(.15);window.update()
     assert len(app.mechanisms.buttons)==6
     assert app.mechanisms.release_button.instate(["disabled"])
     assert all(b.instate(['disabled']) for pair in app.mechanisms.buttons for b in pair)
@@ -208,4 +219,6 @@ try:
     print('PASS Tk layout, six axes locked, no serial bridge, no armed outputs')
 finally:
     x42s.list_ports=old
-    root.destroy()
+    # Preserve a pre-existing failure if the test window was closed externally.
+    if root.tk.call("info","commands","winfo"):
+        root.destroy()

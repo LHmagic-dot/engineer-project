@@ -12,12 +12,14 @@ DATA = (
     / "validation_link_20261226"
     / "linked_runs.json"
 )
-DIGEST = "54f42d097efdea4dda4c4ce64e956536fe0192c824182268ff078507b89a9f93"
+DIGEST = "6aa80ce534809d3c64228e88b10e059c861232c4aa3ecbbf1c2c88668f252a8f"
 RUNS = {
-    "uicheckf40": "40 RPM 前进",
-    "uicheckb40": "40 RPM 后退",
-    "uip1": "12 RPM 交替换向 A",
-    "uip2": "12 RPM 交替换向 B",
+    "uiglgof40": "40 RPM 前进",
+    "uiglgob40": "40 RPM 后退",
+    "uirev1": "12 RPM 换向 3 次 A",
+    "uirev2": "12 RPM 换向 3 次 B",
+    "uidense1": "12 RPM 换向 5 次 A",
+    "uidense2": "12 RPM 换向 5 次 B",
     "fast4": "9 RPM 快速换向 A",
     "fast5": "9 RPM 快速换向 B",
 }

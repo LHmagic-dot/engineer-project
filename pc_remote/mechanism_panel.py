@@ -200,6 +200,8 @@ class MechanismPanel:
         if self.preparation.phase in ('failed','cancelled'):keys.discard(2)
         self.parallel.sample(keys,self.key_down(16),now)
         self.release_required=bool(keys) and self.parallel.blocked
+        if manual(self.app.bridge) and self.app.armed and not self.parallel.blocked:
+            self.app.reverse_hint.sample(self.parallel.values,now)
     def open(self):
         if self.window is not None and self.window.winfo_exists():
             self.window.lift();return
@@ -574,6 +576,11 @@ class MechanismPanel:
                     self.preparation.tick(bridge,now)
                     if not self.preparation.active:self.app.log(self.preparation.message)
                 self.check_hold()
+                # If the wheel input loop has expired, an independent axis
+                # timer must not start or renew a linked move ahead of it.
+                if self.app.armed and manual(bridge) and self.app.binding.input_expired():
+                    self.app.emergency_stop('联动按键采样超时',chassis_only=True)
+                    return
                 self.check_keyboard(now)
                 self.client.tick(now)
                 self.parallel.tick(now)

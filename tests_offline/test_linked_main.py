@@ -464,8 +464,8 @@ class MainLinkedTest(unittest.TestCase):
             self.assertTrue(p.show_linked(overview=True))
             p.update(None, False)
             self.assertEqual(p.linked.cursor, p.linked.end)
-            self.assertEqual(p.linked.name, "uicheckf40")
-            for scene in ("uicheckb40", "uip1", "uip2", "fast4", "fast5", "uicheckf40"):
+            self.assertEqual(p.linked.name, "uiglgof40")
+            for scene in ("uiglgob40", "uirev1", "uirev2", "uidense1", "uidense2", "fast4", "fast5", "uiglgof40"):
                 p.buttons["全图"].invoke()
                 p.update(None, False)
                 self.assertEqual(p.linked.name, scene)
@@ -479,6 +479,10 @@ class MainLinkedTest(unittest.TestCase):
             p.buttons["换轴"].invoke()
             p.update(None, False)
             self.assertEqual(p.linked.name, "fast5")
+            p.buttons["联动"].invoke()
+            p.update(None, False)
+            self.assertEqual(p.linked.name, "fast5")
+            self.assertEqual(p.linked.cursor, 0)
             p.demo()
             p.update(None, False)
             self.assertIsNone(p.linked)
@@ -494,6 +498,126 @@ class MainLinkedTest(unittest.TestCase):
             self.assertFalse(p.trace.points)
             self.assertFalse(app.armed)
             self.assertEqual(p.buttons["换轴"].cget("text"), "换轴")
+
+    def test_reverse_hint_is_advisory_and_clears_after_lock(self):
+        for duration, axes in ((0.36, "J/K/L"), (0.56, "J"), (0.76, "")):
+            with self.subTest(duration=duration), linked() as ctx:
+                app, p, _br, _ctrl, clock, held, writes, update = ctx
+                app.toggle_arm()
+                held.update(map(ord, "JKL"))
+                update()
+
+                def tick(update=update, p=p):
+                    update(0.04, token=2, va=1, vd=1, seq=p.parallel.sequence, vm="07")
+
+                tick()
+                for _ in range(18):
+                    tick()
+                held.clear()
+                tick()
+                tick()
+                held.update((16, 74, 75, 76))
+                for _ in range(round(duration / 0.04)):
+                    tick()
+                self.assertEqual(p.parallel.values, [-650, -130, -130])
+                held.clear()
+                tick()
+                notice = app.reverse_hint.text(clock())
+                self.assertEqual(notice.split(" ", 1)[0], axes)
+                if axes == "J":
+                    self.assertIn("摆幅", notice)
+                self.assertFalse(app.reverse_hint.text(clock() + 2.3))
+                self.assertEqual(p.parallel.values, [0, 0, 0])
+                self.assertTrue(app.armed)
+                self.assertFalse(any(s.startswith(("US", "UX", "UR")) for s in writes))
+                app.toggle_arm()
+                self.assertFalse(app.reverse_hint.text(clock()))
+
+    def test_active_input_gap_keeps_wheels_off_until_new_unlock(self):
+        for worker_first in (True, False):
+            with (
+                self.subTest(worker=worker_first),
+                linked() as (app, p, br, ctrl, clock, _held, writes, update),
+            ):
+                app.toggle_arm()
+                app.keys.actions = lambda: {"back"}
+                for _ in range(5):
+                    update(0.025)
+                    app.tick()
+                self.assertTrue(app.armed and any(app.sent.values()))
+                br.clear()
+                # Reader + periodic worker remain healthy while the input loop
+                # stalls. A fresh encoder packet cannot renew keyboard input.
+                clock.advance(0.154)
+                feed_healthy(ctrl)
+                br.encoder_link.accept(en(br.encoder_link, round(1000 * clock())))
+                if worker_first:
+                    ctrl._refresh_locked(clock())
+                    self.assertFalse(any(v for _, v in br.speed_frames()))
+                app.tick()
+                self.assertFalse(app.armed or any(app.sent.values()))
+                self.assertEqual(
+                    {i for i, f in br.frames if f == x42s.FRAME_STOP}, {1, 2, 3, 4}
+                )
+                self.assertFalse(any(v for _, v in br.speed_frames()))
+                self.assertIn("US\r", writes)
+                self.assertNotIn("UX\r", writes)
+                for _ in range(5):
+                    update(0.04)
+                    app.tick()
+                self.assertFalse(app.armed or p.parallel.busy())
+                self.assertFalse(any(v for _, v in br.speed_frames()))
+                app.keys.actions = lambda: set()
+                app.toggle_arm()
+                self.assertTrue(app.armed)
+
+    def test_retained_canvas_does_not_duplicate_or_leak_stale_motion(self):
+        with linked() as (app, _p, _br, _ctrl, clock, _held, _writes, _update):
+            app.toggle_arm()
+            app.active = {"forward"}
+            app._redraw()
+            ids = app.canvas.find_all()
+            app._redraw()
+            self.assertEqual(app.canvas.find_all(), ids)
+            rows = (
+                ("LF", 2, False, ((clock() - 0.105, 16, 12), (clock(), 18, 16)), 0),
+            )
+            app.track.manual(rows, "轮速", True)
+            chart = app.track.plot.find_all()
+            clock.advance(0.03)
+            rows = (
+                ("LF", 2, False, ((clock() - 0.105, 16, 12), (clock(), 19, 18)), 0),
+            )
+            app.track.manual(rows, "轮速", True)
+            self.assertEqual(chart, app.track.plot.find_all())
+            self.assertTrue(
+                any(
+                    app.track.plot.itemcget(i, "text") == "+18"
+                    for i in chart
+                    if app.track.plot.type(i) == "text"
+                )
+            )
+            self.assertFalse(
+                any(
+                    app.track.plot.itemcget(i, "text") == "+16"
+                    for i in chart
+                    if app.track.plot.type(i) == "text"
+                )
+            )
+            app.toggle_arm()
+            app.active = set()
+            app._redraw()
+            self.assertFalse(
+                any(app.canvas.type(i) == "line" for i in app.canvas.find_all())
+            )
+            app.track.update(None, False)
+            self.assertTrue(app.track.show_linked(overview=True))
+            app.track.update(None, False)
+            app.track.manual((), "等待反馈", False)
+            self.assertIsNone(app.track.linked)
+            self.assertFalse(
+                any(app.track.plot.type(i) == "text" for i in app.track.plot.find_all())
+            )
 
 
 if __name__ == "__main__":

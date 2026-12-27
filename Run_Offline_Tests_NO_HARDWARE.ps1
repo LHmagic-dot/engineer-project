@@ -79,5 +79,9 @@ try{
   & $Python -B (Join-Path 'tests_offline' $test)
   if($LASTEXITCODE -ne 0){throw "Python test failed: $test"}
  }
+ if ((Test-Path -LiteralPath 'validation_link_20261226/verify.py') -and (Test-Path -LiteralPath 'validation_link_20261226/evidence.zip')) {
+  & $Python -B validation_link_20261226/verify.py
+  if($LASTEXITCODE -ne 0){throw 'Linked drive capture regression failed'}
+ }else{Write-Output 'Linked drive capture regression: NOT RUN (private measured evidence absent)'}
  Write-Output 'PASS: executed offline tests; see NOT RUN entries. Private fixtures excluded; no hardware access.'
 }finally{Pop-Location}

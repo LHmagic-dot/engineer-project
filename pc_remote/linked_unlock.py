@@ -10,6 +10,48 @@ import heading_assist
 import ops_guard
 
 
+class ReversalHint:
+    """Advisory only. Use the sampled key vector, never turn it into a delayed move."""
+
+    # At the linked preset both 0.55 s reversal runs had small J excursions.
+    # This display-only margin sits below the 0.73 s successful longer holds.
+    SHORT_PRESS = (0.70, 0.50, 0.50)
+
+    def __init__(self):
+        self.previous = [0, 0, 0]
+        self.last_direction = [0, 0, 0]
+        self.released = [float("-inf")] * 3
+        self.reversing = [None] * 3
+        self.visible_until = [float("-inf")] * 3
+
+    def sample(self, values, now):
+        for i, value in enumerate(values):
+            if value == self.previous[i]:
+                continue
+            if self.previous[i]:
+                since = self.reversing[i]
+                if since is not None and 0 <= now - since < self.SHORT_PRESS[i]:
+                    self.visible_until[i] = now + 2.2
+                self.released[i] = now
+            self.reversing[i] = None
+            if value:
+                if (
+                    self.last_direction[i] * value < 0
+                    and 0 <= now - self.released[i] < 0.35
+                ):
+                    self.reversing[i] = now
+                self.last_direction[i] = value
+            self.previous[i] = value
+
+    def text(self, now):
+        axes = "/".join(k for k, until in zip("JKL", self.visible_until) if now < until)
+        if not axes:
+            return ""
+        if axes == "J":
+            return "J 反向短按，摆幅可能偏小。等回转停稳后再按。"
+        return f"{axes} 反向短按可能未完成，等轴停稳后再按。松键不追加动作。"
+
+
 class LinkedUnlock:
     def __init__(self, app):
         self.app = app

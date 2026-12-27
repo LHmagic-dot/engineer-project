@@ -33,7 +33,8 @@ from sensor_view import ImuPanel, SensorWindow
 import ops_display
 import heading_assist
 import ops_guard
-from linked_unlock import LinkedUnlock
+from linked_unlock import LinkedUnlock, ReversalHint
+from canvas_frame import CanvasFrame
 from wheel_sync import WheelSync
 from ops_track import TrackPanel
 from sensor_log import SessionRecorder, marker_payload, session_metadata
@@ -155,6 +156,7 @@ class App:
         from mechanism_panel import MechanismPanel
         self.mechanisms = MechanismPanel(self)
         self.unlock = LinkedUnlock(self)
+        self.reverse_hint = ReversalHint()
         self.keys.panel_focus = self.mechanisms.drive_focus
         root.title('整车遥控  |  四轮同步与三轴联动')
         self._ready = True
@@ -195,6 +197,7 @@ class App:
         body.pack(fill='x')
         self.canvas = tk.Canvas(body, width=460, height=420, bg='#12232c', highlightthickness=0, takefocus=True)
         self.canvas.pack(side='left')
+        self._display = CanvasFrame(self.canvas)
         self.canvas.bind('<Button-1>', lambda e: self.canvas.focus_set())
         self.track = TrackPanel(body, self.log, RECORDING_ROOT / 'ops_tracks',
                                 self.canvas.focus_set)
@@ -606,6 +609,7 @@ class App:
 
     def _set_armed(self, on):
         self.armed = on
+        self.reverse_hint = ReversalHint()
         if not on:
             self.binding.end()
         self._reset_planner()
@@ -634,7 +638,7 @@ class App:
             return True
         self.requested_speeds = {w: 0 for w in drive.WHEELS}
         self.speeds = {w: 0 for w in drive.WHEELS}
-        self.emergency_stop(reason=f'驱动反馈异常：{issue}')
+        self.emergency_stop(reason=f'驱动反馈异常：{issue}', chassis_only=(issue == ops_guard.INPUT_EXPIRED))
         return False
 
     def _reset_speed_profile(self):
@@ -869,6 +873,10 @@ class App:
                 problem,_ = self.bridge.encoder_link.check()
                 msg = 'EN1  无 OPS 手动    ·    ' + (problem or self.sync.status()) + '    ·    无绝对航向或地面定位'
                 color = '#a33724' if problem else '#126459'
+                notice = self.reverse_hint.text(started)
+                if notice and self.armed and not problem:
+                    msg += '    ·    ' + notice
+                    color = '#99520a'
                 chart = tuple((w,drive.WHEEL_ID[w],self.cfg.reverse[w],
                                self.ctrl.motors[drive.WHEEL_ID[w]].recent_speed,
                                self.sync.reduction[w]) for w in drive.WHEELS)
@@ -1024,6 +1032,10 @@ class App:
             self.speeds = zero
         if not self.ctrl:
             return
+        if self.armed and ops_guard.manual(self.bridge):
+            if not self.binding.sample_input(now, any(self.speeds.values())):
+                self.emergency_stop(ops_guard.INPUT_EXPIRED, chassis_only=True)
+                return
         if any(self.speeds.values()):
             self._last_motion = now
         self._send(self.speeds)
@@ -1064,8 +1076,7 @@ class App:
         return ('驾驶中：按住走，松手缓停，空格/Esc 立即停', '#66bb6a')
 
     def _redraw(self):
-        c = self.canvas
-        c.delete('all')
+        c = self._display.begin()
         cx, cy, bw, bh = (230, 190, 140, 200)
         resettable = self.ctrl and not self.armed and not self.test_wheel and self.mechanisms.fault_locked()
         self.btn_reset.configure(state='normal' if resettable else 'disabled')
@@ -1097,19 +1108,33 @@ class App:
             c.create_text(x0 + 17, y0 + 17, text=label, fill='#212121' if on else '#cfd8dc', font=('Consolas', 13, 'bold'))
         self._refresh_profiles()
         gear_name = f"{self.gear + 1} 档"
-        if ops_guard.manual(self.bridge):
+        preview = self.bridge is None and self.ctrl is None
+        if preview or ops_guard.manual(self.bridge):
             self._draw_axis_keys(c)
-            yaw, lift, extend = self.mechanisms.parallel.axis_efforts
+            if preview:
+                from mechanism_panel import LINK_AXIS_EFFORTS
+                yaw, lift, extend = LINK_AXIS_EFFORTS
+                c.create_text(cx, 48, text='J 回转    K 升降    L 伸缩    ·    Enter 一起解锁',
+                              fill='#c5e7fa', font=(FONT, 10))
+                c.create_text(cx, cy + 39, text='EN1 连接预设', font=(FONT, 10, 'bold'), fill='#7adacf')
+            else:
+                yaw, lift, extend = self.mechanisms.parallel.axis_efforts
             c.create_text(cx, cy + 62, text=f"J  {yaw / 10000:g} rad/s", font=(FONT, 10), fill="#e0e0e0")
             c.create_text(cx, cy + 84, text=f"K/L  {lift / 100:g} RPM", font=(FONT, 10), fill="#c5e7fa")
-            if self.speed_profile == "fine":
+            if preview:
+                gear_name = "联动"
+            elif self.speed_profile == "fine":
                 gear_name = "精细"
             elif self.speed_profile == "linked":
                 gear_name = f"联动 {self.gear + 1}"
             else:
                 gear_name = f"原挡 {self.gear + 1}"
-        c.create_text(440, 352, anchor='e', text=f'{gear_name}  {self._gear_rpm(self.gear, turn=bool(wz))} RPM', fill='#e0e0e0', font=(FONT, 14, 'bold'))
-        c.create_text(440, 384, anchor='e', text=f'横移 ≤ {min(self.cfg.strafe_rpm, self._gear_rpm(self.gear))} RPM', fill='#9e9e9e', font=(FONT, 10))
+        rpm = min(self.cfg.gears[2], LINK_SPEEDS[2]) if preview else self._gear_rpm(self.gear, turn=bool(wz))
+        lateral = min(self.cfg.strafe_rpm, rpm if preview else self._gear_rpm(self.gear))
+        c.create_text(440, 352, anchor='e', text=f'{gear_name}  {rpm} RPM', fill='#e0e0e0', font=(FONT, 14, 'bold'))
+        c.create_text(440, 384, anchor='e', text=f'横移 ≤ {lateral} RPM', fill='#9e9e9e', font=(FONT, 10))
+
+        c.finish()
 
     def _draw_axis_keys(self, canvas):
         # The colours indicate requested direction, never inferred velocity.
@@ -1126,7 +1151,7 @@ class App:
                            fill="#b0bec5", font=(FONT, 9))
 
     def _draw_wheel(self, wheel, x, y, side):
-        c = self.canvas
+        c = self._display
         v = self.speeds[wheel]
         fill = '#43a047' if v > 0 else '#e53935' if v < 0 else '#455a64'
         c.create_rectangle(x - 16, y - 36, x + 16, y + 36, fill=fill, outline='#cfd8dc', width=2)
