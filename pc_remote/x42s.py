@@ -59,9 +59,17 @@ class SlcanBridge:
         self._reader.start()
 
     # ------------------------------------------------------------ low level
-    def _write(self, text):
+    def _write(self, text, *, check=None):
         data = text.encode('ascii')
         with self._wlock:
+            # A wheel refresh and a keyboard action can queue behind each
+            # other. Reject stale intent here, after acquiring the writer.
+            # Never stop recursively while the serial lock is held.
+            if check is not None:
+                reason = check()
+                if reason:
+                    self._record('tx_blocked', {'ascii':text, 'reason':reason})
+                    return reason
             try:
                 accepted = self.ser.write(data)
                 if accepted != len(data):
@@ -70,6 +78,9 @@ class SlcanBridge:
                 self._record('tx_error', {'ascii':text,'error':str(exc)})
                 raise
             self._record('tx_write', {'ascii':text,'accepted_bytes':accepted})
+
+    def write_guarded(self, text, check):
+        return self._write(text, check=check)
 
     def attach_recorder(self, recorder):
         self._recorder = recorder
@@ -255,9 +266,12 @@ class SlcanBridge:
     def diagnostics(self):
         return self._command("E", "E,")
 
-    def send(self, ext_id, data):
+    def send(self, ext_id, data, *, check=None):
         data = bytes(data)
-        self._write(f"T{ext_id:08X}{len(data)}{data.hex().upper()}\r")
+        line = f"T{ext_id:08X}{len(data)}{data.hex().upper()}\r"
+        if check is not None:
+            return self.write_guarded(line, check)
+        self._write(line)
 
     def keepalive(self):
         self._write("\r")
@@ -405,6 +419,23 @@ class MotorController:
         self.log(reason + '，已请求四轮急停')
         return False
 
+    def _motion_issue(self):
+        return self.ops_guard.check(self.bridge, controller=self)
+
+    def _send_speed_locked(self, addr, frame):
+        # Stops and zero requests must remain unconditional, even after a
+        # lease expires. Legacy bridge adapters implement only send(id,data).
+        if (self.motors[addr].target_rpm and getattr(self.bridge, 'encoder_v1', False)
+                and hasattr(self.bridge, 'write_guarded')):
+            reason = self.bridge.send(addr << 8, frame, check=self._motion_issue)
+            if reason:
+                self._stop_all_locked()
+                self.log(reason + '，已请求四轮急停')
+                return False
+        else:
+            self.bridge.send(addr << 8, frame)
+        return True
+
     def set_target(self, addr, rpm):
         with self._lock:
             if rpm and not self._guard_ok_locked():
@@ -416,7 +447,7 @@ class MotorController:
                 m.zero_resends = 3
             m.target_rpm = int(rpm)
 
-    def set_targets(self, targets):
+    def set_targets(self, targets, *, sampled_at=None):
         """Set several motors at once ({addr: rpm}) and send the changes right away.
 
         Sending under the lock keeps the order right: the periodic loop can never
@@ -424,6 +455,14 @@ class MotorController:
         one call instead of waiting up to PERIOD for the next refresh.
         """
         with self._lock:
+            # Pair the EN1 input time with its targets atomically. A periodic
+            # refresh that runs first must still check the OLD lease, even
+            # when Tk is about to publish a release or a different direction.
+            if sampled_at is not None:
+                moving = any(targets.get(a, m.target_rpm) for a, m in self.motors.items())
+                if self.ops_guard is None or not self.ops_guard.sample_input(sampled_at, moving):
+                    self._stop_all_locked()
+                    return False
             for addr, rpm in targets.items():
                 if rpm and not self._guard_ok_locked():
                     return False
@@ -435,7 +474,8 @@ class MotorController:
                 if rpm == 0:
                     m.zero_resends = 3
                 m.target_rpm = rpm
-                self.bridge.send(addr << 8, frame_speed(rpm, self.acc))
+                if not self._send_speed_locked(addr, frame_speed(rpm, self.acc)):
+                    return False
 
     def feed(self, timeout=0.3):
         """Dead-man switch. Call this every UI tick; if the calls stop for longer
@@ -548,6 +588,10 @@ class MotorController:
                 if code == FRAME_STOP[0] and data[1] == 0x02:
                     m.recent_speed = (*m.recent_speed[-23:], (time.monotonic(), m.target_rpm, 'FE'))
                 if data[1] != 0x02:
+                    # Match EncoderPort_Observe. A later success must not mask
+                    # a negative speed/stop/enable ACK during this EN1 session.
+                    if code in (0xF6, 0xFE, 0xF3) and getattr(self.bridge,'encoder_v1',False):
+                        self.bridge.errors = getattr(self.bridge, 'errors', 0) + 1
                     why = {0xE2: "条件不满足", 0xEE: "命令错误"}.get(data[1], f"0x{data[1]:02X}")
                     self.log(f"ID{m.addr} 拒绝命令 0x{code:02X}：{why}")
             return
@@ -577,7 +621,8 @@ class MotorController:
         for addr, frame in plan:
             if self.motors[addr].target_rpm and not self._guard_ok_locked():
                 return []
-            self.bridge.send(addr << 8, frame)
+            if not self._send_speed_locked(addr, frame):
+                return []
         return plan
 
     def _loop(self):

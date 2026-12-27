@@ -3,6 +3,7 @@ import threading
 import time
 
 import heading_assist
+from mechanism_client import parse_status
 
 # Match the existing parallel-client update deadline. The writer checks the
 # original keyboard sample, not the latest telemetry or a serial keepalive.
@@ -20,6 +21,14 @@ def wheel_issue(motors, *, at_rest=False):
         if at_rest and (motor.rpm != 0 or motor.target_rpm):
             return '等待四轮实际停稳'
     return None
+
+
+def linked_status_ok(s):
+    """One EN1 readiness rule for the GUI and the last check at the writer."""
+    return bool(s and s["mix"] and s["ok"] and not s["fault"] and not s["armed"]
+                and not s["yprobe"] and s["vec"] == 7 and s["xhost"] and s["uack"]
+                and s["jh"] and (s["ready"] | s["vm"]) & 7 == 7
+                and (not s["va"] or s["vd"]))
 
 
 def manual(bridge):
@@ -57,9 +66,11 @@ class DriveBinding:
         self._fault = None
         self._input_at = None
 
-    def begin(self, bridge):
+    def begin(self, bridge, *, linked=False):
         with self._lock:
             self._input_at = None
+            self._linked = linked
+            self._rejection = getattr(bridge, "mechanism_rejection", None)
             self._fault, self._session = startup(bridge)
             self._errors = getattr(bridge,"errors",0)
             return self._fault
@@ -88,7 +99,8 @@ class DriveBinding:
             self._input_at = at if moving else None
             return not self._expire_input(now)
 
-    def check(self, bridge):
+    def check(self, bridge, *, controller=None, sampled_at=None, axis_check=None):
+        """No Tk, writes or motor locks. Also callable inside the serial lock."""
         with self._lock:
             if self._session is None:
                 return self._fault or 'OPS 未解锁'
@@ -101,6 +113,22 @@ class DriveBinding:
                     failure = '串口拒绝指令或接收溢出，请停稳后重新解锁'
                 if not failure and current != self._session:
                     failure = '四轮 EN1 数据不连续，请停稳后重新解锁'
+                if not failure and self._linked:
+                    # A later good U? reply cannot erase a rejection between polls.
+                    if getattr(bridge, "mechanism_rejection", None) is not self._rejection:
+                        failure = "主控拒绝机构指令，请停稳后重新解锁"
+                    elif controller is not None:
+                        entry = getattr(bridge, "mechanism_status", None)
+                        status = parse_status(entry[1]) if entry else None
+                        if not (status and 0 <= time.monotonic() - entry[0] < .5
+                                and linked_status_ok(status)):
+                            failure = "三轴反馈过期或联动未就绪"
+                        elif axis_check is not None and not axis_check(status):
+                            failure = "机构会话、方向许可或就绪状态已变化"
+                if not failure and controller is not None:
+                    failure = controller.drive_issue() or wheel_issue(controller.motors)
+                if not failure and sampled_at is not None and not 0 <= time.monotonic() - sampled_at < INPUT_MAX_AGE:
+                    failure = INPUT_EXPIRED
             elif len(self._session) != 2:
                 failure = '驾驶会话已改变，请停稳后重新连接'
             elif getattr(bridge, 'ops_trip', False):

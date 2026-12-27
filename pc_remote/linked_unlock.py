@@ -219,7 +219,7 @@ class LinkedUnlock:
             if not panel.preparation.start(br, now):
                 self.cancel(panel.preparation.message)
             return
-        if not app._joint_neutral() or not app._ops_ready(bind=True):
+        if not app._joint_neutral() or not app._ops_ready(bind=True, linked=True):
             return self.cancel("输入或反馈变化，请松键后重试")
         self.phase = ""
         self.message = ""

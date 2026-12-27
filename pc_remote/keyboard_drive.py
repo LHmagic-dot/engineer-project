@@ -593,10 +593,10 @@ class App:
         self.ctrl.enable_all(True)
         self.log('已给四个电机发使能')
 
-    def _ops_ready(self, *, bind=False):
+    def _ops_ready(self, *, bind=False, linked=False):
         if bind:
             issue = (ops_guard.wheel_issue(self.ctrl.motors, at_rest=True)
-                     or self.binding.begin(self.bridge))
+                     or self.binding.begin(self.bridge, linked=linked))
             if not issue:
                 self.ctrl.ops_guard = self.binding
         else:
@@ -640,6 +640,20 @@ class App:
         self.speeds = {w: 0 for w in drive.WHEELS}
         self.emergency_stop(reason=f'驱动反馈异常：{issue}', chassis_only=(issue == ops_guard.INPUT_EXPIRED))
         return False
+
+    def _linked_feedback_ok(self, sampled_at):
+        """Both EN1 timers and mouse entry must apply the same stop decision."""
+        if not self.keys.focused() or typing_focus(self.root):
+            self.emergency_stop("驾驶窗口失焦或正在输入", chassis_only=True)
+            return False
+        now = time.monotonic()
+        if not 0 <= now - sampled_at < ops_guard.INPUT_MAX_AGE:
+            self.emergency_stop(ops_guard.INPUT_EXPIRED, chassis_only=True)
+            return False
+        if not self.mechanisms.joint_feedback_ok():
+            self.emergency_stop('整车联动反馈异常')
+            return False
+        return self._enforce_drive_feedback(now)
 
     def _reset_speed_profile(self):
         # Every new EN1 connection starts at the on-vehicle preset, including
@@ -857,8 +871,10 @@ class App:
             # A release can go to a different window after Alt+Tab.
             if self._return_down and self.keys.win and not self.keys.user32.GetAsyncKeyState(13) & 32768:
                 self._return_down = False
+            # A descheduled key scan must not renew its own input lease.
+            sampled_at = time.monotonic()
             self.active = self.keys.actions()
-            self._drive()
+            self._drive(sampled_at)
             self._record_control_state()
             # Poll keys and update targets independently of the heavier Tk plots.
             if ops_guard.manual(self.bridge):
@@ -965,8 +981,10 @@ class App:
             launch['RF'] = -4
         return launch
 
-    def _drive(self):
+    def _drive(self, sampled_at=None):
         now = time.monotonic()
+        if sampled_at is None:
+            sampled_at = now
         zero = {w: 0 for w in drive.WHEELS}
         if (self.armed or self.test_wheel) and (
                 not self.keys.focused() or typing_focus(self.root)):
@@ -985,10 +1003,10 @@ class App:
             self.requested_speeds = speeds
             self.speeds = speeds
         elif self.armed and self.ctrl:
-            if ops_guard.manual(self.bridge) and not self.mechanisms.joint_feedback_ok():
-                self.emergency_stop('整车联动反馈异常')
-                return
-            if not self._enforce_drive_feedback(now):
+            if ops_guard.manual(self.bridge):
+                if not self._linked_feedback_ok(sampled_at):
+                    return
+            elif not self._enforce_drive_feedback(now):
                 return
             vx, vy, wz = drive.axes_from_actions(self.active)
             requested = drive.wheel_speeds(vx, vy, wz, self._gear_rpm(self.gear, turn=bool(wz)), self.cfg)
@@ -1032,21 +1050,19 @@ class App:
             self.speeds = zero
         if not self.ctrl:
             return
-        if self.armed and ops_guard.manual(self.bridge):
-            if not self.binding.sample_input(now, any(self.speeds.values())):
-                self.emergency_stop(ops_guard.INPUT_EXPIRED, chassis_only=True)
-                return
         if any(self.speeds.values()):
             self._last_motion = now
-        self._send(self.speeds)
+        timed = (self.armed or self.test_wheel) and ops_guard.manual(self.bridge)
+        self._send(self.speeds, sampled_at=sampled_at if timed else None)
 
-    def _send(self, speeds):
+    def _send(self, speeds, *, sampled_at=None):
         self.ctrl.feed()
         targets = drive.motor_targets(speeds, self.cfg)
         changed = {mid: rpm for mid, rpm in targets.items() if self.sent.get(mid) != rpm}
-        if changed:
-            if self.ctrl.set_targets(changed) is False:
-                self.emergency_stop('四轮发送保护触发', chassis_only=True)
+        if changed or sampled_at is not None:
+            if self.ctrl.set_targets(changed, sampled_at=sampled_at) is False:
+                reason = ops_guard.INPUT_EXPIRED if self.binding.input_expired() else '四轮发送保护触发'
+                self.emergency_stop(reason, chassis_only=True)
                 return
             self.sent.update(changed)
 
@@ -1075,8 +1091,21 @@ class App:
             return ('整车已解锁 · WASD / QE + JKL · 空格急停', '#66bb6a')
         return ('驾驶中：按住走，松手缓停，空格/Esc 立即停', '#66bb6a')
 
+    def _preview_keys(self):
+        # The disconnected preview never mutates held keys or command state.
+        # Use physical key names, including arrow aliases, to reveal rollover.
+        if (self.bridge is not None or self.ctrl is not None or not self.keys.win
+                or not self.keys.focused() or typing_focus(self.root)):
+            return ()
+        arrows = {"up": "↑", "down": "↓", "left": "←", "right": "→"}
+        keys = [(arrows.get(k, k.upper()), vk) for k, vk in drive.VK.items()]
+        keys.extend((("Shift", 16), ("J", 74), ("K", 75), ("L", 76)))
+        return tuple(label for label, vk in keys if self.mechanisms.key_down(vk))
+
     def _redraw(self):
         c = self._display.begin()
+        preview = self.bridge is None and self.ctrl is None
+        detected = self._preview_keys() if preview else ()
         cx, cy, bw, bh = (230, 190, 140, 200)
         resettable = self.ctrl and not self.armed and not self.test_wheel and self.mechanisms.fault_locked()
         self.btn_reset.configure(state='normal' if resettable else 'disabled')
@@ -1108,14 +1137,18 @@ class App:
             c.create_text(x0 + 17, y0 + 17, text=label, fill='#212121' if on else '#cfd8dc', font=('Consolas', 13, 'bold'))
         self._refresh_profiles()
         gear_name = f"{self.gear + 1} 档"
-        preview = self.bridge is None and self.ctrl is None
         if preview or ops_guard.manual(self.bridge):
-            self._draw_axis_keys(c)
+            self._draw_axis_keys(c, detected)
             if preview:
                 from mechanism_panel import LINK_AXIS_EFFORTS
                 yaw, lift, extend = LINK_AXIS_EFFORTS
-                c.create_text(cx, 48, text='J 回转    K 升降    L 伸缩    ·    Enter 一起解锁',
-                              fill='#c5e7fa', font=(FONT, 10))
+                line = " + ".join(detected) or "J 回转    K 升降    L 伸缩    ·    Enter 一起解锁"
+                c.create_text(cx, 48, text=line, fill='#c5e7fa', font=(FONT, 10))
+                if self.keys.win:
+                    c.create_text(cx, cy - 43, text=f"识别到 {len(detected)} 键" if detected else "离线试键",
+                                  fill="#8cd8ff", font=(FONT, 11, "bold"))
+                    c.create_text(cx, cy - 18, text="不发指令" if detected else "试按 W Shift J K L",
+                                  fill="#c5e7fa", font=(FONT, 9))
                 c.create_text(cx, cy + 39, text='EN1 连接预设', font=(FONT, 10, 'bold'), fill='#7adacf')
             else:
                 yaw, lift, extend = self.mechanisms.parallel.axis_efforts
@@ -1136,16 +1169,19 @@ class App:
 
         c.finish()
 
-    def _draw_axis_keys(self, canvas):
-        # The colours indicate requested direction, never inferred velocity.
+    def _draw_axis_keys(self, canvas, detected=()):
+        # Blue is raw input while disconnected. Signed labels are requests,
+        # never inferred velocity.
         panel = self.mechanisms
         for i, key in enumerate("JKL"):
             x = 160 + i * 40
             value = panel.parallel.values[i] if self.armed else 0
             fill = "#4fd1c5" if value > 0 else "#ffbe67" if value < 0 else "#37474f"
+            if key in detected:
+                fill = "#8cd8ff"
             canvas.create_rectangle(x, 330, x + 34, 364, fill=fill, outline="#90a4ae", tags="axis_key")
             sign = "+" if value > 0 else "−" if value < 0 else ""
-            canvas.create_text(x + 17, 347, text=key + sign, fill="#12232c" if value else "#cfd8dc",
+            canvas.create_text(x + 17, 347, text=key + sign, fill="#12232c" if value or key in detected else "#cfd8dc",
                                font=("Consolas", 12, "bold"), tags="axis_key_label")
         canvas.create_text(217, 387, text="Shift + 新按键反向",
                            fill="#b0bec5", font=(FONT, 9))

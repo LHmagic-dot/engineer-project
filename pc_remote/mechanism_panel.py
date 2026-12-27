@@ -3,7 +3,7 @@ import ctypes
 import tkinter as tk
 from tkinter import ttk
 from mechanism_client import ManualClient
-from ops_guard import manual
+from ops_guard import INPUT_EXPIRED, linked_status_ok, manual
 from parallel_client import ParallelClient
 from extension_prepare import ExtensionPreparation
 from arm_coordinates import stopped_sample
@@ -21,11 +21,16 @@ AXES=(('底座回转','达妙 DM-J4310 / CAN2','负向','正向'),
       ('末端平移','360° 舵机 / 待确认类型','退回','前移'),
       ('物料转盘','360° 舵机 / 待确认类型','反转','正转'))
 
+class LinkedWriteRefused(Exception):
+    """Stop only after leaving the shared serial writer."""
+
+
 class MechanismPanel:
     def __init__(self,app):
         self.app=app
         self.window=None
         self.position_request=None
+        self._sampled_at = -float('inf')
         self.held_button=None
         self.mouse_intent=None
         self.mouse_session=False
@@ -67,7 +72,24 @@ class MechanismPanel:
     def write(self,text):
         if self.app.bridge is None or not self.app.bridge.alive or not hasattr(self.app.bridge,'_write'):
             raise OSError('串口未连接')
-        self.app.bridge._write(text)
+        bridge = self.app.bridge
+        if (manual(bridge) and text.startswith(('UBH', 'UBD', 'UV'))
+                and hasattr(bridge, 'write_guarded')):
+            def check():
+                if not self.app.armed or bridge is not self.bridge or not self.app.ctrl:
+                    return '联动会话已结束'
+                return self.app.binding.check(bridge, controller=self.app.ctrl,
+                                              sampled_at=self._sampled_at,
+                                              axis_check=self.parallel.permits_write)
+            reason = bridge.write_guarded(text, check)
+            if reason:
+                raise LinkedWriteRefused(reason)
+        else:
+            bridge._write(text)
+
+    def _refused(self, exc):
+        self.app.emergency_stop(str(exc), chassis_only=(str(exc) == INPUT_EXPIRED))
+
     def stop(self):
         if self.preparing_joint():
             self.app.unlock.cancel(stop=False)
@@ -127,11 +149,8 @@ class MechanismPanel:
         return bool(getattr(self.app, 'unlock', None) and self.app.unlock.pending)
 
     def joint_feedback_ok(self):
-        s = self.parallel.status
-        return bool(self.bridge is self.app.bridge and self.linked_available()
-                    and s['ok'] and not s['fault'] and not s['armed'] and s['vec']==7
-                    and s.get('xhost') and s.get('uack') and s.get('jh')
-                    and (s['ready'] | s['vm']) & 7 == 7 and (not s['va'] or s['vd']))
+        return (self.bridge is self.app.bridge and self.linked_available()
+                and linked_status_ok(self.parallel.status))
 
     def main_status(self):
         s = self.parallel.status
@@ -198,7 +217,12 @@ class MechanismPanel:
             return
         keys={axis for axis,vk in enumerate((ord('J'),ord('K'),ord('L'))) if self.key_down(vk)}
         if self.preparation.phase in ('failed','cancelled'):keys.discard(2)
-        self.parallel.sample(keys,self.key_down(16),now)
+        shift = self.key_down(16)
+        # The last physical read may return after a focus change or a long
+        # stall. Recheck before sample() can start a new linked session.
+        if manual(self.app.bridge) and self.app.armed and not self.app._linked_feedback_ok(now):
+            return
+        self.parallel.sample(keys,shift,now)
         self.release_required=bool(keys) and self.parallel.blocked
         if manual(self.app.bridge) and self.app.armed and not self.parallel.blocked:
             self.app.reverse_hint.sample(self.parallel.values,now)
@@ -322,6 +346,7 @@ class MechanismPanel:
             self.app.log('请先松键，按 Enter 解锁整车。')
             return 'break'
         now=time.monotonic()
+        self._sampled_at = now
         if self._lift_pending(now):return 'break'
         if axis<3:
             s=self.parallel.status
@@ -337,6 +362,8 @@ class MechanismPanel:
                 self.app.log('主控固件不支持三轴平滑遥控，请更新固件。');return 'break'
         if getattr(self.app,'test_wheel',None):return 'break'
         if button.instate(['disabled']):return 'break'
+        if axis < 3 and manual(self.app.bridge) and not self.app._linked_feedback_ok(now):
+            return 'break'
         if self.preparation.active or axis==2 and self.preparation.phase in ('failed','cancelled'):
             self.app.log('先完成 ID6 准备，再开始遥控。');return 'break'
         if self.parallel.busy():
@@ -352,6 +379,7 @@ class MechanismPanel:
             else:accepted=self.client.press(axis,direction,now)
             if accepted:self.held_button=button
             else:self.app.log('机构拒绝运动：检查就绪状态与限位。')
+        except LinkedWriteRefused as exc:self._refused(exc)
         except OSError as exc:self.app.log(str(exc))
         return 'break'
     def release(self):
@@ -562,7 +590,10 @@ class MechanismPanel:
             if bridge is not None and bridge.alive:
                 entry=getattr(bridge,'mechanism_status',None)
                 if entry is not None and entry is not self.last_status:
-                    self.last_status=entry;self.client.receive(entry[1],entry[0]);self.parallel.receive(entry[1],entry[0])
+                    self.last_status=entry
+                    self.client.receive(entry[1],entry[0])
+                    same_poll = manual(bridge) and self.app.armed and not self.mouse_session
+                    self.parallel.receive(entry[1],entry[0],sample_before_close=same_poll)
                 ack=getattr(bridge,'mechanism_ack',None)
                 if ack is not None and ack is not self.last_ack:
                     self.last_ack=ack;self.client.receive(ack[1],ack[0]);self.parallel.receive(ack[1],ack[0])
@@ -575,15 +606,17 @@ class MechanismPanel:
                     self.check_focus()
                     self.preparation.tick(bridge,now)
                     if not self.preparation.active:self.app.log(self.preparation.message)
+                self._sampled_at = time.monotonic()
                 self.check_hold()
-                # If the wheel input loop has expired, an independent axis
-                # timer must not start or renew a linked move ahead of it.
-                if self.app.armed and manual(bridge) and self.app.binding.input_expired():
-                    self.app.emergency_stop('联动按键采样超时',chassis_only=True)
+                # An axis timer can run first after an input gap, a lost
+                # EN1 proof or a driver rejection. Check before UBH and UV.
+                now=self._sampled_at
+                if self.app.armed and manual(bridge) and not self.app._linked_feedback_ok(now):
                     return
                 self.check_keyboard(now)
                 self.client.tick(now)
-                self.parallel.tick(now)
+                self.parallel.tick(time.monotonic(), prompt_edges=(
+                    manual(bridge) and self.app.armed and not self.mouse_session))
                 if not preparing and now-self.last_query>=.2:self.write('U?\r');self.last_query=now
                 if self.mouse_session:
                     s=self.parallel.status
@@ -645,6 +678,8 @@ class MechanismPanel:
                         # Keep the held control live for normal Release/Leave events.
                         allowed=ready or (safe and held and b is self.held_button and (self.mouse_session or not self.parallel.busy()))
                         b.state(['!disabled'] if allowed and not s['neg' if j==0 else 'pos']&(1<<a) else ['disabled'])
+        except LinkedWriteRefused as exc:
+            self._refused(exc)
         except Exception as exc:
             if self.app.armed and manual(self.app.bridge):
                 self.app.emergency_stop(f'机构遥控异常：{exc}')

@@ -32,6 +32,7 @@ class ParallelClient:
         self.linked = False
         self.zero_sequence = None
         self.last_vector = (0, 0, 0)
+        self._close_if_idle = False
 
     def busy(self):
         return self.phase != 'idle'
@@ -46,6 +47,7 @@ class ParallelClient:
         self.compact_active = False
         self.linked = False
         self.zero_sequence = None
+        self._close_if_idle = False
         self.last_tick = None
         if send and had_session:
             self.write('US\r')
@@ -58,13 +60,23 @@ class ParallelClient:
                    not s['neg' if value < 0 else 'pos'] & (1 << axis))
                    for axis, value in enumerate(self.values))
 
-    def receive(self, line, now):
+    def permits_write(self, s):
+        # Called under the serial lock with the latest status. Pure state
+        # check only. Never cancel or send recursively from here.
+        if self.token != s['token'] or not self.safe_values(s):
+            return False
+        if self.phase == 'arming':
+            return not s['va'] and not s['busy'] and s['ready'] & 7 == 7
+        return self.phase == 'active' and s['va'] and s['vd']
+
+    def receive(self, line, now, *, sample_before_close=False):
         ack=parse_ack(line)
         if ack is not None:
             if self.phase=='active' and self.compact_active:
                 if (self.last_tick is not None and now-self.last_tick>=.12 or self.in_flight and now-self.last_send>=.12):
                     self.cancel();return
-                if ack==('V',self.token,self.sequence):self.in_flight=False
+                if now >= self.last_send and ack==('V',self.token,self.sequence):
+                    self.in_flight=False
             return
         s = parse_status(line)
         if s is None:
@@ -76,6 +88,7 @@ class ParallelClient:
             if s['va']:
                 self.write('US\r')
             return
+        self._close_if_idle = False
         # receive() runs before tick() in the UI. Check deadlines here too:
         # an ACK arriving after expiry must not clear the expired timer.
         if (self.last_tick is not None and now - self.last_tick >= .12
@@ -90,7 +103,7 @@ class ParallelClient:
             if s['va'] and bool(s['vd']) != self.linked:
                 self.cancel()
                 return
-            if s['va'] and s['token'] != self.token:
+            if now >= self.arm_at and s['va'] and s['token'] != self.token:
                 self.token = s['token']
                 self.sequence = 0
                 self.phase = 'active'
@@ -100,10 +113,21 @@ class ParallelClient:
             self.cancel()
         elif (self.linked and self.zero_sequence is not None and not self.keys
               and not s['vm'] and not s['busy']
-              and (s['vs']-self.zero_sequence) % 65536 < 32768):
-            # Full status proves the zero vector was accepted AND all axes stopped.
-            self.cancel()
-        elif self.in_flight and s['vs'] == self.sequence:
+              and (s['vs']-self.zero_sequence) % 65536
+                  <= (self.sequence-self.zero_sequence) % 65536 < 32768
+              and (s['vs'] != self.sequence or now >= self.last_send)):
+            # An EN1 keyboard poll reads status BEFORE the keys. Let this same
+            # poll consume a new edge before closing a proved-idle session.
+            # Never queue a key, add a grace period or infer an ACK for a
+            # later outstanding vector from an earlier zero proof.
+            if (sample_before_close and self.keyboard_hold and s['ready'] & 7 == 7
+                    and not self.blocked and not any(self.last_vector)):
+                self._close_if_idle = True
+                if self.in_flight and s["vs"] == self.sequence:
+                    self.in_flight = False
+            else:
+                self.cancel()
+        elif self.in_flight and now >= self.last_send and s['vs'] == self.sequence:
             self.in_flight = False
 
     def sample(self, keys, shift, now, eligible=True, mouse=False):
@@ -160,7 +184,7 @@ class ParallelClient:
             linked_start='UBH\r' if self.keyboard_hold and not mouse and s.get('jh') else 'UBD\r'
             self.write(linked_start if self.linked else 'UBC\r' if self.compact_active else 'UB\r')
 
-    def tick(self, now):
+    def tick(self, now, *, prompt_edges=False):
         if not self.busy():
             return
         s = self.status
@@ -169,6 +193,17 @@ class ParallelClient:
                 or self.in_flight and now - self.last_send >= .12):
             self.cancel()
             return
+        if self._close_if_idle:
+            self._close_if_idle = False
+            if not self.keys or not any(self.values):
+                # A normal, acknowledged stop already sampled the keyboard
+                # neutral. Do not demand a second empty poll. The next edge
+                # still requires a fresh, idle va=0 reply to the US below.
+                clean = not self.keys and not self.in_flight and s["vs"] == self.sequence
+                self.cancel()
+                if clean:
+                    self.blocked = False
+                return
         self.last_tick = now
         if self.phase == 'arming':
             if now - self.arm_at >= .3:
@@ -177,10 +212,12 @@ class ParallelClient:
         if not self.safe_values(s):
             self.cancel()
             return
-        # Release a component on the first tick after a matching ACK. Never
-        # bypass the outstanding vector, lease, freshness or token checks.
+        # A changed EN1 key chord is not a periodic keepalive. Once the last
+        # vector is acknowledged, publish only the currently held axes. The
+        # firmware still owns ramping and the stop proof before a reversal.
         release = any(old and old*new <= 0 for old,new in zip(self.last_vector,self.values))
-        if not self.in_flight and (release or now - self.last_send >= .04):
+        changed = prompt_edges and self.linked and tuple(self.values) != self.last_vector
+        if not self.in_flight and (changed or release or now - self.last_send >= .04):
             self.sequence = (self.sequence + 1) & 0xffff
             if any(self.values):
                 self.zero_sequence = None

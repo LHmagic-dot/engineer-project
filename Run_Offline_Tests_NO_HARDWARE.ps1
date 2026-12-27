@@ -10,6 +10,7 @@ Push-Location $root
 try{
  $cases=@(
  @{name='encoder_linked_replay';sources=@('-DRC_ENCODER_MANUAL=1','-DRC_YAW_NATIVE_SPEED_SERVO=1','-DRC_YAW_HIGH_SPEED_OPERATION=1','-DRC_YAW_TELEOP_VELOCITY=1','-DRC_YAW_COMMAND_MAX_EFFORT=5000','tests_offline/test_encoder_replay.c','tests_offline/replay_mechanism.c','Core/Src/ops.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/yaw_point_plan.c','Core/Src/velocity_reference.c','Core/Src/actuator_frames.c','Core/Src/x_step_tracker.c','Core/Src/x_step_observer.c')}
+ @{name='recorded_link';sources=@('-DRC_ENCODER_MANUAL=1','-DRC_YAW_NATIVE_SPEED_SERVO=1','-DRC_YAW_HIGH_SPEED_OPERATION=1','-DRC_YAW_TELEOP_VELOCITY=1','-DRC_YAW_COMMAND_MAX_EFFORT=5000','tests_offline/test_recorded_link.c','Core/Src/mechanism_parallel.c','tests_offline/replay_mechanism.c','Core/Src/ops.c','Core/Src/dm_j4310_yaw_guard.c','Core/Src/yaw_point_plan.c','Core/Src/velocity_reference.c','Core/Src/actuator_frames.c','Core/Src/x_step_tracker.c','Core/Src/x_step_observer.c')}
  @{name='encoder_pipeline';sources=@('-DRC_ENCODER_MANUAL=1','tests_offline/test_encoder_pipeline.c','Core/Src/ops.c')}
  @{name='ops_pipeline';sources=@('tests_offline/test_ops_pipeline.c','Core/Src/ops.c')}
  @{name='ops_port';sources=@('tests_offline/test_ops_port.c','Core/Src/ops.c')}
@@ -66,15 +67,16 @@ try{
  foreach($case in $cases){
   if ($case.name -eq 'screen_recovery' -and -not (Test-Path -LiteralPath 'Core/Src/tjc6_screen.c')) { Write-Output 'screen_recovery: NOT RUN (local display driver absent)'; continue }
   if ($case.name -eq 'encoder_linked_replay' -and -not (Test-Path -LiteralPath 'validation_manual_20261226/events.csv')) { Write-Output 'encoder_linked_replay: NOT RUN (local measured events absent)'; continue }
+  if ($case.name -eq 'recorded_link' -and (-not (Test-Path -LiteralPath 'validation_link_20261226/verify.py') -or -not (Test-Path -LiteralPath 'validation_link_20261226/evidence.zip'))) { Write-Output 'recorded_link: NOT RUN (private measured evidence absent)'; continue }
   $exe=Join-Path $out ($case.name+'.exe')
   & $Gcc @(@('-std=c11','-O2','-Wall','-Wextra','-Werror','-ICore/Inc')+$case.sources+@('-lm','-o',$exe))
   if($LASTEXITCODE -ne 0){throw "Compile failed: $($case.name)"}
-  & $exe
+  if ($case.name -eq 'recorded_link') { & $Python -I -B tests_offline/replay_linked.py --with-c } else { & $exe }
   if($LASTEXITCODE -ne 0){throw "Test failed: $($case.name)"}
  }
  & $Python -B ops/verify.py
  if($LASTEXITCODE -ne 0){throw 'OPS stream regression failed'}
- foreach($test in @('test_wheel_sync.py','test_linked_main.py','test_encoder_manual.py','test_ops_heading.py','test_ops_track.py','test_arm_coordinates.py','test_compact_ack.py','test_extension_prepare.py','test_parallel_client.py','test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
+ foreach($test in @('test_wheel_sync.py','test_linked_main.py','test_linked_interleavings.py','test_encoder_manual.py','test_ops_heading.py','test_ops_track.py','test_arm_coordinates.py','test_compact_ack.py','test_extension_prepare.py','test_parallel_client.py','test_mechanism_client.py','test_keyboard_drive.py','test_sensor_view.py','test_sensor_log.py','test_remote_ui.py')){
   if (($test -eq 'test_ops_track.py' -or $test -eq 'test_remote_ui.py') -and -not (Test-Path -LiteralPath 'validation_track_20261224/实测短行程.csv')) { Write-Output "$test : NOT RUN (local historical track data absent)"; continue }
   & $Python -B (Join-Path 'tests_offline' $test)
   if($LASTEXITCODE -ne 0){throw "Python test failed: $test"}
