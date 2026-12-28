@@ -123,7 +123,7 @@ def fit_speeds(exe, session, recorded, stopped):
     }
 
 
-def wheel_commands(events, rows, seconds, uneven=False, inertia=False):
+def wheel_commands(events, rows, seconds, uneven=False, inertia=False, *, timed=False):
     """Cross-check each complete key interval against every wheel request.
 
     The first 600 ms are warmup. Offset metrics are relative to the nominal
@@ -133,6 +133,14 @@ def wheel_commands(events, rows, seconds, uneven=False, inertia=False):
     """
     periods, hold = (3200, 2200) if uneven else (1650, 1430)
     count = 72 if inertia else math.ceil(seconds * 1000 / periods)
+    step = rows[1].ms - rows[0].ms
+    require(step > 0 and all(r.ms == i * step for i, r in enumerate(rows)), "wheel time grid")
+    partial = []
+    if timed and inertia:
+        # The Tk bench never starts a partial 1430 ms inertia leg.
+        loops, tail = divmod(round(seconds * 1000), 68400)
+        starts_in_loop = [1650 * i for i in range(18)] + [29700 + 2150 * i for i in range(18)]
+        count = loops * 36 + sum(t + hold <= tail for t in starts_in_loop)
     groups = {}
     signs = ("++--", "--++", "+--+", "-++-", "++++", "----")
     starts = []
@@ -181,8 +189,14 @@ def wheel_commands(events, rows, seconds, uneven=False, inertia=False):
             stops.append(stop - release)
             limit = 20 + 10 * ((launch // 6) % 3)
             upper.append(peak - limit)
-            lower.append(limit - peak)
-            first = rows[(start + 9) // 10 : (stop + 9) // 10]
+            # A timed trace may finish while still ramping. Check direction,
+            # stop, continuity and speed ceiling for these windows too.
+            if timed and release < planned + hold:
+                require(launch == count - 1, (launch, "premature truncation"))
+                partial.append([mid, stop - start, peak])
+            else:
+                lower.append(limit - peak)
+            first = rows[(start + step - 1) // step : (stop + step - 1) // step]
             response = [getattr(p, f"w{mid}") * sign for p in first]
             if min(response) < 0:
                 residual.append((mid, launch, min(response)))
@@ -236,6 +250,7 @@ def wheel_commands(events, rows, seconds, uneven=False, inertia=False):
     if inertia:
         require(not groups["720"]["coasting"] and groups["220"]["coasting"], groups)
     return {
+        **({"partial_last_intervals_id_ms_peak": partial} if timed else {}),
         "by_nominal_rest_ms": groups,
         "windows": count,
         "wheel_intervals": count * 4,

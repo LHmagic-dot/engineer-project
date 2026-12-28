@@ -4,10 +4,37 @@ No velocity/direction intent is queued here. When all checks pass, fresh
 operator input is still required. This transaction never issues a fault reset.
 """
 
+import math
+import re
+import struct
 import time
 
 import heading_assist
 import ops_guard
+from extension_prepare import fields
+
+
+def bus_voltage(raw):
+    """Decode the 0x3C register as float32 without rounding at the boundary."""
+    if not isinstance(raw, str) or not re.fullmatch("[0-9A-F]{8}", raw):
+        return None
+    value = struct.unpack(">f", bytes.fromhex(raw))[0]
+    return value if math.isfinite(value) and 0 < value < 1000 else None
+
+
+def supply_problem(volts, uv=None):
+    # Same independent floor and ceiling as read_value() in the DM guard.
+    # The authoritative UV + 1 check still runs inside the full MCU precheck.
+    if volts is None:
+        return "回转供电读数无效"
+    minimum = max(20.0, uv + 1.0) if uv is not None else 20.0
+    if volts < minimum:
+        digits = 6 if round(volts, 3) == round(minimum, 3) else 3
+        return f"回转供电 {volts:.{digits}f} V 低于启动下限 {minimum:.3f} V"
+    if volts > 28.0:
+        digits = 6 if round(volts, 3) == 28.0 else 3
+        return f"回转供电 {volts:.{digits}f} V 高于启动上限 28.000 V"
+    return ""
 
 
 class ReversalHint:
@@ -55,6 +82,7 @@ class ReversalHint:
 class LinkedUnlock:
     def __init__(self, app):
         self.app = app
+        self.supply_notice = ""
         self.phase = ""
         self.message = ""
         self.bound = None
@@ -89,6 +117,7 @@ class LinkedUnlock:
         now = time.monotonic()
         self.bridge = app.bridge
         self.errors = getattr(self.bridge, "errors", 0)
+        self.supply_notice = ""
         self.started = self.last_tick = now
         self.bound = None
         self.phase = "inspect"
@@ -103,6 +132,57 @@ class LinkedUnlock:
             self._advance(now)
         except (OSError, ValueError, RuntimeError) as exc:
             self.cancel("准备已中断 · " + str(exc))
+
+    def _supply_stop(self, reason):
+        self.supply_notice = reason
+        self.cancel(reason)
+
+    def _check_supply(self, panel, status, now):
+        """Poll the single in-flight precheck without blocking either GUI timer."""
+        if not status.get("vp") or now - self.started >= .85:
+            self._supply_stop("回转供电未确认，请检查通信后重试")
+            return False
+        if self.phase == "power_idle":
+            # A read holds the CAN2 diagnostic slot for 150 ms. Require a
+            # fresh unbusy U response after the result, never a timed unlock.
+            if panel.client.status_at <= self.changed or status["busy"]:
+                return False
+            self.phase = "inspect"
+            return True
+        entry = getattr(self.bridge, "mechanism_readback", None)
+        if not entry or not self.changed < entry[0] <= now:
+            return False
+        reply = fields(entry[1], "UNR")
+        if not reply or reply.get("ok") != "1":
+            self._supply_stop("回转供电查询被拒绝，请确认车辆停稳")
+            return False
+        if (reply.get("reg") != "60"
+                or not re.fullmatch("[0-9]{1,10}", reply.get("at", ""))
+                or int(reply["at"]) > 0xffffffff):
+            self._supply_stop("回转供电查询应答异常")
+            return False
+        at = int(reply["at"])
+        if self.phase == "power_request":
+            if reply.get("valid") != "0" or reply.get("raw") != "00000000":
+                self._supply_stop("回转供电查询应答异常")
+            elif now - self.changed >= .115:
+                self.request_at = at
+                self._phase("power_result", now, "读取回转供电")
+                panel.write("UNR?\r")
+            return False
+        # The CAN2 adapter admits replies only within [0, 100) ms.
+        # Serial arrival alone cannot distinguish an older cached sample.
+        if (reply.get("valid") != "1" or ((at - self.request_at) & 0xffffffff) >= 100):
+            self._supply_stop("回转供电回包无效，请检查 CAN2")
+            return False
+        voltage = bus_voltage(reply.get("raw"))
+        reason = supply_problem(voltage)
+        if reason:
+            self._supply_stop(reason)
+            return False
+        self._phase("power_idle", now, f"回转供电 {voltage:.3f} V，等待静止确认")
+        panel.write("U?\r")
+        return False
 
     def _advance(self, now):
         app = self.app
@@ -157,6 +237,11 @@ class LinkedUnlock:
         issue = issue or ops_guard.wheel_issue(app.ctrl.motors, at_rest=True)
         if issue:
             return self.cancel(issue)
+        checked = False
+        if self.phase.startswith("power_"):
+            checked = self._check_supply(panel, s, now)
+            if not checked:
+                return
         if self.phase == "inspect":
             if s["busy"] or panel.preparation.active or panel._lift_pending(now):
                 return self.cancel("机构正忙，请等待停稳后再按 Enter")
@@ -165,6 +250,13 @@ class LinkedUnlock:
             off = [
                 i for i, motor in app.ctrl.motors.items() if motor.enabled is not True
             ]
+            # Check before a new enable, including a chassis re-enable with
+            # already prepared axes. An all-ready vehicle retains warm Enter.
+            # Older firmware keeps its independent on-board interlock.
+            if not checked and s.get("vp") and (off or s["ready"] & 7 != 7):
+                self._phase("power_request", now, "使能前核对回转供电")
+                panel.write("UNR3C\r")
+                return
             if off:
                 self._phase("wheels", now, "等待四轮使能确认")
                 for i in off:

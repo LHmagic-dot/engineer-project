@@ -116,6 +116,9 @@ void MP_SetJogLease(bool allow,uint32_t now);
 bool MP_JogHolding(void);
 uint8_t MP_StoppedMask(uint32_t now);
 bool MP_Busy(void);
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+bool MP_ColdReadClosing(void);
+#endif
 bool MP_Fault(void);
 bool MP_Reset(void);
 bool MP_CanKeepPreparation(uint32_t now,uint32_t since);

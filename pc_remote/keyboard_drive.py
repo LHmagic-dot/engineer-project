@@ -50,6 +50,24 @@ SPEED_LABELS = {"linked": "联动", "fine": "精细", "original": "原挡"}
 TYPING_CLASSES = ('TEntry', 'Entry', 'TSpinbox', 'Spinbox', 'TCombobox', 'Text')
 FONT = 'Microsoft YaHei UI'
 
+# Match the existing 10/20 ms Tk control periods without changing any lease.
+# Do not request global resolution on pre-2004 Windows 10.
+EN1_TIMER_MS = 2
+
+
+def _en1_timer_api():
+    if sys.platform != 'win32' or sys.getwindowsversion().build < 19041:
+        return None
+    try:
+        api = ctypes.WinDLL("winmm.dll", winmode=0x800)  # System32 only
+        for func in (api.timeBeginPeriod, api.timeEndPeriod):
+            func.argtypes = (ctypes.c_uint,)
+            func.restype = ctypes.c_uint
+        return api
+    except (AttributeError, OSError, TypeError):
+        return None
+
+
 def typing_focus(root):
     """焦点在输入框里时，字母和数字是在打字，不能当驾驶按键。"""
     try:
@@ -125,6 +143,9 @@ class App:
         self._strafe_start = None
         self._last_motion = -float('inf')
         self.tick_ms = TICK_MS
+        self._timer_api = _en1_timer_api()
+        self._timer_on = False
+        root.bind('<Destroy>', self._release_timer, add='+')
         self._next_render = 0.0
         self.bridge = None
         self.ctrl = None
@@ -441,6 +462,14 @@ class App:
                 self._reported_recorder = self.recorder
                 turns = '/'.join(map(str, diag['direction_changes']))
                 notes = ['记录有缺失'] if state['dropped'] or diag['overflows'] else []
+                reads = diag.get('wheel_rechecks')
+                if reads:
+                    notes.append(f"轮反馈补读 {reads['cycles']} 轮，位置 {reads['position_batches']} 组，"
+                                 f"状态 {reads['status_reads']} 条")
+                checks = diag.get('receipt_checks')
+                if checks:
+                    notes.append(f"三轴补查 {checks['query']} 次，短回包确认 {checks['compact']} 次，"
+                                 f"状态确认 {checks['status']} 次，指令超时 {checks['timeout']} 次")
                 if diag['first_alert']:
                     notes.append('首次提示 ' + diag['first_alert'])
                 if diag['first_fault'] and diag['first_fault'] != diag['first_alert']:
@@ -632,8 +661,30 @@ class App:
             self.log('底盘保持锁定 · ' + issue)
         return not issue
 
+    def _release_timer(self, event):
+        if event.widget is self.root:
+            self._control_timer(False)
+
+    def _control_timer(self, enabled):
+        if not self._timer_api or self._timer_on == enabled:
+            return
+        try:
+            change = self._timer_api.timeBeginPeriod if enabled else self._timer_api.timeEndPeriod
+            if change(EN1_TIMER_MS) == 0:
+                self._timer_on = enabled
+        except OSError:
+            # Timing is best effort. Never block a stop or extend a lease.
+            pass
+
     def _set_armed(self, on):
         self.armed = on
+        # Keep prior EN1 builds on their original cadence. A shorter polling
+        # period alone can align repeated releases with a delayed UV reply.
+        recent = bool(on and ops_guard.manual(self.bridge)
+                      and (self.mechanisms.client.status or {}).get('sr'))
+        self._control_timer(recent)
+        if self.ctrl is not None:
+            self.ctrl.feedback_session = object() if recent else None
         self.reverse_hint = ReversalHint()
         if not on:
             self.binding.end()
@@ -685,6 +736,7 @@ class App:
         # after an original-speed session. Never rewrite the user's settings.
         manual = ops_guard.manual(self.bridge)
         self._next_render = 0.0
+        self.unlock.supply_notice = ""
         self.speed_profile = "linked" if manual else "original"
         self.gear = 2 if manual else 1
         self.var_profile.set(self.speed_profile if manual else "")
@@ -1098,7 +1150,9 @@ class App:
             return (f'单轮测试：{drive.WHEEL_NAME[self.test_wheel[0]]}', '#ffb300')
         if not self.armed:
             if self.mechanisms.fault_locked():
-                return ('故障锁定 · 停稳后点“复位故障锁”', '#ff8a80')
+                if '回转供电' in self.mechanisms.fault_text:
+                    return ('故障锁定 · 请先断电检查供电', '#ff8a80')
+                return ('故障锁定 · 排除原因并停稳后点“复位故障锁”', '#ff8a80')
             if self.unlock.pending:
                 return ('整车准备中 · Enter 取消', '#ffd54f')
             issue, _ = ops_guard.startup(self.bridge, allow_disabled=ops_guard.manual(self.bridge))
@@ -1106,6 +1160,8 @@ class App:
             if issue:
                 return ('已锁定 · ' + issue, '#ffb85e')
             if ops_guard.manual(self.bridge):
+                if self.unlock.supply_notice:
+                    return ('供电预检未通过 · 整车保持锁定', '#ffb85e')
                 return ('已锁定 · Enter 一起解锁四轮与三轴', '#64e0c9')
             return ('OPS 就绪 · 按 Enter 解锁', '#64e0c9')
         if not self.keys.focused():
@@ -1142,8 +1198,9 @@ class App:
             c.create_text(cx, 48, text=self.mechanisms.fault_text or '正在读取首发故障',
                           fill='#ffccbc', font=(FONT, 10), width=440)
         elif ops_guard.manual(self.bridge):
-            detail = self.unlock.message if self.unlock.pending else self.mechanisms.main_status()
-            c.create_text(cx, 48, text=detail, fill='#c5e7fa', font=(FONT, 10), width=440)
+            notice = self.unlock.supply_notice if not self.armed else ""
+            detail = self.unlock.message if self.unlock.pending else notice or self.mechanisms.main_status()
+            c.create_text(cx, 48, text=detail, fill='#ffccbc' if notice else '#c5e7fa', font=(FONT, 10), width=440)
         c.create_text(cx, cy - bh / 2 - 14, text='▲ 车头', fill='#bdbdbd', font=(FONT, 10))
         c.create_rectangle(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2, outline='#90a4ae', width=2, fill='#263238')
         for w, (sx, sy) in {'LF': (-1, -1), 'RF': (1, -1), 'LR': (-1, 1), 'RR': (1, 1)}.items():

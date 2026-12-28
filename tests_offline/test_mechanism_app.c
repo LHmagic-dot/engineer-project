@@ -20,7 +20,8 @@ uint8_t MP_ReadyMask(uint32_t t){(void)t;return ready;}
 void MP_Limits(uint8_t *n,uint8_t *p){*n=negative;*p=positive;}
 bool MP_Output(void *p,unsigned a,int16_t e){(void)p;(void)a;output_effort=e;output_calls++;return true;}
 MP_ChassisIssue MP_LastChassisIssue(void){return (MP_ChassisIssue){0};}
-bool MP_ChassisLinked(uint32_t t){(void)t;return false;}
+static bool linked_can;
+bool MP_ChassisLinked(uint32_t t){(void)t;return linked_can;}
 bool MP_ChassisStill(uint32_t t){(void)t;return still;}
 bool MP_ChassisStoppedSince(uint32_t t,uint32_t since){return still&&(uint32_t)(t-since)>=100u;}
 bool MP_VerifyYawStopped(uint32_t now){(void)now;return false;}
@@ -44,7 +45,9 @@ bool MP_GetPid(unsigned *axis,uint32_t v[4],uint32_t *at){*axis=0;memset(v,0,16)
 void MP_SetParallelMonitor(bool enabled){(void)enabled;}
 void MP_SetJogLease(bool allow,uint32_t now){(void)allow;(void)now;}
 bool MP_JogHolding(void){return false;}
-uint8_t MP_StoppedMask(uint32_t now){(void)now;return 7;}
+static uint8_t stopped_mask=7;
+uint8_t MP_StoppedMask(uint32_t now){(void)now;return stopped_mask;}
+bool MP_ColdReadClosing(void){return false;}
 bool MP_Busy(void){return busy;} bool MP_Fault(void){return faulted;}
 static unsigned hard_resets;
 static bool parked;

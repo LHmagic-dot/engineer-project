@@ -17,6 +17,9 @@ float PV_FilterStep(PV_Filter *,float,float,float);
 void PV_Init(PV_State *,MR_Output,void *);
 bool PV_Arm(PV_State *,uint32_t,uint8_t);
 bool PV_Command(PV_State *,uint16_t,const int16_t [3],uint32_t);
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+bool PV_ReleaseAxes(PV_State *,uint16_t,uint8_t,uint32_t);
+#endif
 void PV_Poll(PV_State *,uint32_t,uint8_t,uint8_t);
 void PV_Stop(PV_State *,uint32_t);
 bool PV_Reset(PV_State *);

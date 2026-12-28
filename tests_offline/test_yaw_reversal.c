@@ -100,6 +100,39 @@ static void varying_period(unsigned stride,int sign){
  }
  CHECK(stride!=31u&&!m.linked_reversal);
 }
+/* Integrate the speed actually held on the CAN wire between packets, not
+ * a sum of the continuous reference at sample times. The nominal 10 ms
+ * period must follow that reference to 0.09 mrad after the ramp. */
+static void held_frames(int sign,unsigned offset,unsigned mode){
+ DM_Controller m;Motor b;
+ uint32_t t=arrive(&m,&b,-.065f*sign);
+ pump(&m,&b,t);DM_RenewJogHold(&m,t);DM_Poll(&m,t);
+ CHECK(m.servo_at==t&&m.state==DM_HOLDING&&fabsf(m.servo_velocity)<1e-7f);
+ uint32_t base=t,start=t+offset,previous=t;
+ float old=0,old_dt=.010f,prior_accel=0,integral=0;
+ CHECK(DM_ManualJog(&m,.065f*sign,start)&&m.linked_reversal);
+ const float origin=m.target_position;
+ for(unsigned i=0;(uint32_t)(t-base)<280u;i++){
+  unsigned gap=mode==0?10:mode==1?10+(i*17+offset*5)%21:mode;
+  t+=gap;
+  pump(&m,&b,t);CHECK(DM_ManualJog(&m,.065f*sign,t));DM_Poll(&m,t);
+  CHECK(m.servo_at==t&&m.fault==DM_OK&&m.state==DM_RUNNING);
+  float dt=(float)(t-previous)*.001f;
+  float speed=m.servo_velocity;
+  float accel=(speed-old)/dt,jerk=2.f*(accel-prior_accel)/(dt+old_dt);
+  CHECK(sign*speed>=sign*old&&fabsf(speed)<=.065001f);
+  CHECK(fabsf(accel)<=.6991f&&fabsf(jerk)<=11.86f);
+  integral+=dt*old;
+  if(t-start>=160u){
+   float goal=.000065f*sign*(float)(t-start-76u);
+   CHECK(fabsf(speed-sign*.065f)<1e-6f&&fabsf(m.target_position-origin-goal)<2e-6f);
+   CHECK((goal-integral)*sign>=-2.e-6f);
+   if(!mode)CHECK(fabsf(integral-goal)<=.00009f);
+  }
+  previous=t;old=speed;prior_accel=accel;old_dt=dt;
+ }
+}
+
 static void reject_lost_proof(void){
  DM_Controller base,m;Motor b;
  uint32_t t=arrive(&base,&b,.065f);
@@ -237,6 +270,11 @@ int main(void){
  reject_lost_proof();
  for(int s=-1;s<=1;s+=2){
   for(unsigned j=0;j<=DM_MAX_GAP_MS+1u;j++)varying_period(j,s);
+  for(unsigned offset=0;offset<10;offset++){
+   held_frames(s,offset,0);
+   held_frames(s,offset,1);
+   for(unsigned period=11;period<=30;period++)held_frames(s,offset,period);
+  }
   ramp(.065f*s,-.065f*s,0,true);
   ramp(.065f*s,-.065f*s,50,true);
   ramp(.065f*s,.065f*s,0,false);

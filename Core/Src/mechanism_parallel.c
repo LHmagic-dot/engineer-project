@@ -32,10 +32,22 @@ bool PV_Arm(PV_State *s,uint32_t now,uint8_t ready){
  if(!s->output||s->armed||s->fault||s->pending_stop||(ready&7)!=7)return false;
  s->armed=true;s->have_sequence=false;s->last_command=s->last_poll=now;s->last_dispatch=now-13u;s->blocked=false;return true;
 }
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+/* Both paths use the identical release edge and stepper ramp. Only a
+ * strictly newer, complete UV can grant time, direction or speed. */
+static bool update_vector(PV_State *s,uint16_t seq,const int16_t value[3],uint32_t now,bool release_only){
+#else
 bool PV_Command(PV_State *s,uint16_t seq,const int16_t value[3],uint32_t now){
+#endif
  if(!s->armed||s->fault)return false;
  if((uint32_t)(now-s->last_command)>=150u){fault(s,PV_COMMAND_TIMEOUT,255,now);return false;}
  uint16_t delta=(uint16_t)(seq-s->sequence);
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+ if(release_only){
+  if(!s->linked_jog||!s->have_sequence||delta)return false;
+  for(unsigned a=0;a<3;a++)if(value[a]&&value[a]!=s->target[a])return false;
+ }else
+#endif
  if(s->have_sequence&&(!delta||delta>=0x8000u))return false;
  for(unsigned a=0;a<3;a++){int limit=a==MR_YAW?MR_YAW_MAX_EFFORT:250;if(value[a]<-limit||value[a]>limit)return false;}
  /* MP_Service runs before PV_Poll. Accept the stop edge now so a
@@ -54,9 +66,22 @@ bool PV_Command(PV_State *s,uint16_t seq,const int16_t value[3],uint32_t now){
    float v=s->dispatched[a];s->filter[a]=(PV_Filter){v,v,v};
   }
  }
- memcpy(s->target,value,sizeof s->target);s->sequence=seq;s->have_sequence=true;s->last_command=now;return true;
+ memcpy(s->target,value,sizeof s->target);
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+ if(release_only)return true;
+#endif
+ s->sequence=seq;s->have_sequence=true;s->last_command=now;return true;
 }
 #if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+bool PV_Command(PV_State *s,uint16_t seq,const int16_t value[3],uint32_t now){
+ return update_vector(s,seq,value,now,false);
+}
+bool PV_ReleaseAxes(PV_State *s,uint16_t seq,uint8_t mask,uint32_t now){
+ if(!mask||mask>7)return false;
+ int16_t reduced[3];
+ for(unsigned i=0;i<3;i++)reduced[i]=(mask&(1u<<i))?0:s->target[i];
+ return update_vector(s,seq,reduced,now,true);
+}
 /* A finite quintic blend from the last accepted speed. Resolve short taps
  * without accumulating a filter tail. Peak slope is 1.875*delta/duration:
  * at most 28.85 RPM/s up, 39.90 RPM/s down before 0.1 RPM quantisation.

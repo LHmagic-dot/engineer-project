@@ -82,9 +82,9 @@ class Bench:
         if result:
             raise RuntimeError(f"plant exited with status {result}")
 
-    def ask(self, cmd, drain=False):
+    def ask(self, cmd, drain=False, *, at=None):
         with self.lock:
-            current = time.monotonic()
+            current = time.monotonic() if at is None else at
             if self.start is None:
                 self.start = current
             ms = (
@@ -119,9 +119,12 @@ class Bench:
                 or "!" in answer
                 or "ok=0" in answer
             ):
-                self.failed = (cmd, r, answer)
-                raise AssertionError(self.failed)
+                self.on_rejection(cmd, r, answer)
             return r, answer
+
+    def on_rejection(self, cmd, row, answer):
+        self.failed = (cmd, row, answer)
+        raise AssertionError(self.failed)
 
     def connect(self, br):
         self.br = br
@@ -134,6 +137,8 @@ class Bench:
         if not cmd or (cmd.startswith("T") and cmd[10:12] not in ("F6", "FE")):
             return
         _, answer = self.ask(cmd)
+        if cmd.startswith("USM") and answer != "USM,ok=1":
+            raise AssertionError(("release receipt", cmd, answer))
         if cmd.startswith("UV"):
             if answer != f"UK,V,{cmd[2:10]},{cmd[10:14]}":
                 raise AssertionError((cmd, answer))
@@ -284,6 +289,7 @@ class Bench:
             fast=stop.fast,
             uv=self.uv,
             ack=self.replies,
+            priority_releases=sum(c.startswith("USM") for _, c in self.frames),
             delivered_before_drain=before_drain,
             wheel_samples_over_10rpm_after_500ms=self.checked_motion,
             unexpected_zero_or_wrong_sign=self.stalls,
@@ -319,8 +325,10 @@ def exercise(
     capture=None,
     uneven=False,
     inertia=False,
+    *,
+    bench_type=Bench,
 ):
-    bench = Bench(exe, hold, neutral, delay, stagger, uneven=uneven, inertia=inertia)
+    bench = bench_type(exe, hold, neutral, delay, stagger, uneven=uneven, inertia=inertia)
     bench.duration = seconds
     try:
         result = stress_ui.recorded_run(seconds, plant=bench)

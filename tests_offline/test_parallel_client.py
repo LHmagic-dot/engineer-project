@@ -569,6 +569,21 @@ class PanelKeyboardTest(unittest.TestCase):
         self.assertIn('0.261',self.p.fault_text)
         self.assertTrue(any('yf=6' in x for x in self.app.events))
 
+    def test_measured_precheck_fault_names_the_actual_limit(self):
+        from unittest.mock import patch
+        self.app.bridge.mechanism_status=(1,status(fault=1))
+        with patch('mechanism_panel.time.monotonic', return_value=1):
+            self.p.tick()
+        self.app.bridge.mechanism_fault=(1.01,'UF,source=APP,reason=PORT_FAULT,axis=255,at=49431')
+        self.app.bridge.mechanism_diagnostics=(1.02,'UT,pf=0,cf=0,ys=10,yf=3,yreg=60,ybus=19762,yuv=15000,yraw=1100880512')
+        with patch('mechanism_panel.time.monotonic', return_value=1.03):
+            self.p.tick()
+        self.assertIn('19.763',self.p.fault_text)
+        self.assertIn('20.000',self.p.fault_text)
+        self.assertIn('低于',self.p.fault_text)
+        self.assertIn('供电',self.p.fault_text)
+        self.assertNotIn('UR\r', self.app.bridge.writes)
+
     def test_supply_parameter_fault_shows_measured_voltage(self):
         from unittest.mock import patch
         self.app.bridge.mechanism_status=(1,status(fault=1))

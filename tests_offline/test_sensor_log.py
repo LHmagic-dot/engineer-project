@@ -134,6 +134,42 @@ class RecordingTests(unittest.TestCase):
         self.assertAlmostEqual(float(row['gz_rad_s']),1.)
         with self.assertRaises(FileExistsError):export_session(r.directory,output)
 
+    def test_early_status_queries_appear_in_both_live_and_exported_reports(self):
+        r = self.recorder()
+        r.record("control_state", dict(profile="EN1", axis_request=[650,130,130]))
+        for item in ("query","compact","query","status","query","timeout","unknown"):
+            r.record("axis_receipt", dict(event=item, token=1, seq=2, wait_ms=85))
+        r.stop()
+        self.events(r)
+        live = r.snapshot()["linked"]
+        self.assertEqual(live["receipt_checks"],
+                         {"query":3,"compact":1,"status":1,"timeout":1})
+        self.assertEqual(export_session(r.directory,self.root/"receipts")["linked"],live)
+
+    def test_wheel_recheck_tracks_missing_ids_not_the_number_of_frames_or_success(self):
+        import csv
+        r = self.recorder()
+        r.record("control_state", dict(profile="EN1", axis_request=[650,130,130]))
+        r.record("wheel_recheck", dict(position_missing=[3],status_missing=[2,3],interval_ms=101))
+        r.record("wheel_recheck", dict(position_missing=[1,4],status_missing=[],interval_ms=104))
+        r.record("wheel_recheck", dict(position_missing=[],status_missing=[1],interval_ms=108))
+        r.record("axis_receipt", dict(event="query",token=2,seq=13,wait_ms=48))
+        # Malformed payloads in an offline import are not valid read events.
+        for invalid in (None, [], [1,1], [False], [5], [[2]]):
+            r.record("wheel_recheck", dict(position_missing=invalid,status_missing=[]))
+        r.stop()
+        self.events(r)
+        live = r.snapshot()["linked"]
+        self.assertEqual(live["wheel_rechecks"],
+                         {"cycles":3,"position_batches":2,"status_reads":3,
+                          "position_by_id":[1,0,1,1],"status_by_id":[1,1,1,0]})
+        output = self.root / "checks"
+        self.assertEqual(export_session(r.directory,output)["linked"],live)
+        with (output/"commands.csv").open(encoding="utf-8",newline="") as stream:
+            kinds=[row["kind"] for row in csv.DictReader(stream)]
+        self.assertEqual(kinds.count("wheel_recheck"),9)
+        self.assertIn("axis_receipt",kinds)
+
     def test_en1_summary_retains_writer_refusals_and_fault_records(self):
         import csv
         r = self.recorder()
@@ -202,6 +238,7 @@ class RecordingTests(unittest.TestCase):
         r = self.recorder()
         r.record('control_state', {'profile':'EN1','axis_request':[0,0,0]})
         r.record('tx_blocked', {'reason':'写入前已超时'})
+        r.record('wheel_recheck', dict(position_missing=[2],status_missing=[4],interval_ms=100))
         r.record('mechanism_fault', {'summary':'回转故障'})
         r.stop()
         self.events(r)
@@ -216,6 +253,7 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertIn('写入前已超时', logs[0])
         self.assertIn('回转故障', logs[0])
+        self.assertIn('轮反馈补读 1 轮', logs[0])
 
     def test_logger_exception_cannot_break_transport(self):
         import x42s
@@ -338,6 +376,12 @@ class RecordingTests(unittest.TestCase):
         self.assertFalse(data['geometry_calibrated_by_recording'])
         self.assertIn('local_firmware_candidates_not_device_verified',data)
         self.assertIn('Core/Inc/nav_config.h',data['source_sha256'])
+        self.assertIn('Core/Src/encoder_port.c',data['source_sha256'])
+        self.assertIn('Core/Src/dm_j4310_yaw_guard.c',data['source_sha256'])
+        candidate='validation_link_20261226/priority_release/EN1_linked_release.bin'
+        if (p/candidate).is_file():
+            self.assertEqual(data['local_firmware_candidates_not_device_verified'][candidate]['bytes'],
+                             (p/candidate).stat().st_size)
 
     def test_export_tracks_timing_and_gyro_without_claiming_sample_rate(self):
         r=self.recorder()

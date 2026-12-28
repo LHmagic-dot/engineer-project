@@ -111,6 +111,8 @@ def session(
             )
             if s.startswith("UV"):
                 require(reply == f"UK,V,{s[2:10]},{s[10:14]}", (s, reply, row))
+            if s.startswith("USM"):
+                require(reply == "USM,ok=1", (s, reply, row))
         if s == "-":
             samples.append(row)
     return samples
@@ -296,6 +298,11 @@ def vectors(events, key):
     result = []
     previous = 0
     for t, message in events:
+        if message.startswith("USM"):
+            if previous and int(message[15], 16) & (1 << "jkl".index(key)):
+                result[-1][2] = t
+                previous = 0
+            continue
         if not message.startswith("UV"):
             continue
         value = int(message[pos : pos + 5], 16)
@@ -911,11 +918,20 @@ def inspect_mixed(rows, events):
     """
     targets = [0, 0, 0]
     prior = [0, 0, 0]
-    vectors0 = iter(
-        (ts, [int(s[i : i + 5], 16) for i in (14, 19, 24)])
-        for ts, s in events
-        if s.startswith("UV")
-    )
+    def requests():
+        values = [0, 0, 0]
+        for ts, s in events:
+            if s.startswith("UV"):
+                values = [int(s[i:i + 5], 16) for i in (14, 19, 24)]
+            elif s.startswith("USM"):
+                mask = int(s[15], 16)
+                values = [0 if mask & (1 << i) else v for i, v in enumerate(values)]
+            elif s in ("US", "UX"):
+                values = [0, 0, 0]
+            else:
+                continue
+            yield ts, values
+    vectors0 = requests()
     edge = next(vectors0, None)
     starts = [0, 0, 0]
     expired = []

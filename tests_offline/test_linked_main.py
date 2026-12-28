@@ -60,6 +60,159 @@ def linked(ready="07", enabled=True):
             yield app, axes, br, ctrl, clock, held, writes, update
 
 
+class SupplyGateTest(unittest.TestCase):
+    def begin(self, ctx, requested=450):
+        app, panel, br, ctrl, clock, held, writes, update = ctx
+        update(on=False, vp=1)
+        app.toggle_arm()
+        self.assertTrue(app.unlock.pending)
+        self.assertIn("UNR3C\r", writes)
+        self.assertFalse(any(f[0]==0xF3 for _, f in br.frames))
+        self.assertFalse(app.armed)
+        br.mechanism_readback=(clock()+.008,f"UNR,ok=1,valid=0,reg=60,raw=00000000,at={requested}")
+        update(.03,on=False,vp=1,busy=1)
+        update(.10,on=False,vp=1,busy=1)
+        self.assertIn("UNR?\r", writes)
+
+    def test_voltage_result_must_match_mcu_request_window_including_wrap(self):
+        for start,at,allow in ((450,449,False),(450,550,False),(450,450,True),
+                               (0xfffffff8,8,True),(0xfffffff8,100,False)):
+            with self.subTest(start=start,at=at),linked("01",False) as ctx:
+                app,panel,br,ctrl,clock,held,writes,update=ctx
+                self.begin(ctx,start)
+                br.mechanism_readback=(clock()+.008,f"UNR,ok=1,valid=1,reg=60,raw=41C00000,at={at}")
+                for _ in range(3):update(.05,on=False,vp=1)
+                self.assertEqual(any(f[0]==0xF3 for _,f in br.frames),allow)
+                self.assertFalse(app.armed)
+
+    def test_driver_reenable_checks_supply_even_if_all_axes_are_ready(self):
+        with linked("07",False) as ctx:
+            app,panel,br,ctrl,clock,held,writes,update=ctx
+            self.begin(ctx)
+            br.mechanism_readback=(clock()+.008,"UNR,ok=1,valid=1,reg=60,raw=419E1A80,at=451")
+            update(.04,on=False,vp=1)
+            self.assertFalse(app.armed or app.unlock.pending)
+            self.assertFalse(any(f[0]==0xF3 for _,f in br.frames))
+        with linked() as (app,panel,br,ctrl,clock,held,writes,update):
+            update(vp=1)
+            app.toggle_arm()
+            self.assertTrue(app.armed)
+            self.assertFalse(any(c.startswith("UNR") for c in writes))
+
+    def test_float_boundaries_are_reported_without_hiding_a_trip(self):
+        from linked_unlock import bus_voltage, supply_problem
+        self.assertEqual(supply_problem(bus_voltage("41A00000")),"")
+        self.assertEqual(supply_problem(bus_voltage("41E00000")),"")
+        self.assertNotIn("20.000 V 低于",supply_problem(bus_voltage("419FFFFF")))
+        self.assertNotIn("28.000 V 高于",supply_problem(bus_voltage("41E00001")))
+        self.assertIn("21.000",supply_problem(20.8,20.0))
+        for raw in ("7F800000","FFC00000","BF800000","00000000","41E0000X",None):
+            self.assertIsNone(bus_voltage(raw))
+
+    def test_cold_voltage_rejection_precedes_all_enables(self):
+        for raw, valid, reg in (("XXXXXXXX",1,60),("7FC00000",1,60),
+                                ("41F00000",1,60),("41C00000",0,60),
+                                ("41C00000",1,10),("419E1A80",1,60)):
+            with self.subTest(raw=raw,valid=valid,reg=reg), linked("01",False) as ctx:
+                app, panel, br, ctrl, clock, held, writes, update = ctx
+                self.begin(ctx)
+                br.mechanism_readback=(clock()+.008,f"UNR,ok=1,valid={valid},reg={reg},raw={raw},at=465")
+                for _ in range(6):
+                    update(.05,on=False,vp=1)
+                self.assertFalse(app.armed or app.unlock.pending)
+                self.assertFalse(any(f[0]==0xF3 for _,f in br.frames))
+                self.assertFalse(any(x.startswith(("UE","UQ0","UR","UB","UV")) for x in writes))
+                if raw=="419E1A80":
+                    self.assertIn("19.763",app.unlock.message)
+                    self.assertIn("20.000",app.unlock.message)
+                    self.assertIn("供电",app._banner()[0])
+                update(.08,on=False,vp=1)
+                self.assertFalse(app.unlock.pending or app.armed)
+
+    def test_cold_voltage_waits_for_fresh_idle_before_enable(self):
+        with linked("01",False) as ctx:
+            app, panel, br, ctrl, clock, held, writes, update = ctx
+            self.begin(ctx)
+            br.mechanism_readback=(clock()+.008,"UNR,ok=1,valid=1,reg=60,raw=41C00000,at=465")
+            update(.03,on=False,vp=1,busy=1)
+            self.assertFalse(any(f[0]==0xF3 for _, f in br.frames))
+            update(.09,on=False,vp=1)
+            self.assertEqual(sum(f[0]==0xF3 for _, f in br.frames),4)
+            update(.05,on=True,vp=1)
+            self.assertIn("UE1\rU?\r",writes)
+            self.assertFalse(app.armed)
+
+    def test_old_missing_cancelled_or_changed_power_sample_cannot_enable(self):
+        for stop in ("old","cancel","key","timeout","changed"):
+            with self.subTest(stop=stop),linked("01",False) as ctx:
+                app, panel, br, ctrl, clock, held, writes, update = ctx
+                self.begin(ctx)
+                if stop=="cancel":app.toggle_arm()
+                if stop=="key":held.add(ord("K"))
+                if stop!="timeout":
+                    br.mechanism_readback=(clock()+(-.01 if stop=="old" else .01),
+                                          "UNR,ok=1,valid=1,reg=60,raw=41C00000,at=465")
+                for _ in range(13): update(.09,on=False,vp=int(stop!="changed"))
+                self.assertFalse(app.armed or app.unlock.pending)
+                self.assertFalse(any(f[0]==0xF3 for _,f in br.frames))
+                self.assertNotIn("UR\r",writes)
+
+
+class ControlTimerTest(unittest.TestCase):
+    def test_timer_only_while_en1_armed_and_balanced_on_close(self):
+        with patch("keyboard_drive._en1_timer_api") as load_api:
+            api=load_api.return_value
+            api.timeBeginPeriod.return_value=api.timeEndPeriod.return_value=0
+            with linked() as (app, panel, br, ctrl, clock, held, writes, update):
+                api.timeBeginPeriod.assert_not_called()
+                app._set_armed(False)
+                update(sr=1)
+                app.toggle_arm()
+                self.assertTrue(app.armed)
+                app._set_armed(True)
+                api.timeBeginPeriod.assert_called_once_with(2)
+                app.emergency_stop()
+                self.assertFalse(app.armed)
+                api.timeEndPeriod.assert_called_once_with(2)
+                app._set_armed(False)
+                br.encoder_v1=False
+                app._set_armed(True)
+                app._set_armed(False)
+                api.timeBeginPeriod.assert_called_once_with(2)
+                api.timeEndPeriod.assert_called_once_with(2)
+                br.encoder_v1=True
+                app._set_armed(True)
+            self.assertEqual(api.timeBeginPeriod.call_count,2)
+            self.assertEqual(api.timeEndPeriod.call_count,2)
+
+    def test_prior_firmware_keeps_its_original_control_timing(self):
+        with patch("keyboard_drive._en1_timer_api") as load_api:
+            with linked() as (app, panel, br, ctrl, clock, held, writes, update):
+                app.toggle_arm()
+                self.assertTrue(app.armed)
+                app.toggle_arm()
+            load_api.return_value.timeBeginPeriod.assert_not_called()
+
+    def test_unavailable_timer_does_not_hold_up_stop(self):
+        with patch("keyboard_drive._en1_timer_api") as load_api:
+            api=load_api.return_value
+            api.timeBeginPeriod.return_value=97
+            with linked() as (app, panel, br, ctrl, clock, held, writes, update):
+                update(sr=1)
+                app.toggle_arm()
+                self.assertTrue(app.armed)
+                app.emergency_stop()
+                self.assertFalse(app.armed)
+            api.timeEndPeriod.assert_not_called()
+            load_api.return_value=None
+            with linked() as (app, panel, br, ctrl, clock, held, writes, update):
+                update(sr=1)
+                app.toggle_arm()
+                self.assertTrue(app.armed)
+                app.toggle_arm()
+                self.assertFalse(app.armed)
+
+
 class MainLinkedTest(unittest.TestCase):
     def test_armed_en1_keyboard_scan_keeps_existing_vector_and_lease_guards(self):
         with linked() as ctx:

@@ -1,18 +1,22 @@
 import time
 import ctypes
+from collections import deque
 import tkinter as tk
 from tkinter import ttk
 from mechanism_client import ManualClient, parse_status
-from ops_guard import INPUT_EXPIRED, linked_status_ok, manual
+from ops_guard import INPUT_EXPIRED, INPUT_MAX_AGE, linked_status_ok, manual
 from parallel_client import ParallelClient
 from extension_prepare import ExtensionPreparation
 from arm_coordinates import stopped_sample
+from linked_unlock import bus_voltage, supply_problem
 
 KEYBOARD_AXIS_EFFORTS=(3500,150,150)
 LINK_AXIS_EFFORTS=(650,130,130)
 
-def keyboard_client(write,before_start):
-    return ParallelClient(write,before_start,axis_efforts=KEYBOARD_AXIS_EFFORTS,keyboard_hold=True)
+def keyboard_client(write,before_start,on_link_timeout=None):
+    client=ParallelClient(write,before_start,axis_efforts=KEYBOARD_AXIS_EFFORTS,keyboard_hold=True)
+    client.on_link_timeout=on_link_timeout
+    return client
 
 AXES=(('底座回转','达妙 DM-J4310 / CAN2','负向','正向'),
       ('丝杆升降','张大头 35 · X · CAN2 ID5','负向','正向'),
@@ -36,7 +40,7 @@ class MechanismPanel:
         self.mouse_session=False
         self.mouse_down=lambda: bool(ctypes.windll.user32.GetAsyncKeyState(1)&0x8000)
         self.client=ManualClient(self.write)
-        self.parallel=keyboard_client(self.write,self.prepare_keyboard)
+        self.parallel=keyboard_client(self.write,self.prepare_keyboard,self._link_timeout)
         self.preparation=ExtensionPreparation(self.write)
         self.key_down=lambda vk: bool(ctypes.windll.user32.GetAsyncKeyState(vk)&0x8000)
         self.foreground=lambda w: ctypes.windll.user32.GetForegroundWindow()==ctypes.windll.user32.GetAncestor(w.winfo_id(),2)
@@ -47,6 +51,9 @@ class MechanismPanel:
         self.bridge=None
         self._lift_request=None
         self.last_query=0.0
+        self._early_queries=deque(maxlen=2)
+        self._redundant_query=False
+        self._queried_vector=None
         self.fault_requested_at=None
         self.last_fault_entry=None
         self._pending_archive=None
@@ -73,7 +80,7 @@ class MechanismPanel:
         if self.app.bridge is None or not self.app.bridge.alive or not hasattr(self.app.bridge,'_write'):
             raise OSError('串口未连接')
         bridge = self.app.bridge
-        if (manual(bridge) and text.startswith(('UBH', 'UBD', 'UV'))
+        if (manual(bridge) and text.startswith(('UBH', 'UBD', 'UV', 'USM'))
                 and hasattr(bridge, 'write_guarded')):
             def check():
                 if not self.app.armed or bridge is not self.bridge or not self.app.ctrl:
@@ -176,11 +183,21 @@ class MechanismPanel:
             return '请松开全部 J/K/L 后重新按键'
         if not self.parallel.busy() and (s['va'] or s['busy']):
             return '三轴等待退出 · 等待主控确认停稳后再按'
+        live = (s.get('sr') and s['va'] and s['vd'] and self.parallel.linked
+                and self.parallel.token == s['token'])
+        phase = {1:'预检', 2:'停机确认', 3:'使能中', 4:'使能中',
+                 6:'缓停', 7:'等停稳', 8:'停机确认'}.get(s.get('js')) if live else None
         labels = []
         for i, label in enumerate(('J 回转', 'K 升降', 'L 伸缩')):
             v = self.parallel.values[i]
             bit = 1 << i
-            if s['vm'] & bit and not s['ready'] & bit:
+            if live and not v and self.parallel.in_flight and self.parallel.release_sent & bit:
+                state = '已发松键'
+            elif i == 0 and phase:
+                state = phase
+            elif live and s.get('zw', 0) & bit:
+                state = '等停稳'
+            elif s['vm'] & bit and not s['ready'] & bit:
                 state = '等停'
             elif v and self.parallel.phase == 'arming':
                 state = '等确认'
@@ -487,6 +504,12 @@ class MechanismPanel:
         if save and getattr(self.app,'fault_archive_live',True):save(record)
 
     def flush_fault(self):
+        # The reader can receive UF/UT while the closing controller sends its
+        # last stops. Consume that cache once, never write to a closed port.
+        if (self._pending_archive and self.fault_requested_at is not None
+                and self.bridge is not None and self.bridge is self.app.bridge):
+            self._collect_fault(self.bridge)
+            self.update_fault_detail(self.bridge)
         self._save_fault(time.monotonic(),force=True)
 
     def update_fault(self,bridge,now):
@@ -512,12 +535,15 @@ class MechanismPanel:
             self.write('UF?\r')
             self.write('UT\r')
             self.app.log('机构故障锁定：已请求首发原因与电机快照。')
+        self._collect_fault(bridge)
+        if not self.fault_text and now-self.fault_query_at>=.5:
+            self.write('UF?\r');self.fault_query_at=now
+
+    def _collect_fault(self,bridge):
         record=self._pending_archive
         diag=getattr(bridge,'mechanism_diagnostics',None)
         if record and not record['diagnostics'] and diag and diag[0]>=self.fault_requested_at:
             record['diagnostics']=diag[1]
-        if not self.fault_text and now-self.fault_query_at>=.5:
-            self.write('UF?\r');self.fault_query_at=now
         entry=getattr(bridge,'mechanism_fault',None)
         if entry is None or entry is self.last_fault_entry or entry[0]<self.fault_requested_at:return
         self.last_fault_entry=entry
@@ -570,8 +596,13 @@ class MechanismPanel:
                 self.fault_text=faults.get(yf,f'回转驱动保护 {yf}')
                 if yf==3 and fields.get('yreg')=='60':
                     bus=int(fields.get('ybus','-1'));uv=int(fields.get('yuv','-1'))
-                    if bus>=0 and uv>=0:
-                        self.fault_text=f'回转供电校验未通过 · 实测 {bus/1000:.1f}V · 驱动欠压设定 {uv/1000:.1f}V'
+                    voltage=bus_voltage(f"{int(fields.get('yraw','0')):08X}")
+                    if voltage is None and bus>=0:
+                        voltage=bus/1000
+                    reason=supply_problem(voltage,uv/1000 if uv>0 else None)
+                    self.fault_text=reason or '回转供电校验未通过，请检查供电'
+                    if uv>0:
+                        self.fault_text+=f' · 驱动设置 {uv/1000:.1f} V'
                 if yf==16:
                     self.fault_text+=f" · {int(fields.get('yfv','0'))/1000:+.3f} rad/s"
                 if yf==6:
@@ -593,6 +624,88 @@ class MechanismPanel:
                 self.app.log(self.fault_text)
         except (ValueError,KeyError):self.app.log('机构驱动快照格式无效。')
 
+    def _record_receipt(self, event, at, identity):
+        token, seq, sent = identity
+        self.app._record_event('axis_receipt', {
+            'event': event, 'token': token, 'seq': seq,
+            'wait_ms': round(1000*(at-sent), 2),
+        })
+
+    def _receive_axis(self, packet, *, status=False, same_poll=False):
+        at, line = packet
+        c = self.parallel
+        pending = self._queried_vector
+        before = c.in_flight
+        c.receive(line, at, sample_before_close=same_poll)
+        if pending and (not c.in_flight or pending != (c.token, c.sequence, c.last_send)):
+            self._queried_vector = None
+            if (before and c.phase == 'active' and not c.in_flight
+                    and pending == (c.token, c.sequence, c.last_send)):
+                self._redundant_query = not status
+                self._record_receipt('status' if status else 'compact', at, pending)
+
+    def _receive_updates(self, bridge):
+        entry = getattr(bridge, 'mechanism_status', None)
+        ack = getattr(bridge, 'mechanism_ack', None)
+        status_new = entry is not None and entry is not self.last_status
+        ack_new = ack is not None and ack is not self.last_ack
+        # Both cached replies can change between two key scans. Process a
+        # timely compact receipt before a later full status in the *same*
+        # active session. Both are checked before sampling or sending motion.
+        ack_first = (status_new and ack_new and self.parallel.linked
+                     and self.parallel.phase == 'active' and ack[0] < entry[0])
+        if ack_first:
+            self._receive_axis(ack)
+        if status_new:
+            self.last_status = entry
+            self.client.receive(entry[1], entry[0])
+            same_poll = manual(bridge) and self.app.armed and not self.mouse_session
+            self._receive_axis(entry, status=True, same_poll=same_poll)
+        if ack_new:
+            self.last_ack = ack
+            self.client.receive(ack[1], ack[0])
+            if not ack_first:
+                self._receive_axis(ack)
+
+    def _link_timeout(self, token, sequence):
+        if self.app.armed and manual(self.app.bridge):
+            # Terminate the wheel and axis sessions together. A stalled
+            # keyboard still uses the ordinary input-expiry stop path.
+            at = time.monotonic()
+            pending = (token, sequence, self.parallel.last_send)
+            last = self.parallel.last_tick
+            stale = last is not None and at - last >= INPUT_MAX_AGE
+            self.app.emergency_stop(
+                f'三轴指令确认超时（序号 {sequence:04X}）', chassis_only=stale)
+            self._queried_vector = None
+            self._record_receipt('timeout', at, pending)
+
+    def _poll_status(self, now, linked_keys):
+        # A single missing UK,V can otherwise expire before the next 5 Hz
+        # poll. Advance a read only. The usual full-status parser must prove
+        # the exact token and sequence before the original 120 ms deadline.
+        # Never resend UV, treat a release as proof, or alter the lease.
+        normal = now - self.last_query >= .2
+        c = self.parallel
+        # An on-time UK,V can cross a query already on the wire. Keep
+        # one read in reserve for the next sequence in that case. No
+        # more than two early reads in any half second, one per vector.
+        history = self._early_queries
+        available = (not history or now - history[-1] >= .5
+                     or self._redundant_query and (len(history) < 2 or now - history[0] >= .5))
+        early = (not normal and available and linked_keys and c.phase == 'active'
+                 and c.linked and c.keyboard_hold and c.compact_active and c.in_flight
+                 and c.status and c.status.get('sr') and c.status.get('jh')
+                 and self.last_query < c.last_send and .045 <= now - c.last_send < .085)
+        if normal or early:
+            self.write('U?\r')
+            self.last_query = now
+            if early:
+                history.append(now)
+                self._redundant_query = False
+                self._queried_vector = (c.token, c.sequence, c.last_send)
+                self._record_receipt('query', now, self._queried_vector)
+
     def tick(self):
         started=time.monotonic()
         try:
@@ -602,24 +715,19 @@ class MechanismPanel:
                 self._lift_request=None
                 self.preparation.cancel('ID6 准备已取消：串口连接改变',send=False)
                 self.client=ManualClient(self.write)
-                self.parallel=keyboard_client(self.write,self.prepare_keyboard)
+                self.parallel=keyboard_client(self.write,self.prepare_keyboard,self._link_timeout)
                 self.apply_speed_profile()
                 self.release_required=False
                 self.held_button=None;self.bridge=bridge;self.last_status=None;self.last_ack=None
+                self._queried_vector=None
+                self._early_queries.clear()
+                self._redundant_query=False
                 self.fault_requested_at=None;self.last_fault_entry=None;self.fault_text=''
                 self.fault_source=None;self.last_fault_detail=None
                 self.mouse_intent=None;self.mouse_session=False
             now=time.monotonic()
             if bridge is not None and bridge.alive:
-                entry=getattr(bridge,'mechanism_status',None)
-                if entry is not None and entry is not self.last_status:
-                    self.last_status=entry
-                    self.client.receive(entry[1],entry[0])
-                    same_poll = manual(bridge) and self.app.armed and not self.mouse_session
-                    self.parallel.receive(entry[1],entry[0],sample_before_close=same_poll)
-                ack=getattr(bridge,'mechanism_ack',None)
-                if ack is not None and ack is not self.last_ack:
-                    self.last_ack=ack;self.client.receive(ack[1],ack[0]);self.parallel.receive(ack[1],ack[0])
+                self._receive_updates(bridge)
                 self.update_fault(bridge,now)
                 self.update_fault_detail(bridge)
                 self._save_fault(now)
@@ -638,9 +746,10 @@ class MechanismPanel:
                     return
                 self.check_keyboard(now)
                 self.client.tick(now)
-                self.parallel.tick(time.monotonic(), prompt_edges=(
-                    manual(bridge) and self.app.armed and not self.mouse_session))
-                if not preparing and now-self.last_query>=.2:self.write('U?\r');self.last_query=now
+                linked_keys = manual(bridge) and self.app.armed and not self.mouse_session
+                self.parallel.tick(time.monotonic(), prompt_edges=linked_keys)
+                if not preparing:
+                    self._poll_status(time.monotonic(), linked_keys)
                 if self.mouse_session:
                     s=self.parallel.status
                     if not self.parallel.busy():

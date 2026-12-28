@@ -341,6 +341,35 @@ class ManualUI(unittest.TestCase):
             self.assertEqual(records[0]["status"]["fault"],1)
             self.assertFalse(any("UR" in x for x in writes))
 
+    def test_disconnect_archives_diagnostics_already_received_after_last_poll(self):
+        from test_keyboard_drive import FakeClock, gui_app, make_ctrl, feed_healthy
+        from test_parallel_client import status
+        clock=FakeClock()
+        with gui_app(clock) as app:
+            br,ctrl=make_ctrl()
+            writes=[];br._write=writes.append
+            records=[];app.archive_mechanism_fault=records.append
+            app.bridge=br;app.ctrl=ctrl;app.fault_archive_live=True
+            br.encoder_v1=True;br.ops_v2=False;br.encoder_link=EncoderLink()
+            br.encoder_link.accept(en(br.encoder_link,10))
+            feed_healthy(ctrl)
+            br.mechanism_status=(clock(),status(fault=1))
+            app.mechanisms.tick()
+            clock.advance(.013)
+            br.mechanism_fault=(clock(),"UF,source=APP,reason=PORT_FAULT,axis=255,at=49431")
+            clock.advance(.039)
+            br.mechanism_diagnostics=(clock(),"UT,pf=0,cf=0,ys=10,yf=3,yreg=60,yraw=1100880512,ybus=19762,yuv=15000")
+            clock.advance(.6)
+            n=len(writes)
+            app.disconnect()
+            app.mechanisms.tick()
+            self.assertEqual(len(records),1)
+            self.assertEqual(records[0]["cause"],br.mechanism_fault[1])
+            self.assertEqual(records[0]["diagnostics"],br.mechanism_diagnostics[1])
+            self.assertIn("19.763",records[0]["summary"])
+            self.assertIn("20.000",records[0]["summary"])
+            self.assertFalse(any(c.startswith(("UF?","UT","UR","UB","UV")) for c in writes[n:]))
+
     def test_actual_archive_sink_writes_json_without_a_bridge(self):
         import tempfile,json
         from pathlib import Path

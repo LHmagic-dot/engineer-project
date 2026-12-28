@@ -513,9 +513,21 @@ bool MP_VerifyYawStopped(uint32_t now){
 }
 bool MP_QueryYawReadback(uint8_t reg,uint32_t now){
  bool allowed=reg==4||reg==5||reg==6||reg==0x0a||reg==0x19||reg==0x1a||reg==0x1b||reg==0x1c||reg==0x1f||reg==0x20||reg==0x3c;
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+ if(!allowed||MP_Busy()||MP_Fault()||step_moving||servo_started||!MP_ChassisStill(now))return false;
+ bool stopped=yaw.state==DM_DONE&&yaw.have_feedback&&!yaw.feedback.status&&
+    fabsf(yaw.feedback.velocity)<.01f&&(uint32_t)(now-yaw.last_rx)<300u;
+ /* Before the first UQ0 there is only a mode probe, not a position proof.
+  * Permit ONE read-only register here. This is not a preparation, does not
+  * advance the DM machine and cannot count as a valid stopped sample. */
+ bool cold_voltage=reg==0x3c&&yaw.state==DM_IDLE&&!yaw.armed&&!yaw.have_feedback&&
+    !parallel_monitor&&yaw_probe_seen&&(uint32_t)(now-yaw_probe_at)<500u;
+ if(!stopped&&!cold_voltage)return false;
+#else
  if(!allowed||MP_Busy()||MP_Fault()||step_moving||servo_started||!MP_ChassisStill(now)||
     yaw.state!=DM_DONE||!yaw.have_feedback||yaw.feedback.status||fabsf(yaw.feedback.velocity)>=.01f||
     (uint32_t)(now-yaw.last_rx)>=300u)return false;
+#endif
  DM_Frame query={.id=0x7ff,.len=4,.data={RC_YAW_CAN_ID,0,0x33,reg}};
  if(!yaw_send(0,&query))return false;
  yaw_read_reg=reg;yaw_read_requested=now;yaw_read_waiting=yaw_read_cooling=true;yaw_read_valid=false;return true;
@@ -784,7 +796,19 @@ uint8_t MP_StoppedMask(uint32_t now){
   (step_seen&(1u<<i))&&(uint32_t)(now-step_at[i])<300u)result|=(uint8_t)(1u<<(i+1));
  return result;
 }
-bool MP_Busy(void){return yaw_read_waiting||yaw_read_cooling||mode_waiting||mode_unverified||calibration_active||pid_unverified||pid_waiting||pid_write_waiting||DM_Active(&yaw)||step_stopping!=0||step_enabling!=0||servo_stopping!=0;}
+#define CONTROL_BUSY() (mode_waiting||mode_unverified||calibration_active||pid_unverified||pid_waiting|| \
+                        pid_write_waiting||DM_Active(&yaw)||step_stopping!=0||step_enabling!=0||servo_stopping!=0)
+bool MP_Busy(void){return yaw_read_waiting||yaw_read_cooling||CONTROL_BUSY();}
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+bool MP_ColdReadClosing(void){
+ /* SLCAN C calls MP_StopAll before closing CAN1. A cancelled, cold VBUS
+  * probe still occupies the reply slot, but owns no actuators. */
+ return yaw_read_cooling&&!yaw_read_waiting&&!yaw_read_valid&&yaw_read_reg==0x3c&&
+        yaw.state==DM_IDLE&&!yaw.armed&&!yaw.have_feedback&&!parallel_monitor&&
+        !step_moving&&!servo_started&&!CONTROL_BUSY()&&!MP_Fault()&&!CanBridge_IsOpen();
+}
+#endif
+#undef CONTROL_BUSY
 bool MP_Fault(void){return port_fault||can2_fault||yaw.state==DM_FAULT;}
 static bool yaw_trace_readable(void){
  return !MP_Busy()&&!step_moving&&!servo_started;
@@ -850,6 +874,10 @@ bool MP_Reset(void){
  return true;
 }
 void MP_StopAll(void){
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+ /* Invalidate the reply, but retain the full 150 ms quarantine. */
+ if(yaw.state==DM_IDLE&&yaw_read_reg==0x3c)yaw_read_waiting=yaw_read_valid=false;
+#endif
  if(calibration_active&&!calibration_aborting){
   calibration_aborting=true;calibration_state=4;port_fault=true;
   (void)MP_Output(0,MR_EXTEND,0);

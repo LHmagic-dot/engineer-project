@@ -40,7 +40,8 @@ def session_metadata(project, port, drive_config, sensor_supported):
                 'pc_remote/keyboard_drive.py','pc_remote/sensor_log.py',
                 'pc_remote/mechanism_client.py','pc_remote/mechanism_panel.py',
                 'pc_remote/parallel_client.py','pc_remote/linked_unlock.py',
-                'pc_remote/ops_guard.py','pc_remote/encoder_link.py',
+                'pc_remote/ops_guard.py','pc_remote/encoder_link.py','pc_remote/wheel_sync.py',
+                'Core/Src/encoder_port.c','Core/Src/dm_j4310_yaw_guard.c',
                 'Core/Src/mechanism_parallel.c','Core/Src/mechanism_port.c',
                 'Core/Inc/board_CAN2_1M_X35_ID5_X28_ID6_DM4310_MANUAL_JOG.h',
                 'Core/Inc/nav_config.h','Core/Src/nav_io.c'):
@@ -48,7 +49,9 @@ def session_metadata(project, port, drive_config, sensor_supported):
         if path.is_file():
             hashes[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
     firmware = {}
-    for rel in ('cmake-build-debug/SmartHandling_RC.bin',):
+    for rel in ('cmake-build-debug/SmartHandling_RC.bin',
+                'validation_link_20261226/yaw_reversal/EN1_speed_remote_yaw.bin',
+                'validation_link_20261226/priority_release/EN1_linked_release.bin'):
         path = project / rel
         if path.is_file():
             raw = path.read_bytes()
@@ -95,6 +98,35 @@ class LinkedDiagnostics:
             self._waiting, self._release = waiting, release
             return
         if not self.enabled:
+            return
+        if kind == 'wheel_recheck':
+            position, status = p.get('position_missing'), p.get('status_missing')
+            for ids in (position, status):
+                if (not isinstance(ids, list) or len(ids) > 4
+                        or any(type(i) is not int or not 1 <= i <= 4 for i in ids)
+                        or len(set(ids)) != len(ids)):
+                    return
+            if not position and not status:
+                return
+            # A position retry sends four reads but only the missing IDs
+            # contribute to the per-wheel counters. No recovery is inferred.
+            counts = s.setdefault('wheel_rechecks', dict(cycles=0, position_batches=0, status_reads=0,
+                                                        position_by_id=[0]*4, status_by_id=[0]*4))
+            counts['cycles'] += 1
+            counts['position_batches'] += bool(position)
+            counts['status_reads'] += len(status)
+            for motor in position:
+                counts['position_by_id'][motor-1] += 1
+            for motor in status:
+                counts['status_by_id'][motor-1] += 1
+            return
+        if kind == 'axis_receipt':
+            # Only confirmed desktop decisions count. A raw U? line or a
+            # release receipt cannot establish which packet the UI accepted.
+            event = p.get('event')
+            if event in ('query', 'compact', 'status', 'timeout'):
+                counts = s.setdefault('receipt_checks', dict(query=0, compact=0, status=0, timeout=0))
+                counts[event] += 1
             return
         if kind == 'tx_write':
             line = p.get('ascii')

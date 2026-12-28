@@ -15,6 +15,7 @@
 void Wheels_Init(uint32_t start);
 void Wheels_Uneven(void);
 void Wheels_Inertia(void);
+void Wheels_Feedback(unsigned address,unsigned code);
 void Wheels_Tick(uint32_t at);
 const char *Wheels_Line(const char *s);
 void Wheels_Read(void);
@@ -144,10 +145,13 @@ static void boot(uint32_t start){
 }
 
 int main(int argc,char **argv){
+ unsigned bus_override=0;
  if(argc!=6&&argc!=7)return 2;
  if(argc==7){
   if(!strcmp(argv[6],"uneven"))Wheels_Uneven();
   else if(!strcmp(argv[6],"inertia"))Wheels_Inertia();
+  else if(!strncmp(argv[6],"vbus=",5)&&strlen(argv[6])==13&&
+          strspn(argv[6]+5,"0123456789ABCDEF")==8)bus_override=1;
   else return 2;
  }
  bus_delay=(unsigned)atoi(argv[1]);param_delay=(unsigned)atoi(argv[2]);
@@ -155,6 +159,9 @@ int main(int argc,char **argv){
  assert(bus_delay>=1&&bus_delay<=15&&param_delay>=1&&param_delay<=12&&
         friction>=0&&friction<=.03&&lag_ms>0&&lag_ms<=100);
  boot((uint32_t)strtoul(argv[5],NULL,10));
+ /* Host-only fault injection. Return the selected raw float through the
+  * same CAN register reply as the default 24 V sample. */
+ if(bus_override)registers[0x3c]=(uint32_t)strtoul(argv[6]+5,NULL,16);
  unsigned last=0,ms;
  char input[100];
  while(scanf("%u%90s",&ms,input)==2){
@@ -164,7 +171,11 @@ int main(int argc,char **argv){
    if(yaw.state==DM_RUNNING&&yaw.run_at==now&&yaw.linked_reversal)fast_count++;
   }
   const char *out="";
-  if(input[0]=='#')skip=atoi(input+1);
+  if(input[0]=='@'){
+   assert(strlen(input)==4&&input[1]>='0'&&input[1]<='4'&&strspn(input+2,"0123456789ABCDEF")==2);
+   Wheels_Feedback((unsigned)(input[1]-'0'),(unsigned)strtoul(input+2,NULL,16));
+  }
+  else if(input[0]=='#')skip=atoi(input+1);
   else if(input[0]!='-'){
    strcat(input,"\r");out=Wheels_Line(input);flush_frames();
   }

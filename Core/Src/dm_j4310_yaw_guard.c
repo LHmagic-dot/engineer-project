@@ -608,11 +608,18 @@ void DM_Poll(DM_Controller *m,uint32_t now){
    if(m->linked_reversal){
     float fraction;
     float before=reversal_area(m->target_at-m->run_at,&fraction);
-    float after=reversal_area(now-m->run_at,&fraction);
+    uint32_t age=now-m->run_at;
+    float after=reversal_area(age,&fraction);
     m->target_position+=.001f*goal*(after-before);
+    /* A 10 ms held speed otherwise lags the integrated reference by
+     * about 5 ms. Only the speed sample is advanced, never the integral,
+     * start gate, brake or proof. Leave the initial rest sample at zero.
+     * With 4 ms lead, (10+4)^2 < 2*10^2, so the first discrete jerk
+     * remains below the ramp limit even after a full 10 ms first step. */
+    if(fraction>=1.f)m->linked_reversal=false;
+    else if(RC_YAW_NATIVE_SPEED_SERVO&&age&&DM_PERIOD_MS==10u)(void)reversal_area(age+4u,&fraction);
     next=goal*fraction;
     m->remote_filter=(VR_State){next,next,next};
-    if(fraction>=1.f)m->linked_reversal=false;
    }else
 #endif
    {

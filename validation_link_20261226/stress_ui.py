@@ -136,10 +136,23 @@ def run(seconds=60.0, recorder=None, plant=None):
                             time.monotonic(),
                             f"UK,V,{token:08X},{seq:04X}",
                         )
+                elif cmd.startswith("USM"):
+                    mask = int(cmd[15], 16)
+                    if (plant is None or not armed or len(cmd) != 17 or not 1 <= mask <= 7
+                            or int(cmd[3:11], 16) != token or int(cmd[11:15], 16) != seq
+                            or mask ^ int(cmd[16], 16) != 15
+                            or any(mask & (1 << i) and ord(key) in keys
+                                   for i,key in enumerate("JKL"))):
+                        raise AssertionError(("invalid release", cmd, keys))
                 elif cmd == "US":
                     vm = armed = 0
                 elif cmd != "U?":
-                    raise AssertionError(cmd)
+                    current = panel.parallel
+                    raise AssertionError((cmd, "last vector", current.sequence,
+                        "pending ms", round(1000*(time.monotonic()-current.last_send)),
+                        "poll ms",round(1000*(time.monotonic()-panel.last_query)),
+                        "queries", getattr(panel,"_early_queries",None),
+                        "missing",getattr(plant,"missing",None)))
 
         # Keep the same lock, serialization and last-moment guards as the live
         # bridge. Only the wire and incoming telemetry are simulated.
@@ -267,6 +280,8 @@ def run(seconds=60.0, recorder=None, plant=None):
                         raise AssertionError("unlock persisted")
                     root.quit()
                     return
+                if hasattr(plant, "observe_keys"):
+                    plant.observe_keys(keys)
             root.after(6, source)
 
         try:

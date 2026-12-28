@@ -30,6 +30,43 @@ class ConfirmationOrder(unittest.TestCase):
         self.assertEqual(sent, ["UBH\r"])
         return c, sent
 
+    def test_pending_vector_can_only_release_current_axes_with_explicit_capability(self):
+        for priority in (0, 1):
+            c, sent = self.begin()
+            c.receive(self.full(token=4, va=1, vd=1, sr=priority), .025)
+            c.sample({0,1,2}, False, .03)
+            c.tick(.04, prompt_edges=True)
+            sent.clear()
+            c.sample({1}, False, .05)
+            c.tick(.05, prompt_edges=True)
+            c.tick(.055, prompt_edges=True)
+            self.assertEqual(sent, ["USM0000000400015A\r"] if priority else [])
+            c.sample({0}, True, .06)
+            c.tick(.06, prompt_edges=True)
+            if priority:
+                self.assertEqual(sent, ["USM0000000400015A\r","USM0000000400012D\r"])
+            self.assertTrue(c.in_flight)
+            self.assertEqual((c.sequence,c.last_send,c.last_vector),(1,.04,(650,130,130)))
+            c.receive("USM,ok=1",.065)
+            self.assertTrue(c.in_flight)
+            c.receive("UK,V,00000004,0001",.07)
+            c.tick(.075,prompt_edges=True)
+            self.assertEqual(sent[-1],"UV000000040002-028A+0000+0000\r")
+
+    def test_release_hint_neither_renews_nor_hides_missing_ack(self):
+        c, sent = self.begin()
+        c.receive(self.full(token=4,va=1,vd=1,sr=1),.025)
+        c.tick(.04,prompt_edges=True)
+        c.sample(set(),False,.05)
+        c.tick(.05,prompt_edges=True)
+        self.assertEqual(sent[-1],"USM0000000400012D\r")
+        c.receive("USM,ok=1",.06)
+        c.tick(.12,prompt_edges=True)
+        c.tick(.161,prompt_edges=True)
+        self.assertEqual(sent[-1],"US\r")
+        self.assertFalse(c.busy())
+        self.assertFalse(any(m.startswith("UV") for m in sent[2:]))
+
     def test_pre_request_replies_cannot_authorize_output(self):
         c, sent = self.begin()
         c.receive(self.full(token=3, va=1, vd=1), 0.005)
@@ -600,6 +637,26 @@ class TimerOrder(unittest.TestCase):
                 up()
                 self.assertFalse(any(q.startswith(("UB", "UV", "UR")) for q in w), w)
                 self.assertFalse(app.armed or p.parallel.busy())
+
+    def test_en1_reports_mcu_phase_without_inventing_motion(self):
+        with linked() as (app,p,br,ctrl,c,held,w,up):
+            app.toggle_arm()
+            held.update(map(ord,"JKL"))
+            up(sr=1)
+            up(token=4,va=1,vd=1,sr=1)
+            for js,label in ((1,"预检"),(3,"使能中"),(6,"缓停"),(7,"等停稳"),(8,"停机确认")):
+                up(.03,token=4,va=1,vd=1,seq=p.parallel.sequence,vm="07",sr=1,js=js,zw=6)
+                message=p.main_status()
+                self.assertIn("J 回转 "+label,message)
+                self.assertIn("K 升降 等停稳",message)
+                self.assertIn("L 伸缩 等停稳",message)
+            up(.03,token=4,va=1,vd=1,seq=p.parallel.sequence,vm="07",sr=1,js=5,zw=0)
+            self.assertIn("J 回转 请求＋",p.main_status())
+            self.assertTrue(app.armed)
+            self.assertFalse(any(s.startswith(("US","UX","UT","UR")) for s in w))
+            from mechanism_client import parse_status
+            for x in ("js=12","js=-1","zw=8","sr=2","zw=3,zw=5"):
+                self.assertIsNone(parse_status(status()+","+x))
 
     def test_main_status_distinguishes_ack_wait_stop_hold_and_fault(self):
         with linked() as (app, p, _br, _ctrl, c, held, w, up):

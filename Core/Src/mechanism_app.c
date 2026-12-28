@@ -82,9 +82,29 @@ static void report_yaw_trace(const char *s,unsigned n){
  /* One bounded reply through the existing nonblocking UART TX ring. */
  Uart1_Puts(out);
 }
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+#if JOG_HOLD_SUPPORTED
+#define EN1_STATUS ",vp=1,sr=1,js=%u,zw=%u"
+#else
+#define EN1_STATUS ",vp=1"
+#endif
+#else
+#define EN1_STATUS ""
+#endif
 static void report(bool ok){
  char out[272];uint8_t neg,pos;MP_Limits(&neg,&pos);
- (void)snprintf(out,sizeof out,"U,ok=%u,ready=%02X,armed=%u,fault=%u,axis=%u,token=%08lX,seq=%04X,neg=%02X,pos=%02X,busy=%u,hold=07,vec=07,va=%u,vs=%04X,vm=%02X,xhost=%u,yprobe=%u,yctrl=%u,ymax=%u,uack=1,mix=%u,vd=%u,jh=%u\r",ok,MP_ReadyMask(HAL_GetTick()),state.armed,state.fault||MP_Fault(),state.active_axis,(unsigned long)token,state.last_sequence,neg,pos,MP_Busy(),parallel.armed,parallel.sequence,parallel.active,(unsigned)RC_EXTEND_HOST_TRACKING_ENABLED,(unsigned)RC_YAW_COMMISSIONING,(unsigned)MP_YawControlMode(),(unsigned)MR_YAW_MAX_EFFORT,(unsigned)LINK_SUPPORTED,(unsigned)(linked&&parallel.armed),JOG_HOLD_SUPPORTED?(MP_JogHolding()?2u:1u):0u);Uart1_Puts(out);
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL && JOG_HOLD_SUPPORTED
+ /* Distinguish an accepted request from a drive waiting for proof.
+  * Reuse U status; no additional CAN poll, UART request or motion. */
+ MP_YawPointStatus jog;MP_GetYawPointStatus(&jog,HAL_GetTick());
+ unsigned waiting=0;
+ if(parallel.armed)for(unsigned i=0;i<3;i++)if(parallel.phase[i]==2)waiting|=1u<<i;
+#endif
+ (void)snprintf(out,sizeof out,"U,ok=%u,ready=%02X,armed=%u,fault=%u,axis=%u,token=%08lX,seq=%04X,neg=%02X,pos=%02X,busy=%u,hold=07,vec=07,va=%u,vs=%04X,vm=%02X,xhost=%u,yprobe=%u,yctrl=%u,ymax=%u,uack=1,mix=%u,vd=%u,jh=%u" EN1_STATUS "\r",ok,MP_ReadyMask(HAL_GetTick()),state.armed,state.fault||MP_Fault(),state.active_axis,(unsigned long)token,state.last_sequence,neg,pos,MP_Busy(),parallel.armed,parallel.sequence,parallel.active,(unsigned)RC_EXTEND_HOST_TRACKING_ENABLED,(unsigned)RC_YAW_COMMISSIONING,(unsigned)MP_YawControlMode(),(unsigned)MR_YAW_MAX_EFFORT,(unsigned)LINK_SUPPORTED,(unsigned)(linked&&parallel.armed),JOG_HOLD_SUPPORTED?(MP_JogHolding()?2u:1u):0u
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL && JOG_HOLD_SUPPORTED
+ ,(unsigned)jog.state,waiting
+#endif
+ );Uart1_Puts(out);
 }
 static void report_diagnostics(void){
  MP_Diagnostics d;MP_GetDiagnostics(&d,HAL_GetTick());
@@ -151,6 +171,11 @@ void Mechanism_Service(void){
 
  if(state.armed||MP_Busy()){
   bool chassis_unsafe=!chassis_ok(now);
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+  if(chassis_unsafe&&!state.armed&&state.active_axis==255&&!state.stop_pending_mask&&
+     !parallel.armed&&!parallel.active&&!parallel.pending_stop&&!linked&&!wheel_stop_pending&&
+     MP_ColdReadClosing())chassis_unsafe=false;
+#endif
   if(chassis_unsafe||MP_Fault()||(state.active_axis<6 && !(MP_ReadyMask(now)&(1u<<state.active_axis)))){
    if(chassis_unsafe)record_chassis_fault(state.active_axis,now);
    else record_fault("APP",MP_Fault()?"PORT_FAULT":"NOT_READY",state.active_axis,now);
@@ -218,6 +243,10 @@ bool Mechanism_Command(const char *s,unsigned n){
   if(n==5&&hex(s+3,2,&reg_value)&&!state.armed&&!parallel.armed&&!state.fault&&!wheel_stop_pending)
    admitted=MP_QueryYawReadback((uint8_t)reg_value,now);
   if(n==4&&s[3]=='?')valid=MP_GetYawReadback(&reg,&raw,&at,now);
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL
+  /* The admission time and sample time share the same wrapping MCU clock. */
+  if(admitted&&reg_value==0x3c){reg=0x3c;at=now;}
+#endif
   char out[112];(void)snprintf(out,sizeof out,"UNR,ok=%u,valid=%u,reg=%u,raw=%08lX,at=%lu\r",
    admitted||(n==4&&s[3]=='?'),valid,reg,(unsigned long)raw,(unsigned long)at);Uart1_Puts(out);return true;
  }
@@ -297,7 +326,20 @@ bool Mechanism_Command(const char *s,unsigned n){
    ok=PV_Arm(&parallel,now,MP_ReadyMask(now));
    if(ok){hold_session=hold;linked=drive;compact_acks=n==3;token++;if(!token)token++;MP_SetParallelMonitor(true);}
   }
- }else if(n==29&&s[1]=='V'){
+ }
+#if defined(RC_ENCODER_MANUAL) && RC_ENCODER_MANUAL && JOG_HOLD_SUPPORTED
+ else if(n==17&&s[1]=='S'&&s[2]=='M'){
+  /* Stop-only mask plus its complement, bound to the current UBH vector.
+   * Do not reply with UK,V or renew either of the command leases. */
+  uint32_t t,seq,mask,inverse;
+  if(hold_session&&linked&&!state.fault&&!MP_Fault()&&hex(s+3,8,&t)&&t==token&&
+     hex(s+11,4,&seq)&&hex(s+15,1,&mask)&&hex(s+16,1,&inverse)&&(mask^inverse)==15u&&
+     PV_ReleaseAxes(&parallel,(uint16_t)seq,(uint8_t)mask,now)){
+   Uart1_Puts("USM,ok=1\r");return true;
+  }
+ }
+#endif
+ else if(n==29&&s[1]=='V'){
   uint32_t t=0,seq=0,v[3]={0};int16_t values[3];bool valid=hex(s+2,8,&t)&&hex(s+10,4,&seq)&&t==token;
   for(unsigned a=0;a<3;a++){
    unsigned at=14+5*a;valid=valid&&(s[at]=='+'||s[at]=='-')&&hex(s+at+1,4,&v[a])&&v[a]<=(a==MR_YAW?MR_YAW_MAX_EFFORT:250u);

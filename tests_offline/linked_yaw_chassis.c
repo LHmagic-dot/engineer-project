@@ -11,7 +11,7 @@ static double actual[4], pos[4];
 static int setpoint[4];
 static unsigned frames;
 static uint32_t sample_time;
-static bool uneven, inertia;
+static bool uneven, inertia, query_only;
 static double visible[4], encoder[4];
 /* Effective telemetry lag fitted from the archived F6 / 0x35 streams.
  * Use the same delay on simulated counts as a stress assumption only. */
@@ -38,6 +38,29 @@ static void transmit(void){
  sent=0;
 }
 
+/* Optional host-only polling model. After boot, the EN1 proof only sees
+ * the measurements actually requested and delivered over simulated CAN1.
+ * Code 0x3d injects a real 0x3c response with a driver stall flag. */
+void Wheels_Feedback(unsigned address,unsigned code){
+ if(!address){assert(!code);query_only=true;return;}
+ assert(address<=4);
+ unsigned i=address-1;
+ if(code==0x3c||code==0x3d){
+  const uint8_t status[4]={0x3c,3,code==0x3c?1:5,0x6b};
+  EncoderPort_Observe(address,status,4,tick);
+ }else if(code==0x36){
+  int p=(int)lround(encoder[i]);unsigned mag=(unsigned)abs(p);
+  const uint8_t position[7]={0x36,p<0,mag>>24,mag>>16,mag>>8,mag,0x6b};
+  OpsPort_Position(address,position,tick);
+ }else{
+  assert(code==0x35);
+  int rpm=(int)lround(visible[i]);
+  const CanFrame_t f={.id=address<<8,.ext=1,.dlc=5,.received_ms=tick,
+                      .data={0x35,rpm<0,0,(uint8_t)abs(rpm),0x6b}};
+  Mechanism_OnCan(&f);
+ }
+}
+
 void Wheels_Tick(uint32_t at){
  tick=at;
  for(unsigned i=0;i<4;i++){
@@ -56,17 +79,10 @@ void Wheels_Tick(uint32_t at){
   visible[i]=inertia?history[cursor].rpm[i]:actual[i];
   encoder[i]=inertia?history[cursor].position[i]:pos[i];
   history[cursor].rpm[i]=actual[i];history[cursor].position[i]=pos[i];
-  if((uint32_t)(tick-sample_time)<80u)continue;
-  int rpm=(int)lround(visible[i]);
-  uint8_t status[4]={0x3c,3,1,0x6b};
-  int p=(int)lround(encoder[i]);
-  unsigned mag=(unsigned)abs(p);
-  uint8_t position[7]={0x36,p<0,mag>>24,mag>>16,mag>>8,mag,0x6b};
-  CanFrame_t f={.id=(i+1)<<8,.ext=1,.dlc=5,.received_ms=tick,
-                .data={0x35,rpm<0,0,(uint8_t)abs(rpm),0x6b}};
-  EncoderPort_Observe(i+1,status,4,tick);
-  OpsPort_Position(i+1,position,tick);
-  Mechanism_OnCan(&f);
+  if(query_only||(uint32_t)(tick-sample_time)<80u)continue;
+  Wheels_Feedback(i+1,0x3c);
+  Wheels_Feedback(i+1,0x36);
+  Wheels_Feedback(i+1,0x35);
  }
  cursor=(cursor+1)%90u;
  if((uint32_t)(tick-sample_time)>=80u)sample_time=tick;

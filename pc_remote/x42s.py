@@ -51,6 +51,7 @@ class SlcanBridge:
         self.mechanism_info = None
         self.mechanism_mode = None
         self.mechanism_rejection = None
+        self.mechanism_readback = None
         self._recorder = None
         self.recording_errors = 0
         self._running = True
@@ -160,6 +161,12 @@ class SlcanBridge:
         if line.startswith('UK,'):
             self.mechanism_ack = (time.monotonic(),line)
             return
+        if line == 'USM,ok=1':
+            # A reduction receipt must never displace the UV acknowledgement.
+            return
+        if line.startswith('UNR,'):
+            # Keep the synchronous bench reply below as well.
+            self.mechanism_readback = (time.monotonic(), line)
         typed = {'UT,':'mechanism_diagnostics', 'UC,':'mechanism_config',
                  'UI,':'mechanism_info', 'UM,':'mechanism_mode', 'UF,':'mechanism_fault'}
         name = typed.get(line[:3])
@@ -392,6 +399,8 @@ class MotorController:
         self._lock = threading.Lock()
         self._running = True
         self.ops_guard = None
+        self.feedback_session = None  # Unique to one armed EN1/sr session.
+        self._feedback_batch = None  # Written only by the poll worker.
         self._deadman_timeout = None   # set by feed(); None = dead-man switch off
         self._last_feed = 0.0
         bridge.on_frame = self._on_frame
@@ -625,6 +634,49 @@ class MotorController:
                 return []
         return plan
 
+    def _poll_feedback(self, cycle, now):
+        # Only a decoded measurement updates *_at. A transmit or its ACK
+        # cannot refresh either the host or the independent MCU deadline.
+        session = self.feedback_session
+        if not getattr(self.bridge, 'encoder_v1', False) or getattr(self.bridge, 'ops_v2', False):
+            session = None
+        pending, self._feedback_batch = self._feedback_batch, None
+        retry = None
+        position = cycle % 2 == 0
+        status = self.motors if cycle % 10 == 0 else ()
+        if session is not None:
+            if position:
+                self._feedback_batch = (session, cycle, now)
+            elif pending is not None:
+                prior, step, stamp = pending
+                if prior is session and cycle == step + 1 and 0 <= now - stamp <= 1.5 * self.PERIOD:
+                    # One chance on the following tick. WheelSync consumes
+                    # a complete, tightly timed position batch. Status is
+                    # independent per wheel and normally arrives at 1 Hz.
+                    missing = [m.addr for m in self.motors.values()
+                               if m.position_at is None or m.position_at <= stamp]
+                    position = bool(missing)
+                    if step % 10 == 0:
+                        status = [m.addr for m in self.motors.values()
+                                  if m.status_at is None or m.status_at <= stamp]
+                    if missing or status:
+                        retry = dict(position_missing=missing, status_missing=list(status),
+                                     interval_ms=round((now - stamp) * 1000))
+        # Speed already has a second regular read inside EN1's 240 ms limit.
+        for addr in self.motors:
+            self.bridge.send(addr << 8, frame_read(READ_SPEED))
+        if position:
+            for addr in self.motors:
+                self.bridge.send(addr << 8, frame_read(READ_POSITION))
+        for addr in status:
+            self.bridge.send(addr << 8, frame_read(READ_STATUS))
+        if retry is not None:
+            # Only records that the read was sent. Acceptance still requires
+            # an independently validated measurement in _on_frame.
+            record = getattr(self.bridge, '_record', None)
+            if record:
+                record('wheel_recheck', retry)
+
     def _loop(self):
         cycle = 0
         tripped = False
@@ -651,16 +703,7 @@ class MotorController:
                 poll = getattr(self.bridge, 'poll_ops', None) if guarded else None
                 if poll:
                     poll()
-                # Four speed proofs every 100 ms, leaving room for a lost reply
-                # inside the MCU's unchanged 300 ms feedback deadline.
-                codes = [READ_SPEED]
-                if cycle % 2 == 0:
-                    codes.append(READ_POSITION)
-                if cycle % 10 == 0:
-                    codes.append(READ_STATUS)
-                for code in codes:
-                    for addr in self.motors:
-                        self.bridge.send(addr << 8, frame_read(code))
+                self._poll_feedback(cycle, time.monotonic())
                 if not plan:
                     self.bridge.keepalive()
                 if poll:

@@ -14,6 +14,21 @@ def parse_status(line):
         result['yprobe']=int(raw.get('yprobe','0'),10)
         result['ymax']=int(raw.get('ymax','1000'),10)
         result['uack']=int(raw.get('uack','0'),10)
+        for name in ('vp','sr'):
+            if name in raw:
+                if raw[name] not in ('0','1'):return None
+                result[name]=int(raw[name])
+        for name,maximum in (('js',11),('zw',7)):
+            if name in raw:
+                result[name]=int(raw[name])
+                if not 0<=result[name]<=maximum:return None
+        # In a linked session a full status can also prove receipt of a
+        # vector. Missing vs must never become a valid sequence at wrap.
+        if raw.get('vd','0') not in ('0','1'):return None
+        if raw.get('vd') == '1':
+            for key,width in (('token',8),('vs',4)):
+                word=raw.get(key,'')
+                if len(word)!=width or any(c not in '0123456789ABCDEF' for c in word):return None
         for name in ('mix','vd'):
             result[name]=int(raw.get(name,'0'),10)
             if result[name] not in (0,1):return None

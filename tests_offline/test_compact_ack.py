@@ -32,6 +32,7 @@ class CompactAck(unittest.TestCase):
   from x42s import SlcanBridge
   b=object.__new__(SlcanBridge);b._record=lambda *args:None;b.mechanism_status=('sentinel',status())
   b._handle_line('UK,V,00000001,0001')
+  b._handle_line('USM,ok=1')
   self.assertEqual(b.mechanism_ack[1],'UK,V,00000001,0001');self.assertEqual(b.mechanism_status[0],'sentinel')
  def test_late_full_status_cannot_hide_expired_ack(self):
   for delay in (.12,.121):

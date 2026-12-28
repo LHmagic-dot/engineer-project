@@ -5,6 +5,7 @@ from mechanism_client import parse_status,parse_ack
 class ParallelClient:
     def __init__(self, write, before_start, effort=250, axis_efforts=None, allow_probe=False, keyboard_hold=False):
         self.keyboard_hold=keyboard_hold
+        self.on_link_timeout = None
         if type(effort) is not int or not 1 <= effort <= 250:
             raise ValueError('parallel effort must be an integer from 1 to 250')
         self.allow_probe=allow_probe
@@ -30,6 +31,7 @@ class ParallelClient:
         self.last_send = -1000.0
         self.compact_active = False
         self.linked = False
+        self.release_sent = 0
         self.zero_sequence = None
         self.last_vector = (0, 0, 0)
         self._close_if_idle = False
@@ -46,6 +48,7 @@ class ParallelClient:
         self.in_flight = False
         self.compact_active = False
         self.linked = False
+        self.release_sent = 0
         self.zero_sequence = None
         self._close_if_idle = False
         self.last_tick = None
@@ -69,11 +72,26 @@ class ParallelClient:
             return not s['va'] and not s['busy'] and s['ready'] & 7 == 7
         return self.phase == 'active' and s['va'] and s['vd']
 
+    def _receipt_expired(self, now):
+        if not self.in_flight or now - self.last_send < .12:
+            return False
+        # A chassis can still have good EN1 feedback after an arm link
+        # failure. Notify its owner before clearing the session, including
+        # when a late reply is processed before the normal input tick.
+        try:
+            if self.linked and self.on_link_timeout is not None:
+                self.on_link_timeout(self.token, self.sequence)
+        finally:
+            self.cancel()  # independent or already closed session
+        return True
+
     def receive(self, line, now, *, sample_before_close=False):
         ack=parse_ack(line)
         if ack is not None:
             if self.phase=='active' and self.compact_active:
-                if (self.last_tick is not None and now-self.last_tick>=.12 or self.in_flight and now-self.last_send>=.12):
+                if self._receipt_expired(now):
+                    return
+                if self.last_tick is not None and now-self.last_tick>=.12:
                     self.cancel();return
                 if now >= self.last_send and ack==('V',self.token,self.sequence):
                     self.in_flight=False
@@ -91,8 +109,9 @@ class ParallelClient:
         self._close_if_idle = False
         # receive() runs before tick() in the UI. Check deadlines here too:
         # an ACK arriving after expiry must not clear the expired timer.
+        if self._receipt_expired(now):
+            return
         if (self.last_tick is not None and now - self.last_tick >= .12
-                or self.in_flight and now - self.last_send >= .12
                 or self.phase == 'arming' and now - self.arm_at >= .3):
             self.cancel()
             return
@@ -188,9 +207,10 @@ class ParallelClient:
         if not self.busy():
             return
         s = self.status
+        if self._receipt_expired(now):
+            return
         if (s is None or now - self.status_at >= .5 or s['fault'] or (s['yprobe'] and not self.allow_probe)
-                or self.last_tick is not None and now - self.last_tick >= .12
-                or self.in_flight and now - self.last_send >= .12):
+                or self.last_tick is not None and now - self.last_tick >= .12):
             self.cancel()
             return
         if self._close_if_idle:
@@ -215,8 +235,16 @@ class ParallelClient:
         # A changed EN1 key chord is not a periodic keepalive. Once the last
         # vector is acknowledged, publish only the currently held axes. The
         # firmware still owns ramping and the stop proof before a reversal.
-        release = any(old and old*new <= 0 for old,new in zip(self.last_vector,self.values))
-        changed = prompt_edges and self.linked and tuple(self.values) != self.last_vector
+        release = sum(1 << i for i,(old,new) in enumerate(zip(self.last_vector,self.values))
+                      if old and old*new <= 0)
+        # Only a negotiated UBH release may pass the in-flight vector. It can
+        # never carry a direction, arm, extend time, or authorize another UV.
+        mask = release & ~self.release_sent
+        if (self.in_flight and mask and prompt_edges and self.linked and self.keyboard_hold
+                and s.get('sr') and s.get('jh') and self.compact_active):
+            self.write(f'USM{self.token:08X}{self.sequence:04X}{mask:X}{mask^15:X}\r')
+            self.release_sent |= mask
+        changed = prompt_edges and self.linked and (self.release_sent or tuple(self.values) != self.last_vector)
         if not self.in_flight and (changed or release or now - self.last_send >= .04):
             self.sequence = (self.sequence + 1) & 0xffff
             if any(self.values):
@@ -225,6 +253,7 @@ class ParallelClient:
                 self.zero_sequence = self.sequence
             payload = ''.join(f'{"-" if value < 0 else "+"}{abs(value):04X}' for value in self.values)
             self.write(f'UV{self.token:08X}{self.sequence:04X}{payload}\r')
+            self.release_sent = 0
             self.last_vector = tuple(self.values)
             self.last_send = now
             self.in_flight = True
