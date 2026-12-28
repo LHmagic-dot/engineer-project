@@ -60,6 +60,127 @@ def linked(ready="07", enabled=True):
             yield app, axes, br, ctrl, clock, held, writes, update
 
 
+class MeasuredTimingTest(unittest.TestCase):
+    def test_measured_release_returns_one_observation_per_reversing_axis(self):
+        from linked_unlock import ReversalHint
+        hint = ReversalHint(measured=True)
+        self.assertFalse(hint.sample([650, 130, 0], 0.0))
+        self.assertFalse(hint.sample([0, 0, 0], 1.0))
+        self.assertFalse(hint.sample([-650, -130, 130], 1.067))
+        self.assertFalse(hint.sample([-650, -130, 130], 1.34, waiting=1, received=1.330))
+        events = hint.sample([0, 0, 0], 1.624)
+        self.assertEqual(events, [
+            dict(axis="J", risk=True, hold_ms=557, gap_ms=67, last_wait_ms=294),
+            dict(axis="K", risk=False, hold_ms=557, gap_ms=67, last_wait_ms=None)])
+        self.assertFalse(hint.sample([0, 0, 0], 1.635))
+
+    def test_logged_reversal_never_delays_or_appends_a_command(self):
+        with linked() as (app, panel, br, ctrl, clock, held, writes, update):
+            reports = []
+            def log(kind, data):
+                if kind == "reversal_timing":
+                    reports.append((data, writes[-1]))
+            update(sr=1, zw=0, js=9)
+            app.toggle_arm()
+            held.update(map(ord, "JKL"))
+            update(sr=1,zw=0,js=5)
+            def poll():
+                update(.04, token=2, va=1, vd=1, seq=panel.parallel.sequence, vm="07",
+                       sr=1,zw=0,js=5)
+            poll()
+            for _ in range(17):
+                poll()
+            held.clear()
+            poll()
+            poll()
+            held.update((16,74,75,76))
+            for _ in range(11):
+                poll()
+            with patch.object(app, "_record_event", log):
+                held.clear()
+                poll()
+                poll()
+            self.assertEqual([d["axis"] for d,line in reports],list("JKL"))
+            self.assertTrue(all(d["risk"] for d,line in reports))
+            self.assertTrue(all(line.endswith("+0000+0000+0000\r") for d,line in reports))
+            self.assertFalse(any(x.startswith(("UX", "UR", "US")) for x in writes))
+            self.assertTrue(app.armed)
+            self.assertFalse(any(panel.parallel.values))
+
+    def test_encoder_still_mask_identifies_only_pending_wheels_without_arm(self):
+        from encoder_link import EncoderLink
+        for mask, pending in (("B", "3"), ("6", "1、4"), ("0", "1、2、3、4")):
+            link = EncoderLink()
+            link.accept(en(link, 50, "F,F,F,F," + mask + ",1"))
+            text, permit = link.check(start=True)
+            self.assertIsNone(permit)
+            self.assertIn("ID " + pending, text)
+            self.assertIsNone(link.check()[0])
+
+    def test_failed_profile_selection_keeps_the_specific_reason(self):
+        with linked() as (app, panel, br, ctrl, clock, held, writes, update):
+            clock.advance(0.02)
+            br.encoder_link.accept(en(br.encoder_link, round(clock()*1000), "F,F,F,F,B,1"))
+            initial = list(writes)
+            with patch.object(app, "log") as note:
+                app.profile_buttons["fine"].invoke()
+                self.assertEqual(note.call_count, 1)
+                self.assertIn("ID 3", note.call_args.args[0])
+            self.assertFalse(app.armed)
+            self.assertEqual(app.var_profile.get(), "linked")
+            self.assertEqual(app.speed_profile, "linked")
+            self.assertEqual(initial, writes)
+            update()
+            self.assertEqual(app.speed_profile, "linked")
+            self.assertFalse(app.armed)
+            app.profile_buttons["fine"].invoke()
+            self.assertEqual(app.speed_profile, "fine")
+
+    def test_timing_hint_uses_only_a_fresh_stop_observation(self):
+        from linked_unlock import ReversalHint
+        def result(gap, hold, stop=None, stamp=None, mask=1):
+            hint = ReversalHint(measured=True)
+            hint.sample([650,130,130], 0)
+            hint.sample([0,0,0], 1)
+            on = 1 + gap
+            hint.sample([-650,-130,-130], on)
+            if stop is not None:
+                hint.sample([-650,-130,-130], on+stop,
+                            waiting=mask, received=on+(stop if stamp is None else stamp))
+            hint.sample([0,0,0], on+hold)
+            return hint.text(on+hold)
+        self.assertIn("J/K/L", result(.075,.45))
+        self.assertIn("0.2", result(.075,.45))
+        self.assertFalse(result(.2,.45))
+        self.assertFalse(result(.175,.45))
+        self.assertFalse(result(.075,.55))
+        self.assertTrue(result(.075,.55,.28).startswith("J "))
+        # Longest observed UI sampling interval was 37.23 ms. In flip55a
+        # phase 2 was still seen 294 ms before the sampled release.
+        self.assertTrue(result(.067,.557,.263).startswith("J "))
+        self.assertFalse(result(.068,.536,.222))
+        self.assertFalse(result(.075,.55,.28,stamp=-.02))
+        self.assertFalse(result(.075,.55,.28,stamp=.4))
+        self.assertFalse(result(.075,.55,.28,mask=2))
+        self.assertIn("J/K/L", result(.24,.35))
+        self.assertFalse(result(.4,.19))
+
+    def test_measured_advice_only_at_qualified_en1_presets(self):
+        for profile, sr, jh, expected in (
+            ("linked", 1, 1, True), ("fine", 1, 1, True),
+            ("linked", 0, 1, False), ("original", 1, 1, False),
+            ("linked", 1, 2, False),
+        ):
+            with self.subTest(profile=profile,sr=sr,jh=jh), linked() as ctx:
+                app, panel, br, ctrl, clock, held, writes, update = ctx
+                app.profile_buttons[profile].invoke()
+                update(sr=sr, jh=jh, zw=0, js=9)
+                app._set_armed(True)
+                self.assertEqual(app.reverse_hint.measured, expected)
+                app._set_armed(False)
+                self.assertFalse(app.reverse_hint.measured)
+                self.assertFalse(app.reverse_hint.text(clock()))
+
 class SupplyGateTest(unittest.TestCase):
     def begin(self, ctx, requested=450):
         app, panel, br, ctrl, clock, held, writes, update = ctx

@@ -99,6 +99,22 @@ class LinkedDiagnostics:
             return
         if not self.enabled:
             return
+        if kind == 'reversal_timing':
+            # Sampled key timing only. Do not classify a hint as a fault,
+            # a confirmed vector, or measured physical movement.
+            axis, risk = p.get('axis'), p.get('risk')
+            hold, gap, wait = p.get('hold_ms'), p.get('gap_ms'), p.get('last_wait_ms')
+            if (axis not in ('J','K','L') or type(risk) is not bool
+                    or type(hold) is not int or hold < 0
+                    or type(gap) is not int or not 0 <= gap <= 350
+                    or (wait is not None and (axis != 'J' or type(wait) is not int or not 0 <= wait <= hold))):
+                return
+            counts = s.setdefault(kind, dict(observed=[0]*3, short=[0]*3, late_j=0))
+            index = 'JKL'.index(axis)
+            counts['observed'][index] += 1
+            counts['short'][index] += risk
+            counts['late_j'] += bool(risk and wait is not None and wait < 300)
+            return
         if kind == 'wheel_recheck':
             position, status = p.get('position_missing'), p.get('status_missing')
             for ids in (position, status):

@@ -44,21 +44,57 @@ class ReversalHint:
     # This display-only margin sits below the 0.73 s successful longer holds.
     SHORT_PRESS = (0.70, 0.50, 0.50)
 
-    def __init__(self):
+    # Only for the measured EN1 jh=1/sr=1 preset. The 450+75 ms group
+    # missed pre-release J travel, while 450+175/200 ms worked. Limit the
+    # credit for idle time: a long gap cannot make a tiny press effective.
+    # UY showed 200..260 ms from first opposite command to 8 mrad. Retain
+    # 40 ms (observed longest scan 37.23 ms) when a fresh status still
+    # reported phase 2 for J. These estimates never affect a write.
+    MIN_CYCLE = 0.600
+    IDLE_CREDIT = 0.170
+    YAW_AFTER_WAIT = 0.300
+
+    def __init__(self, *, measured=False):
+        self.measured = measured
+        self.yaw_wait = float("-inf")
         self.previous = [0, 0, 0]
         self.last_direction = [0, 0, 0]
         self.released = [float("-inf")] * 3
         self.reversing = [None] * 3
         self.visible_until = [float("-inf")] * 3
 
-    def sample(self, values, now):
+    def _short(self, i, now, since):
+        duration = now - since
+        if not self.measured:
+            return 0 <= duration < self.SHORT_PRESS[i]
+        credit = min(self.IDLE_CREDIT, max(0.0, since - self.released[i]))
+        late = (i == 0 and since <= self.yaw_wait <= now
+                and now - self.yaw_wait < self.YAW_AFTER_WAIT)
+        return duration >= 0 and (duration + credit < self.MIN_CYCLE or late)
+
+    def sample(self, values, now, *, waiting=0, received=None):
+        if (self.measured and waiting & 1 and received is not None
+                and 0 <= now - received < 0.120
+                and self.reversing[0] is not None
+                and received >= self.reversing[0]):
+            self.yaw_wait = max(received, self.yaw_wait)
+        observed = []
         for i, value in enumerate(values):
             if value == self.previous[i]:
                 continue
             if self.previous[i]:
                 since = self.reversing[i]
-                if since is not None and 0 <= now - since < self.SHORT_PRESS[i]:
-                    self.visible_until[i] = now + 2.2
+                if since is not None:
+                    risk = self._short(i, now, since)
+                    if risk:
+                        self.visible_until[i] = now + 2.2
+                    if self.measured and since <= now:
+                        waited = (round(1000 * (now - self.yaw_wait))
+                                  if i == 0 and since <= self.yaw_wait <= now else None)
+                        observed.append(dict(axis="JKL"[i], risk=risk,
+                                             hold_ms=round(1000 * (now - since)),
+                                             gap_ms=round(1000 * (since - self.released[i])),
+                                             last_wait_ms=waited))
                 self.released[i] = now
             self.reversing[i] = None
             if value:
@@ -69,11 +105,14 @@ class ReversalHint:
                     self.reversing[i] = now
                 self.last_direction[i] = value
             self.previous[i] = value
+        return observed
 
     def text(self, now):
         axes = "/".join(k for k, until in zip("JKL", self.visible_until) if now < until)
         if not axes:
             return ""
+        if self.measured:
+            return f"{axes} 换向行程可能偏小。等停稳，松键约 0.2 秒再反向。松键不补动作。"
         if axes == "J":
             return "J 反向短按，摆幅可能偏小。等回转停稳后再按。"
         return f"{axes} 反向短按可能未完成，等轴停稳后再按。松键不追加动作。"

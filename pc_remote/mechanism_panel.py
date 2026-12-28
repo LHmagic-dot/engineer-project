@@ -264,7 +264,12 @@ class MechanismPanel:
         self.parallel.sample(keys,shift,now)
         self.release_required=bool(keys) and self.parallel.blocked
         if manual(self.app.bridge) and self.app.armed and not self.parallel.blocked:
-            self.app.reverse_hint.sample(self.parallel.values,now)
+            c=self.parallel
+            status=c.status or {}
+            same=(c.linked and c.phase=='active' and status.get('vd')
+                  and status.get('token')==c.token and status.get('sr'))
+            return self.app.reverse_hint.sample(c.values,now,
+                waiting=status.get('zw',0) if same else 0,received=c.status_at)
     def open(self):
         if self.window is not None and self.window.winfo_exists():
             self.window.lift();return
@@ -744,10 +749,14 @@ class MechanismPanel:
                 now=self._sampled_at
                 if self.app.armed and manual(bridge) and not self.app._linked_feedback_ok(now):
                     return
-                self.check_keyboard(now)
+                timing=self.check_keyboard(now)
                 self.client.tick(now)
                 linked_keys = manual(bridge) and self.app.armed and not self.mouse_session
                 self.parallel.tick(time.monotonic(), prompt_edges=linked_keys)
+                # Never put diagnostic reporting ahead of a key release.
+                if timing:
+                    for observation in timing:
+                        self.app._record_event('reversal_timing',observation)
                 if not preparing:
                     self._poll_status(time.monotonic(), linked_keys)
                 if self.mouse_session:

@@ -41,6 +41,15 @@ static unsigned quantize(double x,double range,int n){
  assert(fabs(x)<range);
  return (unsigned)lround((x+range)*((1u<<n)-1)/(2*range));
 }
+#ifdef TEST_VEHICLE_TAIL
+/* Sensor-injection study only. Reproduce the first ten 10 ms speed replies
+ * after the first zero in flip55a, mirrored for the opposite direction.
+ * Keep the simulated position model unchanged: do not count overrun as
+ * progress. The K perturbation is synthetic and deliberately conservative. */
+static const int vehicle_vel[10]={6105,11477,1221,7570,9035,10500,20268,45665,27106,4151};
+static int vehicle_j_sign,vehicle_k_sign;
+static uint32_t vehicle_j_zero,vehicle_k_zero;
+#endif
 static void motor_yaw(const CanFrame_t *f){
  if(f->id==0x7ff){
   CanFrame_t reply_frame=*f;reply_frame.id=RC_YAW_MASTER_ID;reply_frame.dlc=8;
@@ -59,9 +68,21 @@ static void motor_yaw(const CanFrame_t *f){
   float v;
   assert(f->dlc==4);
   memcpy(&v,f->data,4);assert(isfinite(v)&&fabsf(v)<=.065001f);
+#ifdef TEST_VEHICLE_TAIL
+  if(power&&v==0&&joint[0].demand!=0){
+   vehicle_j_sign=joint[0].demand<0?-1:1;
+   vehicle_j_zero=now;
+  }
+#endif
   joint[0].demand=power?v:0;
  }
- unsigned p=quantize(joint[0].p,12.5,16),v=quantize(joint[0].v,1,12);
+ double actual_velocity=joint[0].v;
+#ifdef TEST_VEHICLE_TAIL
+ unsigned index=(uint32_t)(now-vehicle_j_zero)/10u;
+ if(power&&vehicle_j_sign&&!joint[0].demand&&index<10u)
+  actual_velocity=vehicle_j_sign*vehicle_vel[index]*1e-6;
+#endif
+ unsigned p=quantize(joint[0].p,12.5,16),v=quantize(actual_velocity,1,12);
  CanFrame_t reply_frame={.id=RC_YAW_MASTER_ID,.dlc=8,.data={
   (uint8_t)(1+16*power),p>>8,p,v>>4,(v<<4)|8,0,30,30}};
  if(skip!=1)queue_reply(reply_frame,bus_delay);
@@ -74,12 +95,22 @@ static void motor_step(const CanFrame_t *f){
  unsigned cmd=f->data[0];
  CanFrame_t ack={.ext=1,.id=f->id,.dlc=3,.data={cmd,2,0x6b}};
  if(cmd==0xf6||cmd==0xfe){
+#ifdef TEST_VEHICLE_TAIL
+  if(id==5&&cmd==0xfe&&s->demand){
+   vehicle_k_sign=s->demand<0?-1:1;
+   vehicle_k_zero=now; /* FE retries cannot restart the injected wait. */
+  }
+#endif
   s->demand=cmd==0xfe?0:(f->data[1]?-1:1)*(f->data[4]*256+f->data[5]);
   assert(fabs(s->demand)<=25);
  }else if(cmd==0x3c){
   ack.dlc=4;ack.data[1]=3;ack.data[2]=1;ack.data[3]=0x6b;
  }else if(cmd==0x35||cmd==0x36||cmd==0x27){
   int raw=cmd==0x35?(int)lround(s->v):cmd==0x36?(int)lround(s->p):0;
+#ifdef TEST_VEHICLE_TAIL
+  if(id==5&&cmd==0x35&&vehicle_k_sign&&!raw&&!s->demand&&
+     (uint32_t)(now-vehicle_k_zero)<200u)raw=vehicle_k_sign;
+#endif
   unsigned n=cmd==0x36?4:2;
   ack.dlc=(uint8_t)(n+3);ack.data[1]=raw<0;
   for(unsigned j=0;j<n;j++)ack.data[2+j]=(uint8_t)((unsigned)abs(raw)>>(8*(n-1-j)));

@@ -75,7 +75,7 @@ def export_session(session, output):
                     markers.writerow({**row,**{k:payload.get(k) for k in markers.fieldnames if k not in common}})
                     summary['marker_rows']+=1
                 elif kind in ('tx_write','tx_error','tx_blocked','mechanism_fault',
-                              'control_state','lifecycle','operator_action','axis_receipt','wheel_recheck'):
+                              'control_state','lifecycle','operator_action','axis_receipt','wheel_recheck','reversal_timing'):
                     commands.writerow({**row,'kind':kind,'payload_json':json.dumps(payload,ensure_ascii=False)})
                     summary['command_rows']+=1
                 elif kind=='rx_line':

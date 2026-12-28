@@ -146,6 +146,28 @@ class RecordingTests(unittest.TestCase):
                          {"query":3,"compact":1,"status":1,"timeout":1})
         self.assertEqual(export_session(r.directory,self.root/"receipts")["linked"],live)
 
+    def test_measured_timing_is_advisory_and_exported_separately(self):
+        import csv
+        r = self.recorder()
+        r.record("control_state", dict(profile="EN1", axis_request=[650,130,130]))
+        for axis, risk, waited in (("J",True,294), ("K",True,None), ("J",False,None)):
+            r.record("reversal_timing", dict(axis=axis, risk=risk, hold_ms=557,
+                                           gap_ms=67, last_wait_ms=waited))
+        for axis, risk, gap in (("JK",True,50), ("X",True,20), ("K",1,55), ("L",True,-1)):
+            r.record("reversal_timing", dict(axis=axis, risk=risk, gap_ms=gap, hold_ms=440))
+        r.stop()
+        self.events(r)
+        live = r.snapshot()["linked"]
+        self.assertEqual(live["reversal_timing"],
+                         {"observed":[2,1,0], "short":[1,1,0], "late_j":1})
+        self.assertEqual(live["stop_events"], 0)
+        self.assertEqual(live["faults"], 0)
+        self.assertEqual(live["direction_changes"], [0,0,0])
+        output = self.root / "timing"
+        self.assertEqual(export_session(r.directory,output)["linked"],live)
+        with (output/"commands.csv").open(encoding="utf-8",newline="") as stream:
+            self.assertEqual(sum(row["kind"]=="reversal_timing" for row in csv.DictReader(stream)),7)
+
     def test_wheel_recheck_tracks_missing_ids_not_the_number_of_frames_or_success(self):
         import csv
         r = self.recorder()

@@ -462,6 +462,11 @@ class App:
                 self._reported_recorder = self.recorder
                 turns = '/'.join(map(str, diag['direction_changes']))
                 notes = ['记录有缺失'] if state['dropped'] or diag['overflows'] else []
+                timing = diag.get('reversal_timing')
+                if timing and any(timing['short']):
+                    risks = '/'.join(map(str, timing['short']))
+                    notes.append(f"J/K/L 换向行程偏小风险 {risks} 次，"
+                                 f"其中 J 停稳等待偏晚 {timing['late_j']} 次，按键估算")
                 reads = diag.get('wheel_rechecks')
                 if reads:
                     notes.append(f"轮反馈补读 {reads['cycles']} 轮，位置 {reads['position_batches']} 组，"
@@ -685,7 +690,11 @@ class App:
         self._control_timer(recent)
         if self.ctrl is not None:
             self.ctrl.feedback_session = object() if recent else None
-        self.reverse_hint = ReversalHint()
+        from mechanism_panel import LINK_AXIS_EFFORTS
+        measured = bool(recent and self.mechanisms.client.status.get("jh") == 1
+                        and self.speed_profile in ("linked", "fine")
+                        and self.mechanisms.parallel.axis_efforts == LINK_AXIS_EFFORTS)
+        self.reverse_hint = ReversalHint(measured=measured)
         if not on:
             self.binding.end()
         self._reset_planner()
@@ -757,9 +766,14 @@ class App:
                 or self.armed or self.test_wheel or self.unlock.pending
                 or panel.busy() or panel.bridge is not self.bridge or not panel.linked_available()
                 or not panel.parallel.status["ok"] or panel.parallel.status["vm"]
-                or not self._joint_neutral() or not self._ops_ready()):
+                or not self._joint_neutral()):
             self.var_profile.set(self.speed_profile if manual else "")
-            self.log("仅 EN1 可以切换模式。请先锁定整车、松开所有控制键，等待四轮和三轴停稳。")
+            self.log("切换模式需要 EN1，先锁定整车、松开所有控制键，等待四轮和三轴停稳。")
+            return
+        if not self._ops_ready():
+            # Keep the wheel-specific reason reported by _ops_ready. Never
+            # queue the selection while waiting for a new stationary proof.
+            self.var_profile.set(self.speed_profile)
             return
         if selection != self.speed_profile:
             self.speed_profile = selection

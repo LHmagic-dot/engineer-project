@@ -77,7 +77,8 @@ class EncoderLink:
                     ids = '、'.join(str(i+1) for i in range(4) if not mask & (1<<i))
                     return f'检查 ID {ids} 的{text}反馈', None
             if start and p.still != 15:
-                return '等待四轮零速和编码器停稳', None
+                ids = '、'.join(str(i+1) for i in range(4) if not p.still & (1<<i))
+                return f'等待 ID {ids} 的零速和编码器停稳确认，请保持松键', None
             if p.enabled != 15:
                 if start and allow_disabled:
                     return None, None  # May request enable, cannot bind to drive.

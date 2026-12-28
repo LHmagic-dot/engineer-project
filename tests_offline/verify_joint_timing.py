@@ -114,7 +114,7 @@ def isolation(exe):
     }
 
 
-def wire(exe, hold, phase, n=8, *, adverse=False, neutral=75):
+def wire(exe, hold, phase, n=8, *, adverse=False, neutral=75, observe=None):
     """Drive the C parser from current keys, with FIFO-delayed C acknowledgements."""
     step = (0, 55, 110)[phase % 3]
     start = 120 + phase
@@ -284,6 +284,10 @@ def wire(exe, hold, phase, n=8, *, adverse=False, neutral=75):
             "strict": sum(v >= (8 if i == 0 else 0.8) for v in values),
             "n": len(values),
         }
+    if observe is not None:
+        # A second host-only plant may consume an already validated trace.
+        # Its behaviour cannot feed back into the keyboard session above.
+        observe(tuple(events), dict(kw), rows)
     return {
         "key_up": by_key,
         "neutral": neutral,
