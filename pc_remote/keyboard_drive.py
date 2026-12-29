@@ -32,6 +32,8 @@ import x42s
 from sensor_view import ImuPanel, SensorWindow
 import ops_display
 import heading_assist
+import line_assist
+from line_monitor import Monitor
 import ops_guard
 from linked_unlock import LinkedUnlock, ReversalHint
 from canvas_frame import CanvasFrame
@@ -137,7 +139,8 @@ class App:
         self.root = root
         self.cfg = drive.DriveConfig.load(CONFIG_PATH)
         self.planner = drive.WheelTrajectory()
-        self.heading = heading_assist.HeadingAssist()
+        self.heading = line_assist.LineAssist()
+        self.lines = Monitor()
         self.binding = ops_guard.DriveBinding()
         self.sync = WheelSync()
         self._start_pending = True
@@ -195,7 +198,7 @@ class App:
             root.bind_all(str(i + 1), lambda e, i=i: self.set_gear(i))
         root.protocol('WM_DELETE_WINDOW', self.on_close)
         root.after(200, lambda: disable_ime(root))
-        self.log('EN1 连接后默认联动 40 RPM。停稳松键，按 Enter 解锁四轮和三轴。松手缓停，空格 / Esc 急停。')
+        self.log('连接后核对模式与速度，停稳松键后按 Enter 解锁四轮和三轴。松手缓停，空格 / Esc 急停。')
         root.after(self.tick_ms, self.tick)
 
     def _build_top(self):
@@ -228,6 +231,7 @@ class App:
         self.canvas.bind('<Button-1>', lambda e: self.canvas.focus_set())
         self.track = TrackPanel(body, self.log, RECORDING_ROOT / 'ops_tracks',
                                 self.canvas.focus_set)
+        self.track.on_clear = self.lines.clear
         options = ttk.Notebook(body, takefocus=False)
         options.pack(side='left', fill='y', padx=(10, 0))
         side = ttk.Frame(options, padding=(5, 4, 5, 2))
@@ -288,6 +292,7 @@ class App:
             row=3, column=0, columnspan=2, sticky='w', pady=(4, 0))
         self.profile_label = ttk.Label(model, text='连接后核对驾驶模式', foreground='#126459')
         self.profile_label.pack(anchor='w')
+        self.ops_tab = ops_display.OpsPanel(options)
 
     def _build_bottom(self):
         bottom = ttk.Frame(self.root, padding=(8, 0, 8, 8))
@@ -304,6 +309,8 @@ class App:
         self.btn_record.pack(side='left', padx=6)
         self.lbl_record = ttk.Label(row, text='未记录', width=29, anchor='w')
         self.lbl_record.pack(side='left', padx=6)
+        self.line_label = ttk.Label(row,text='',anchor='e',width=1,font=(FONT,10,'bold'))
+        self.line_label.pack(side='right',fill='x',expand=True,padx=5)
         marks = ttk.Frame(bottom)
         marks.pack(fill='x', pady=(5, 0))
         self.var_case = tk.StringVar(value='静止')
@@ -320,7 +327,7 @@ class App:
         ttk.Label(marks, text='备注').pack(side='left', padx=(6, 2))
         ttk.Entry(marks, textvariable=self.var_note, width=22).pack(side='left')
         ttk.Button(marks, text='打点', width=7, takefocus=False, command=self.add_marker).pack(side='left', padx=5)
-        self.ops_label = ttk.Label(bottom,text='四轮反馈    未连接',anchor='w')
+        self.ops_label = ttk.Label(bottom,text='四轮反馈    未连接',anchor='w',width=1)
         self.ops_label.pack(fill='x',pady=(6,0))
         self.txt = tk.Text(bottom, height=3, state='disabled')
         self.txt.pack(fill='x', pady=(8, 0))
@@ -341,6 +348,11 @@ class App:
         try:
             metadata = session_metadata(PROJECT_ROOT, self.bridge.port_name, asdict(self.cfg), self.bridge.sensor_supported)
             metadata['profile'] = 'EN1' if ops_guard.manual(self.bridge) else 'OP2'
+            if getattr(self.bridge,'ops50',False):
+                metadata.update(ops50=True, scope='EN1 + OPS50 manual keyboard drive',
+                                ops_axes='wire X forward, Y right at power-up. web X=wire Y, web Y=wire X',
+                                line_sign='positive left of travel, mm. yaw CCW deg',
+                                line_motors='[id,[host_s,count],[host_s,target,rpm],target] signed motor values')
             recorder = SessionRecorder(RECORDING_ROOT, metadata)
             self.recorder = recorder
             self._recorders.append(recorder)
@@ -441,9 +453,12 @@ class App:
             state['axis_release_required'] = self.mechanisms.release_required
             state['encoder_assist'] = {'span_counts':self.sync.span,'trim_rpm':self.sync.reduction.copy(),
                                        'samples':self.sync.samples,'state':self.sync.status()}
-        state['ops_assist'] = {'enabled': self.armed and not manual, 'target_mdeg': self.heading.ref,
+        state['ops_assist'] = {'enabled': self.armed and (not manual or getattr(self.bridge,'ops50',False)), 'target_mdeg': self.heading.ref,
                                'error_deg': self.heading.error, 'trim_rpm': self.heading.applied,
+                               'cross_mm': self.heading.cross_mm, 'cross_trim': self.heading.cross_applied,
                                'fallback': self.heading.reason}
+        if getattr(self.bridge,'ops50',False) and self.heading.engaged:
+            state['line_assist'] = self.heading.telemetry()
         if state != self._recorded_state and self._record_event('control_state', state):
             self._recorded_state = state
 
@@ -574,7 +589,10 @@ class App:
         port = self.var_port.get().strip()
         try:
             self.bridge = x42s.SlcanBridge(port)
-            self.bridge.open_channel(require_drive=True)
+            if getattr(self,'require_fused',False):
+                self.bridge.open_channel(require_drive=True,require_fused=True)
+            else:
+                self.bridge.open_channel(require_drive=True)
             self.ctrl = x42s.MotorController(self.bridge, list(drive.WHEEL_ID.values()), acc=self.cfg.acc, log=self.log)
         except Exception as e:
             self.log(f'连接失败：{e}')
@@ -586,12 +604,20 @@ class App:
         self.fault_archive_live = True
         self._reset_speed_profile()
         self.track.new_session()
+        if getattr(self.bridge,'ops50',False):
+            self.track.swap = True
+            self.lines = Monitor()
+            self.track.on_clear = self.lines.clear
+            self.track.guide = None
+            self.ops_tab.select()
+            if not (self.recorder and self.recorder.snapshot()['accepting']):
+                self.toggle_recording()
         self.sent = {mid: 0 for mid in self.sent}
         self.btn_conn.configure(text='断开')
         self.lbl_conn.configure(text=f'已连接 {port}', foreground='green')
         if ops_guard.manual(self.bridge):
-            self.profile_label.configure(text='EN1  ·  四轮与三轴')
-            self.log(f'已连接 {port}，按 Enter 一起解锁四轮和三轴。当前联动挡 {self._gear_rpm(self.gear)} RPM，J 0.065 rad/s，K/L 1.3 RPM。无 OPS 定位。')
+            self.profile_label.configure(text='EN1 + OPS 50 Hz' if getattr(self.bridge,'ops50',False) else 'EN1  ·  四轮与三轴')
+            self.log(f'已连接 {port}，按 Enter 一起解锁四轮和三轴。当前{SPEED_LABELS[self.speed_profile]} {self._gear_rpm(self.gear)} RPM。' + ('OPS 精细挡八向纠偏，松键停止，斜向可微调另一对轮。' if getattr(self.bridge,'ops50',False) else '无 OPS 定位。'))
         else:
             self.profile_label.configure(text='OP2  ·  单键平移自动保向')
             self.log(f'已连接 {port}，OP2 常联。等待四轮零速更新后按 Enter。X/Y 待外部标定。')
@@ -604,6 +630,10 @@ class App:
                 self.mechanisms.stop()
             except OSError:
                 pass
+        if getattr(self.bridge,'ops50',False):
+            self.lines.end(self._record_event)
+            self.track.guide = None
+            self.line_label.configure(text='')
         self._record_event('lifecycle', {'event': 'disconnect_requested'})
         was_connected = self.ctrl is not None
         self._set_armed(False)
@@ -756,7 +786,7 @@ class App:
         manual = ops_guard.manual(self.bridge)
         self._next_render = 0.0
         self.unlock.supply_notice = ""
-        self.speed_profile = "linked" if manual else "original"
+        self.speed_profile = ("fine" if getattr(self.bridge,"ops50",False) else "linked") if manual else "original"
         self.gear = 2 if manual else 1
         self.var_profile.set(self.speed_profile if manual else "")
         self.mechanisms.apply_speed_profile()
@@ -977,6 +1007,9 @@ class App:
             self.active = self.keys.actions()
             self._drive(sampled_at)
             self._record_control_state()
+            if getattr(self.bridge,'ops50',False) and self.ctrl:
+                self.lines.update(self.bridge, self.ctrl.motors, self.active, self.armed,
+                                  self._record_event, self._line_mode(), self.heading.cross_applied)
             # Poll keys and update targets independently of the heavier Tk plots.
             if ops_guard.manual(self.bridge):
                 if started < self._next_render:
@@ -985,6 +1018,7 @@ class App:
             self._refresh_recording()
             self._redraw()
             self.imu_panel.refresh(self.bridge)
+            self.ops_tab.refresh(self.bridge)
             manual = ops_guard.manual(self.bridge)
             if manual:
                 problem,_ = self.bridge.encoder_link.check()
@@ -998,7 +1032,17 @@ class App:
                 chart = tuple((w,drive.WHEEL_ID[w],self.cfg.reverse[w],
                                self.ctrl.motors[drive.WHEEL_ID[w]].recent_speed,
                                self.sync.reduction[w]) for w in drive.WHEELS)
-                self.track.manual(chart,feedback,self.armed or bool(self.test_wheel))
+                if getattr(self.bridge,'ops50',False):
+                    msg,color = ops_display.label(self.bridge)
+                    if problem:
+                        msg, color = problem+' · '+msg, '#a33724'
+                    else:
+                        msg = feedback+' · '+msg
+                    self.track.guide = self.lines.overlay()
+                    self.track.update(self.bridge, self.armed or bool(self.test_wheel))
+                    self._show_line()
+                else:
+                    self.track.manual(chart,feedback,self.armed or bool(self.test_wheel))
             else:
                 msg,color = ops_display.label(self.bridge)
                 self.track.update(self.bridge, self.armed or bool(self.test_wheel))
@@ -1011,8 +1055,8 @@ class App:
             elif self.track.playback:
                 msg = '离线回放    拖动轨迹进度条跳转  ·  右键轨迹区暂停或继续  ·  滚轮缩放  ·  不发送控制指令'
                 color = '#146258'
-            if self.armed and not manual:
-                msg += '    保向 ' + self.heading.status()
+            if self.armed and (not manual or getattr(self.bridge,'ops50',False)):
+                msg += '    ·    ' + self.heading.status()
                 if self.heading.reason:
                     color = '#A33724'
             self.ops_label.configure(text=msg,foreground=color)
@@ -1025,6 +1069,34 @@ class App:
         finally:
             interval = 20 if ops_guard.manual(self.bridge) else self.tick_ms
             self.root.after(max(1, interval-round(1000*(time.monotonic()-started))), self.tick)
+
+    def _line_mode(self):
+        if self.heading.engaged:
+            return self.heading.phase
+        if self.heading.reason or self.heading.ref is None:
+            return '监测'
+        return '限减' if self.heading.cross_applied else '保向'
+
+    def _show_line(self):
+        line = self.lines.current or self.lines.last
+        color = '#126459'
+        if self.armed and self.lines.zero_age is not None and self.lines.zero_age>=42:
+            msg = f'已连续 {int(self.lines.zero_age)} s 未更新零偏，请松键停稳，等“四轮零速更新”'
+            color = '#a33724'
+        elif not self.track.trace.live:
+            msg, color = '等待连续有效的 OPS 数据', '#99520a'
+        elif line and line['phase']=='数据中断':
+            msg, color = '数据中断，本段落点无效', '#a33724'
+        elif line:
+            x,y = ((end-start)/100 for start,end in zip(line['origin'],line['end']))
+            if self.track.swap:
+                x,y = y,x
+            msg = f"{line['keys']}  {line['phase']}   ΔX {x:+.1f}   ΔY {y:+.1f}   最大偏线 {line['peak']:.1f} mm"
+            if abs(line['cross'])>2 or line['phase']=='未确认停稳':
+                color = '#a33724'
+        else:
+            msg = 'WASD 单向或斜向平移   ·   偏线为正表示偏向行进方向左侧'
+        self.line_label.configure(text=msg,foreground=color)
 
     def _wheel_status(self):
         """A wheel feedback indicator only, never a grant or a station arrival."""
@@ -1093,14 +1165,17 @@ class App:
             self._strafe_start = (now, requested.copy(), self.active.copy())
         if self._fine_start is not None:
             keys, initial = self._fine_start
-            if self.active != keys or requested != initial:
+            if initial is None or self.active != keys or requested != initial:
                 self._fine_start = None
             elif shaped == initial:
                 # Seven recorded short approaches hit 12 RPM for exactly
                 # one scan before release. Qualify only the last 11 -> 12
                 # step. No deferred target: the next poll reads the keys
                 # again. Neutral bypasses this path and resets everything.
-                self._fine_start = None
+                # Keep the key identity for the stop-only check until
+                # the next chassis scan. None consumes this qualification
+                # now, so continued input still advances on that scan.
+                self._fine_start = (keys, None)
                 return {w: (11 if v > 0 else -11) for w, v in shaped.items()}
             return shaped
         if self._strafe_start is None:
@@ -1129,6 +1204,26 @@ class App:
         if 'right' in keys and age < (.15 if requested['LF'] == 40 else .11):
             launch['RF'] = -4
         return launch
+
+    def _fine_neutral(self):
+        """Only observe a straight fine-mode release between chassis scans.
+
+        The paired axis timer already checks the EN1 lease and sends its
+        own release first. Never publish a held key or renew its deadline
+        here. A real neutral runs the same guarded zero path as tick().
+        """
+        if (not self.armed or not self.ctrl or self.test_wheel
+                or self.speed_profile != "fine" or not ops_guard.manual(self.bridge)
+                or self._fine_start is None or self.active != self._fine_start[0]
+                or self.active not in ({"forward"}, {"back"})
+                or len(self.sent) != 4 or any(abs(v) != 11 for v in self.sent.values())):
+            return
+        sampled_at = time.monotonic()
+        if self.keys.actions():
+            return
+        self.active = set()
+        self._drive(sampled_at)
+        self._record_control_state()
 
     def _drive(self, sampled_at=None):
         now = time.monotonic()
@@ -1187,6 +1282,19 @@ class App:
                 self.speeds = zero
             else:
                 try:
+                    fused = bool(getattr(self.bridge,'ops50',False) and ops_guard.manual(self.bridge))
+                    path = (fused and self.speed_profile=="fine" and not balance
+                            and line_assist.supported(self.cfg,self.active,requested))
+                    if fused:
+                        signature = (frozenset(self.active),tuple(requested.items()),path)
+                        if self.heading.input_id not in (None,signature):
+                            # Continue from the actual trimmed output. Never snap
+                            # back to the untrimmed shape across key changes.
+                            if self.heading.used:
+                                self.planner.resume_from(self.speeds,requested,now)
+                            self.sync.reset()
+                            self.heading.reset()
+                        self.heading.input_id=signature
                     planned = self.planner.update(requested, now)
                     self.speeds = self._shape_launch(requested, planned, now)
                     motors = self.ctrl.motors
@@ -1196,8 +1304,16 @@ class App:
                     if ops_guard.manual(self.bridge):
                         if stopped:
                             stopped = self.bridge.encoder_link.check(start=True)[0] is None
-                        self.speeds = self.sync.apply(
-                            now, self.active, self.cfg, requested, self.speeds, motors, stopped)
+                        if path:
+                            self.speeds = self.heading.control(
+                                time.monotonic(),self.active,self.cfg,requested,self.speeds,self.bridge,motors,self.sync,stopped)
+                            if self.heading.line_fault:
+                                reason=self.sync.fault or self.heading.line_fault
+                                self.emergency_stop('OPS 纠偏保护 · '+reason)
+                                return
+                        else:
+                            self.speeds = self.sync.apply(
+                                now, self.active, self.cfg, requested, self.speeds, motors, stopped)
                         if self.sync.fault:
                             self.emergency_stop('四轮反馈异常 · '+self.sync.fault)
                             return
@@ -1208,11 +1324,11 @@ class App:
                             else:
                                 self.speeds = self._fine_balance.apply(
                                     now, self.active, self.cfg, requested, self.speeds, motors)
-                    else:
+                    if not path and (not ops_guard.manual(self.bridge) or fused):
                         self.speeds = self.heading.apply(
                             now, self.active, self.cfg, requested, self.speeds, self.bridge, stopped)
                         if self.heading.reason in heading_assist.FAULTS:
-                            self.emergency_stop('OPS ' + self.heading.reason, chassis_only=True)
+                            self.emergency_stop('OPS ' + self.heading.reason, chassis_only=not ops_guard.manual(self.bridge))
                             return
                 except ValueError as exc:
                     self.requested_speeds = zero
@@ -1304,6 +1420,22 @@ class App:
         c.create_rectangle(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2, outline='#90a4ae', width=2, fill='#263238')
         for w, (sx, sy) in {'LF': (-1, -1), 'RF': (1, -1), 'LR': (-1, 1), 'RR': (1, 1)}.items():
             self._draw_wheel(w, cx + sx * (bw / 2 + 20), cy + sy * (bh / 2 - 42), sx)
+        if getattr(self.bridge,'ops50',False):
+            age = self.lines.zero_age
+            warn = age is not None and age>=42
+            words = ('松键等零偏更新' if warn else
+                     '精细 · 八向纠偏' if self.speed_profile=='fine' and not self.cfg.strafe_swap
+                     and not self.cfg.strafe_a_pct and not self.cfg.strafe_d_pct
+                     and heading_assist.calibrated(self.cfg) and 8<=self._gear_rpm(self.gear)<=12
+                     else 'OPS · 轨迹监测')
+            c.create_text(cx,114,text=words,font=(FONT,10,'bold'),
+                          fill='#ff996d' if warn else '#7adacf')
+            if age is not None:
+                detail = f'零偏更新后 {int(age)} s' if age else '零偏已更新'
+                c.create_text(cx,135,text=detail,fill='#ffa279' if warn else '#abc4ca',font=(FONT,9))
+            if self.heading.engaged and not warn:
+                c.create_text(cx,228,text=f'纠偏 {self.heading.cross_applied:+d}  保向 {self.heading.applied:+d}',
+                              fill='#8cd8ff',font=(FONT,9))
         vx, vy, wz = drive.axes_from_actions(self.active) if self.armed else (0, 0, 0)
         if vx or vy:
             c.create_line(cx, cy, cx - vy * 45, cy - vx * 45, fill='#ffd54f', width=6, arrow='last', arrowshape=(14, 18, 7))
@@ -1393,10 +1525,17 @@ class App:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='键盘开车：用键盘控制四轮麦克纳姆小车')
-    parser.parse_args(argv)
+    parser.add_argument('--ops50',action='store_true',help='要求 EN1 和 50 Hz OPS 双重保护')
+    args = parser.parse_args(argv)
     root = tk.Tk()
     app = App(root)
-    if not app.track.show_linked(overview=True):
+    app.require_fused = args.ops50
+    if args.ops50:
+        root.title('智能搬运  |  整车遥控与 OPS 实时轨迹  ·  EN1 + OPS 50 Hz')
+        app.log('默认精细挡。连接自动记录，可点结束记录。蓝色虚线为目标，青色为实际轨迹，偏线正值表示向行进方向左侧偏。')
+        app.track.update(None,False)
+        app.ops_tab.select()
+    elif not app.track.show_linked(overview=True):
         app.track.compare(overview=True)
     root.mainloop()
 if __name__ == '__main__':

@@ -98,6 +98,8 @@ class Trace:
     def __init__(self):
         self.points = deque(maxlen=MAX_POINTS)
         self.part = 0
+        self.origin = None
+        self.fast = False
         self.previous = None
         self.state = '未连接'
         self.live = False
@@ -111,9 +113,10 @@ class Trace:
         if not bridge or not bridge.alive:
             self.pause('已断开' if self.points else '未连接')
             return
-        if not getattr(bridge,'ops_v2',False):
+        if not (getattr(bridge,'ops_v2',False) or getattr(bridge,'ops50',False)):
             self.pause('需要 OP2')
             return
+        self.fast = bool(getattr(bridge, "ops50", False))
         link = bridge.ops_link
         breaks, sample = link.read()
         if sample is None:
@@ -121,7 +124,7 @@ class Trace:
             return
         sent, a = sample
         elapsed = time.monotonic() - sent
-        if not a[12] or elapsed < 0 or ((a[0]-a[1]) & 0xffffffff) + 1000*elapsed >= MAX_AGE_MS:
+        if not a[12] or elapsed < 0 or ((a[0]-a[1]) & 0xffffffff) + 1000*elapsed >= (185 if self.fast else MAX_AGE_MS):
             self.pause('读数过期')
             return
         if not a[13]:
@@ -134,10 +137,14 @@ class Trace:
             step = (a[2]-seq) & 65535
             if not step and tick == a[1]:
                 return
-            if not (1 <= step <= 2 and 0 < ((a[1]-tick)&0xffffffff) <= 270):
+            dt = (a[1]-tick)&0xffffffff
+            if not ((1 <= step <= 12 and abs(dt - 20*step) <= 4)
+                    if getattr(bridge,'ops50',False) else (1 <= step <= 2 and 0 < dt <= 270)):
                 self.part += 1
         else:
             self.part += 1
+        if self.origin is None or self.origin[0] != (link, a[15]):
+            self.origin = ((link,a[15]),a[3]/100,a[4]/100)
         self.previous = (key,a[2],a[1])
         self.points.append(Point(self.part,a[15],a[1],a[2],a[3]/100,a[4]/100,
                                  a[5]/1000,a[6]/1000,a[8]/1000,a[9]/1000))
@@ -152,6 +159,13 @@ def timeline(points):
             dt = 300
         elapsed.append(elapsed[-1]+dt/1000)
     return elapsed
+
+
+def follows(previous, point):
+    # GUI samples a decimated 50 Hz stream. Sequence and MCU time must agree.
+    step = (point.seq-previous.seq)&65535
+    dt = (point.tick_ms-previous.tick_ms)&0xffffffff
+    return step == 1 or (2 <= step <= 12 and abs(dt-20*step) <= 4)
 
 
 def projection(points, swap, width, height, zoom, minimum=100):
@@ -214,6 +228,8 @@ class TrackPanel:
     def __init__(self, parent, log, folder, focus):
         self.log, self.folder, self.focus = log, folder, focus
         self.trace = Trace()
+        self.guide = None
+        self.on_clear = None
         self.playback = None
         self._key = None
         self._connected = self._driving = False
@@ -261,6 +277,7 @@ class TrackPanel:
     def new_session(self):
         self.exit_playback()
         self.trace.pause('等待 OP2')
+        self.trace.origin = None
         self.zoom = 1
         self._key = None
 
@@ -428,9 +445,12 @@ class TrackPanel:
         if self._driving or self.playback is not None or self.linked:
             return
         self.trace = Trace()
+        self.guide = None
+        if self.on_clear:
+            self.on_clear()
         self.zoom = 1
         self._key = None
-        self.log('已清空画面轨迹，设备坐标保持不变。')
+        self.log('已清空轨迹，下一有效点作为相对起点。设备原点不变。')
         self.focus()
 
     def save(self):
@@ -610,11 +630,13 @@ class TrackPanel:
             elif count == len(data):
                 state += ' · 完成'
         current = data[count-1] if count else None
-        key = (connected,driving,self.swap,self.zoom,state,count,current,live)
+        key = (connected,driving,self.swap,self.zoom,state,count,self.guide,current,live)
         if self._key == key:
             return
         self._key = key
         self._zoom_text()
+        if self.trace.fast and not self.playback:
+            self.buttons['换轴'].configure(text='协议轴' if self.swap else '网页轴')
         for label in ('换轴','全图'):
             self.buttons[label].configure(state='normal')
         for label in ('联动','对照','演示','实测','回放'):
@@ -634,19 +656,24 @@ class TrackPanel:
                           font=(family,size,'bold' if bold else 'normal'))
         now = points[-1] if points and live else None
         tone = GOLD if self.playback else TEAL if live else GOLD if points else MUTED
-        text(top,13,16,'OPS   位置轨迹',size=11,bold=True)
+        fast = self.trace.fast and not self.playback
+        title = ('OPS  ·  网页坐标' if self.swap else 'OPS  ·  协议坐标') if fast else 'OPS   位置轨迹'
+        text(top,13,16,title,size=11,bold=True)
+        if fast and now:
+            state = '在线  ·  序号 ' + str(now.seq)
         text(top,w-14,16,'●  '+state,tone,9,'e',True)
         x,y = now.xy(self.swap) if now else (None,None)
         axes = ('Y','X') if self.swap else ('X','Y')
         for col, (name, value, suffix) in enumerate((
                 (axes[0],x,' mm'),(axes[1],y,' mm'),('航向',now.heading_deg if now else None,'°'))):
             at = (14,160,310)[col]
-            text(top,at,39,name+suffix,MUTED)
+            if fast and col<2: name=('X','Y')[col]
+            text(top,at,36,name+suffix,MUTED)
             text(top,at,60,'—' if value is None else f'{value:+.2f}',
-                 GOLD if col==2 else FG,12,'w',True,True)
+                 GOLD if col==2 else FG,15 if fast else 12,'w',True,True)
 
         is_history = self.playback and self.playback[1]=='历史实测'
-        ox,oy,s,grid = projection(points,self.swap,w,h,self.zoom,4 if is_history else 100)
+        ox,oy,s,grid = projection(points,self.swap,w,h,self.zoom,4 if is_history else (40 if fast else 100))
         step = s*grid
         for center,extent,vertical in ((ox,w,True),(oy,h,False)):
             first = math.ceil(-center/step)
@@ -659,6 +686,22 @@ class TrackPanel:
                     text(p,pos,h-10,f'{k*grid:g}',MUTED,8,'center',mono=True)
                 if points and not vertical and 25<pos<h-26:
                     text(p,6,pos,f'{-k*grid:g}',MUTED,8,mono=True)
+        guide = self.guide if fast and now else None
+        if guide:
+            label, phase, gx, gy, dx, dy, along, cross, turn, peak, mode, trim, ex0, ey0 = guide
+            if self.swap:
+                gx, gy, dx, dy, ex0, ey0 = gy, gx, dy, dx, ey0, ex0
+            startx, starty = ox+gx*.01*s, oy-gy*.01*s
+            footx, footy = startx+dx*along*s, starty-dy*along*s
+            reach = max(w,h)*1.25
+            # Draw the reference even when the origin lies outside a zoomed view.
+            p.create_line(footx-dx*reach,footy+dy*reach,footx+dx*reach,footy-dy*reach,
+                          fill='#84baff',width=2,dash=(7,6),tags='target_line')
+            p.create_oval(startx-5,starty-5,startx+5,starty+5,outline='#84baff',width=2)
+            if abs(cross*s) >= 3:
+                p.create_line(footx,footy,ox+ex0*.01*s,oy-ey0*.01*s,
+                              fill='#ff986d',width=2,dash=(3,3),tags='normal_error')
+                p.create_rectangle(footx-3,footy-3,footx+3,footy+3,fill='#84baff',outline=PLOT)
         if not points:
             p.create_oval(w/2-19,h/2-48,w/2+19,h/2-10,outline='#3e6672',width=2)
             p.create_line(w/2-8,h/2-21,w/2,h/2-39,w/2+8,h/2-21,w/2,h/2-25,w/2-8,h/2-21,
@@ -674,7 +717,7 @@ class TrackPanel:
                 px,py=point.xy(self.swap)
                 pixel=(round(ox+s*px),round(oy-s*py))
                 if (previous is None or point.part != last_part or point.epoch != previous.epoch
-                        or ((point.seq-previous.seq)&65535) != 1
+                        or not follows(previous, point)
                         or not 0 < (point.tick_ms-previous.tick_ms)&0xffffffff <= 270):
                     coords=[]
                     segments.append(coords)
@@ -699,7 +742,9 @@ class TrackPanel:
             if now:
                 # Reflect both unit vectors along with the world axes. Raw
                 # heading and exported coordinates are always device-native.
-                yaw = math.radians(now.heading_deg)
+                # OPS50 world X/Y correspond to forward/right. Positive yaw
+                # turns left. The sensor integrates world position with raw yaw.
+                yaw = math.radians(-now.raw_deg if fast else now.heading_deg)
                 for angle,color,length in ((yaw+math.pi/2,GREEN,23),(yaw,GOLD,33)):
                     dx,dy=math.cos(angle),math.sin(angle)
                     if self.swap:
@@ -710,7 +755,14 @@ class TrackPanel:
             else:
                 p.create_oval(ex-5,ey-5,ex+5,ey+5,outline=MUTED,width=2)
                 text(p,w/2,18,'轨迹已暂停 · 保留历史点',GOLD,9,'center',True)
-        text(p,9,12,'↑ '+axes[1]+'    → '+axes[0],MUTED,9)
+        if guide:
+            p.create_rectangle(8,26,149,68,fill=BG,outline='#284853')
+            text(p,16,37,label+'  '+phase+'  ·  '+mode[:6],FG,9,bold=True)
+            p.create_line(16,56,37,56,fill='#84baff',width=2,dash=(4,3))
+            text(p,42,56,'目标',MUTED,8)
+            p.create_line(79,56,100,56,fill=TEAL,width=2)
+            text(p,105,56,'实测',MUTED,8)
+        text(p,9,12,'↑ Y    → X' if fast else '↑ '+axes[1]+'    → '+axes[0],MUTED,9)
         text(p,w-10,12,f'{grid:g} mm / 格',MUTED,8,'e')
         speed = math.hypot(now.vx_mm_s,now.vy_mm_s) if now else None
         if self.playback:
@@ -718,6 +770,21 @@ class TrackPanel:
             bottom.create_line(10,31,w-10,31,fill=GRID,width=3)
             bottom.create_line(10,31,end,31,fill=TEAL,width=3)
             bottom.create_oval(end-3,28,end+3,34,fill=TEAL,outline='')
+        if guide:
+            text(bottom,11,17,f'沿线 {along:+.1f} mm',TEAL,10,bold=True)
+            text(bottom,161,17,f'偏线 {cross:+.1f} mm','#ff986d' if abs(cross)>2 else FG,10,bold=True)
+            text(bottom,w-12,17,f'偏航 {turn:+.2f}°',GOLD,10,'e',True)
+            return
+        if fast:
+            if now and self.trace.origin:
+                _,x0,y0 = self.trace.origin
+                if self.swap: x0,y0=y0,x0
+                text(bottom,12,17,f'ΔX {x-x0:+.2f}',TEAL,11,bold=True,mono=True)
+                text(bottom,151,17,f'ΔY {y-y0:+.2f}',TEAL,11,bold=True,mono=True)
+                text(bottom,w-12,17,f'{speed:.1f} mm/s',FG,10,'e',True,True)
+            else:
+                text(bottom,12,17,'当前位姿不可用  ·  灰色轨迹仅供回看',GOLD,9)
+            return
         text(bottom,12,17,f'{len(points)} 点',FG,9,bold=True)
         text(bottom,92,17,'速度 —' if speed is None else f'{speed:.1f} mm/s',MUTED,9)
         text(bottom,238,17,'➜ +X',GOLD,9)

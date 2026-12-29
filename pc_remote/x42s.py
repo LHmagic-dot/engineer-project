@@ -26,6 +26,7 @@ class SlcanBridge:
     # Legacy offline bridge adapters may implement only the original L2 interface.
     ops_v2 = ops_supported = ops_trip = encoder_v1 = False
     ops_sample = None
+    ops50 = False
 
     def __init__(self, port, baud=115200):
         self.port_name = port
@@ -142,7 +143,7 @@ class SlcanBridge:
             self.wheel_timeout = True
             return
         if line.startswith('OP2'):
-            if self.ops_v2:
+            if self.ops_v2 or self.ops50:
                 self.ops_sample = self.ops_link.accept(line)
             return
         if line.startswith('OP1,'):
@@ -208,7 +209,10 @@ class SlcanBridge:
                 self._reply_cv.wait(left)
 
     # ----------------------------------------------------------- public API
-    def open_channel(self, *, require_ops=False, require_drive=False):
+    def open_channel(self, *, require_ops=False, require_drive=False, require_fused=False):
+        self.ops50 = False
+        if require_fused:
+            require_drive = True
         self._write("\r\r")
         time.sleep(0.05)
         version = self._command("V", "V")
@@ -222,6 +226,8 @@ class SlcanBridge:
                                           'L LEGACY_DISABLED OPS_USE_P?'),timeout=.3)
             if answer not in wanted:
                 raise BridgeError('需要带停车保护的四轮固件（'+' / '.join(wanted)+'），未打开 CAN')
+        if require_fused and (answer != 'LENC1G' or self._command('L3','L',timeout=.3) != 'LENC1OPS50'):
+            raise BridgeError('需要 EN1 + OPS 50 Hz 固件，未打开 CAN')
         self._channel_started = True
         self._command("C", "")
         self._command("S6", "")
@@ -249,12 +255,24 @@ class SlcanBridge:
             self.ops_v2 = False
             raise BridgeError('四轮固件复核失败，禁止驾驶')
         self.encoder_v1 = reply == 'LENC1G'
+        if require_fused:
+            if self._command('LG','LG,',timeout=.3) != 'LG,OK':
+                raise BridgeError('主控拒绝绑定 OPS，禁止驾驶')
+            self.ops_link = ops_display.OpsLink(fast=True)
+            self.ops50 = self.ops_supported = True
+            self._pose_due = 0.0
 
     def poll_ops(self):
         if self.encoder_v1:
             query = self.encoder_link.request()
             if query is not None:
                 self._write(query)
+            if self.ops50 and time.monotonic() >= self._pose_due:
+                # One snapshot per 100 ms, after the priority EN1 query.
+                query = self.ops_link.request(skip_pending=True)
+                if query is not None:
+                    self._pose_due = time.monotonic() + .080
+                    self._write(query)
         elif self.ops_v2:
             query = self.ops_link.request(skip_pending=True)
             if query is not None:

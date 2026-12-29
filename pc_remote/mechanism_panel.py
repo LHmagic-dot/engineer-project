@@ -753,6 +753,10 @@ class MechanismPanel:
                 self.client.tick(now)
                 linked_keys = manual(bridge) and self.app.armed and not self.mouse_session
                 self.parallel.tick(time.monotonic(), prompt_edges=linked_keys)
+                if linked_keys and self.app.armed:
+                    self.app._fine_neutral()
+                    if not self.app.armed:
+                        return
                 # Never put diagnostic reporting ahead of a key release.
                 if timing:
                     for observation in timing:

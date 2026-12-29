@@ -5,9 +5,17 @@ import threading
 import time
 
 
+def cadence(step, delta, fast):
+    # Host reads snapshots. MCU frames and sensor sequence must advance together.
+    if fast:
+        return 1 <= step <= 9 and abs(delta - 20*step) <= 4
+    return 1 <= step <= 2 and 65*step <= delta <= 135*step
+
+
 class OpsLink:
     """One outstanding query. A missed/invalid response breaks continuity."""
-    def __init__(self):
+    def __init__(self, fast=False):
+        self.fast = fast
         self._lock = threading.Lock()
         self._token = secrets.randbits(16)
         self._sent = None
@@ -52,8 +60,8 @@ class OpsLink:
             # repeated replies to make a frozen sensor eternally fresh.
             return (self._progress is not None and sent - self._progress < .230
                     and a[1:12] == prev[1:12] and a[16] == prev[16])
-        return (step <= 2 and (a[16] - prev[16]) & 0xffffffff == step
-                and 65 * step <= delta <= 135 * step)
+        return ((a[16] - prev[16]) & 0xffffffff == step
+                and cadence(step, delta, self.fast))
 
     def accept(self, line):
         with self._lock:
@@ -107,7 +115,7 @@ def label(bridge):
         return 'OPS    未连接','#506070'
     if not getattr(bridge,'ops_supported',False) and not getattr(bridge,'ops_sample',None):
         return 'OPS    当前固件未提供 OPS 遥测','#975515'
-    sample=(bridge.ops_link.read()[1] if getattr(bridge,'ops_v2',False)
+    sample=(bridge.ops_link.read()[1] if getattr(bridge,'ops_v2',False) or getattr(bridge,'ops50',False)
             else getattr(bridge,'ops_sample',None))
     if not sample:
         return 'OPS    等待有效的 PB11 数据','#975515'
@@ -118,8 +126,56 @@ def label(bridge):
     state=('保持静止 · 核验零偏' if not a[13] else
            ['沿用最近零偏','静止估计','四轮零速更新'][a[14]])
     corrected=f'{a[6]/1000:+.3f}°' if a[13] else '待估计'
-    mode = 'OPS' if getattr(bridge,'ops_v2',False) else 'OPS 只读'
+    mode = 'EN1 + OPS' if getattr(bridge,'ops50',False) else ('OPS' if getattr(bridge,'ops_v2',False) else 'OPS 只读')
+    if getattr(bridge,'ops50',False):
+        return (f'OPS  协议 X {a[3]/100:+.2f}  Y {a[4]/100:+.2f} mm  ·  {state}  ·  {age:.0f} ms'
+                if age < 185 else 'OPS 已过期，等待新数据'), ('#00695C' if a[13] and age < 185 else '#975515')
     msg=(f'{mode}  待标定 X {a[3]/100:+.2f}   Y {a[4]/100:+.2f} mm     '
          f'原始 {a[5]/1000:+.3f}°    补偿 {corrected}     {state}     '
          f'{age:.0f} ms    段 {a[15]}    断序 {a[17]}   CRC {a[18]}   拒收 {a[19]}')
     return msg,'#00695C' if a[13] and age<230 else '#975515'
+
+class OpsPanel:
+    """Device-native values, plus the axis mapping used by the supplied web app."""
+    def __init__(self, notebook):
+        from tkinter import ttk
+        self.notebook = notebook
+        self.frame = ttk.Frame(notebook, padding=(10,6))
+        notebook.add(self.frame, text=' OPS ')
+        self.rows = []
+        for name in ('链路状态','网页 X / Y   ·   mm','协议 X / Y   ·   mm',
+                     '原始 / 补偿航向   ·   °','网页 Vx / Vy   ·   mm/s',
+                     '网页 Ax / Ay   ·   mm/s²','帧数 / 断序 / CRC 错误','拒收 / 超时 / 接口错误'):
+            ttk.Label(self.frame,text=name,foreground='#526679').pack(anchor='w')
+            value = ttk.Label(self.frame,text='—',font=('Microsoft YaHei UI',10,'bold'),
+                              foreground='#104d54',width=24)
+            value.pack(anchor='w',pady=(0,4))
+            self.rows.append(value)
+        ttk.Label(self.frame,text='网页 X = 协议 Y，网页 Y = 协议 X。\n导出保留协议轴，换轴不影响控制。',
+                  foreground='#526679',font=('Microsoft YaHei UI',9)).pack(anchor='w')
+        self.refresh(None)
+
+    def select(self):
+        self.notebook.select(self.frame)
+
+    def refresh(self,bridge):
+        if self.notebook.select() != str(self.frame):
+            return
+        link = getattr(bridge,'ops_link',None)
+        sample = link.read()[1] if link and bridge.alive else None
+        rows = ['等待连接' if not bridge else '等待有效数据'] + ['—']*7
+        if sample:
+            stamp,a = sample
+            age = ((a[0]-a[1])&0xffffffff) + (time.monotonic()-stamp)*1000
+            rows[6:] = [' / '.join(str(n) for n in a[i:i+3]) for i in (16,19)]
+            if a[12] and 0 <= age < (185 if getattr(bridge,'ops50',False) else 230):
+                def pair(i,j,scale):
+                    return f'{a[i]/scale:+.2f}  /  {a[j]/scale:+.2f}'
+                rows[:6] = [f'在线  ·  {age:.0f} ms',pair(4,3,100),pair(3,4,100),
+                            f'{a[5]/1000:+.3f}  /  '+(f'{a[6]/1000:+.3f}' if a[13] else '校准中'),
+                            pair(9,8,1000),pair(11,10,1000)]
+            else:
+                rows[0]='数据过期或中断'
+        for widget,text in zip(self.rows,rows):
+            if widget.cget('text')!=text:
+                widget.configure(text=text)

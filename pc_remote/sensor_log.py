@@ -38,6 +38,8 @@ def session_metadata(project, port, drive_config, sensor_supported):
     hashes = {}
     for rel in ('pc_remote/drive.py','pc_remote/drive_config.json','pc_remote/x42s.py',
                 'pc_remote/keyboard_drive.py','pc_remote/sensor_log.py',
+                'pc_remote/line_monitor.py','pc_remote/line_assist.py','pc_remote/heading_assist.py',
+                'pc_remote/ops_track.py','pc_remote/ops_display.py',
                 'pc_remote/mechanism_client.py','pc_remote/mechanism_panel.py',
                 'pc_remote/parallel_client.py','pc_remote/linked_unlock.py',
                 'pc_remote/ops_guard.py','pc_remote/encoder_link.py','pc_remote/wheel_sync.py',

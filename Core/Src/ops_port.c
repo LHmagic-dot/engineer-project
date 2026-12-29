@@ -3,12 +3,33 @@
 #include "uart_io.h"
 #include "board_CAN2_1M_X35_ID5_X28_ID6_DM4310_MANUAL_JOG.h"
 #include <stdio.h>
-#if RC_LEGACY_IMU_ENABLED || !RC_OPS_INSTALLED
+/* EN1 owns the only drive gate. Compile the same PB11 acquisition path
+ * in its own namespace, with no authority to grant wheel motion. */
+#if RC_EN1_OPS
+#define OpsPort_Init Observer_Init
+#define OpsPort_NewSession Observer_NewSession
+#define OpsPort_Wheel Observer_Wheel
+#define OpsPort_Position Observer_Position
+#define OpsPort_Service Observer_Service
+#define OpsPort_Get Observer_Get
+#define OpsPort_Print Observer_Print
+#define OpsPort_Reply Observer_Reply
+#define OpsPort_DriveReady Observer_DriveReady
+#endif
+#if RC_LEGACY_IMU_ENABLED || (!RC_OPS_INSTALLED && !RC_EN1_OPS)
 #error "OPS owns USART3. Disable legacy nav and enable OPS."
 #endif
 /* Foreground only. DMA1 Stream1 ch4 (not USART2 Stream5). 2048 bytes at
    921600 8N1 last >22 ms even on a continuously busy wire. Timeout rather
    than accepting ambiguous data if service falls behind. No TX on PB10. */
+#if RC_EN1_OPS
+/* Mounted 50 Hz hardware. The 10 Hz OP2 build retains its original limits. */
+#define POSE_MAX_AGE 80u
+#define POLL_MAX_AGE 190u
+#else
+#define POSE_MAX_AGE 230u
+#define POLL_MAX_AGE 230u
+#endif
 #define RING 2048u
 #define D DMA1_Stream1
 #define U USART3
@@ -35,11 +56,11 @@ static bool wheels_fresh(uint32_t now){
 static bool usable(uint32_t now){
     const OpsView *v=&state.view;
     return CanBridge_IsOpen() && v->live && v->calibrated &&
-           now-v->at<230u && now-state.learned_at<60000u &&
+           now-v->at<POSE_MAX_AGE && now-state.learned_at<60000u &&
            wheels_fresh(now) && !CanBridge_WheelTimeoutMask();
 }
 bool OpsPort_DriveReady(uint32_t now){
-    if(!qualified || proof_epoch!=state.view.epoch || now-proof_at>=230u || !usable(now)){
+    if(!qualified || proof_epoch!=state.view.epoch || now-proof_at>=POLL_MAX_AGE || !usable(now)){
         qualified=false;
         return false;
     }

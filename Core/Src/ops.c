@@ -143,6 +143,13 @@ static void check_noise(Ops *s,const OpsRaw *a,uint32_t ms,uint32_t dt,int32_t y
         v->learning=OPS_WHEELS_ZERO;
     }
 }
+static bool training_period(uint32_t dt){
+#if RC_EN1_OPS
+    return dt>=16u && dt<=24u;
+#else
+    return dt>=65u && dt<=135u;
+#endif
+}
 static void update(Ops *s,OpsRaw a,uint32_t ms,OpsQuiet rest){
     OpsView *v=&s->view;
     v->frames++;
@@ -165,6 +172,10 @@ static void update(Ops *s,OpsRaw a,uint32_t ms,OpsQuiet rest){
         int32_t dyaw=wrap((int64_t)a.yaw1000-v->raw.yaw1000);
         float dx=(float)(a.x100-v->raw.x100),dy=(float)(a.y100-v->raw.y100);
         float lim=500.f+300.f*dt;
+#if RC_EN1_OPS
+        /* Do not silently interpret a rate change as ordinary decimation. */
+        if(!training_period(dt)){v->reject++;end_segment(s);return;}
+#endif
         if(!dt || dx*dx+dy*dy>lim*lim || fabsf((float)dyaw)>500.f+410.f*dt){
             v->reject++;end_segment(s);return;
         }
@@ -177,14 +188,14 @@ static void update(Ops *s,OpsRaw a,uint32_t ms,OpsQuiet rest){
         if(strong)rest=OPS_WHEELS_ZERO; /* OP2 wire values stay 0/1/2. */
         bool still=rest!=OPS_NO && speed2<=15000.f*15000.f && dx*dx+dy*dy<=36.f;
         bool acquired=false;
-        if(!v->calibrated && strong && still && dt>=65u && dt<=135u &&
+        if(!v->calibrated && strong && still && training_period(dt) &&
            fabsf((float)dyaw)<=3.f+.090f*dt){
             acquired=cold_bias(s,&a,ms,dyaw);
         }else s->cold.active=false;
         /* Track residual drift only with the same proof used for acquisition.
            Keep ordinary idle learning on its original absolute limits. */
         float predicted=s->elevated?v->bias_mdeg_s*.001f:0.f;
-        bool calm=still && (!s->elevated || (strong && dt>=65u && dt<=135u)) &&
+        bool calm=still && (!s->elevated || (strong && training_period(dt))) &&
                   fabsf((float)dyaw-predicted*dt)<=3.f+.022f*dt;
         if(!calm || rest!=s->quiet){s->quiet=0;v->learning=0;}
         if(acquired && calm)v->learning=OPS_WHEELS_ZERO;

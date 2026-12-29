@@ -39,7 +39,16 @@ def _manual_check(bridge, **kw):
     if (not bridge.alive or getattr(bridge,'ops_v2',False)
             or getattr(bridge,'wheel_timeout',False) or getattr(bridge,'ops_trip',False)):
         return '四轮保护已触发，请停稳后断开重连', None
-    return bridge.encoder_link.check(**kw)
+    issue, proof = bridge.encoder_link.check(**kw)
+    if issue or not getattr(bridge, 'ops50', False):
+        return issue, proof
+    reading = heading_assist.feedback(bridge, time.monotonic())
+    if not reading:
+        return '等待有效的 OPS 50 Hz 补偿航向', None
+    segment, row = reading
+    if kw.get('start') and row[14] != 2:
+        return '等待 OPS 四轮零速更新', None
+    return None, (proof, bridge.ops_link, segment) if proof else None
 
 
 def startup(bridge, *, allow_disabled=False):

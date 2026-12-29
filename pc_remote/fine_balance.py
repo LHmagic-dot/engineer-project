@@ -72,7 +72,7 @@ class FineMemory:
             del self.samples[sign]
         # Only credit actual dwell, capped to the intended trim. The
         # 0.75 factor damps the estimate if the brake absorbs part of it.
-        raw = {k: progress[k] + min(.076, spent[k]) * .75 * (65536 / 60)
+        raw = {k: progress[k] + min(.060, spent[k]) * .75 * (65536 / 60)
                for k in WHEEL_ID}
         tail = min(raw.values())
         record = (now, {w: v - tail for w, v in raw.items()})
@@ -83,12 +83,23 @@ class FineMemory:
         records = self.samples.get(sign, [])
         if len(records) != 2 or not all(0 <= now - at <= 150 for at, _ in records):
             return {}
-        # Only the common lead qualifies. Ignore differences below ~one
-        # scan's worth of correction, and bound the dwell to four scans.
+        # The measured 56..82 count pairs did not reproduce their leader.
+        # Require two substantial spans with the same leading and trailing
+        # wheels, allowing one scan of uncertainty on either end. This is
+        # measured on settled encoders, never a rank of moving UART replies.
+        a, b = (x for _, x in records)
+        top_a, top_b = max(a.values()), max(b.values())
+        if (min(top_a, top_b) < 96
+                or not any(top_a-a[w] <= 24 and top_b-b[w] <= 24 for w in WHEEL_ID)
+                or not any(max(a[w], b[w]) <= 24 for w in WHEEL_ID)):
+            return {}
         result = {}
         for w in WHEEL_ID:
-            lead = min(x[w] for _, x in records)
-            result[w] = min(.076, .85 * (lead - 12) * 60 / 65536) if lead >= 32 else 0
+            lead = min(a[w], b[w])
+            # The last wheel may itself be an outlier. A wheel below
+            # midspan in either stop should not be slowed as its peer.
+            ahead = 2*a[w] >= top_a and 2*b[w] >= top_b
+            result[w] = min(.060, .85 * (lead - 12) * 60 / 65536) if ahead else 0
         return result
 
 
@@ -178,7 +189,7 @@ class FineBalance:
         for w in self.held:
             self.spent[w] += elapsed
         self.held = {w for w, seconds in self.delay.items()
-                     if self.scans < 4 and now - self.edge < seconds}
+                     if self.scans < 3 and now - self.edge < seconds}
         self.scans += 1
         if not self.held:
             return base

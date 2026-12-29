@@ -171,6 +171,9 @@ static void handle_line(const char *s, unsigned n)
   case 'P': {
     uint32_t token;
     if (n == 2u && s[1] == '?') OpsPort_Print();
+#if RC_EN1_OPS
+    else if (n == 6u && s[1] == '2' && parse_hex(s+2,4,&token)) Observer_Reply((uint16_t)token);
+#endif
     else if (n == 6u && s[1] == DRIVE_QUERY && parse_hex(s+2,4,&token)) OpsPort_Reply((uint16_t)token);
     else reply_bell();
     break;
@@ -204,6 +207,10 @@ static void handle_line(const char *s, unsigned n)
   }
   case 'E': handle_diag(); break;
   case 'L':
+#if RC_EN1_OPS
+    if(n==2u && s[1]=='3'){Uart1_Puts("LENC1OPS50\r");break;}
+    if(n==2u && s[1]=='G'){Uart1_Puts(EncoderPort_BindOps()?"LG,OK\r":"LG,NO\r");break;}
+#endif
     if(!RC_LEGACY_IMU_ENABLED){Uart1_Puts(DRIVE_LINK);break;}
     if (n == 1u) NavIo_PrintDiagnostics();
     else if (n == 2u && s[1] == '?') Uart1_Puts("LNAV1\r");
