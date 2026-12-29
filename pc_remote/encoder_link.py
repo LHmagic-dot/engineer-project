@@ -64,6 +64,19 @@ class EncoderLink:
                     self._version += 1
             self._sample = (sent,p)
 
+    def observed_still_mask(self, after):
+        """Display only. Never issue a query, authorize drive or mutate a lease."""
+        with self._lock:
+            now = time.monotonic()
+            if self._sample is None or (self._pending is not None
+                    and not 0 <= now - self._pending < .080):
+                return None
+            sent, p = self._sample
+            if (not after < sent <= now or now - sent >= .230 or not p.granted
+                    or p.speed & p.position & p.healthy & p.enabled != 15):
+                return None
+            return p.still
+
     def check(self, *, start=False, allow_disabled=False):
         with self._lock:
             now = time.monotonic()

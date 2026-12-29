@@ -61,6 +61,62 @@ def linked(ready="07", enabled=True):
 
 
 class MeasuredTimingTest(unittest.TestCase):
+    def test_released_wheel_feedback_is_live_and_read_only(self):
+        with linked() as (app, panel, br, ctrl, clock, held, writes, update):
+            app.armed = True
+            app.active = set()
+            app._wheel_release = clock()
+
+            def sample(dt):
+                clock.advance(dt)
+                feed_healthy(ctrl)
+                br.encoder_link.accept(en(br.encoder_link, round(clock() * 1000)))
+
+            self.assertIn("缓停", app._wheel_status())
+            sample(.08)
+            self.assertIn("缓停", app._wheel_status())
+            sample(.10)
+            initial = writes[:]
+            self.assertEqual("四轮反馈稳定", app._wheel_status())
+            self.assertEqual(writes, initial)
+            # One moving encoder invalidates a still mask from an earlier poll.
+            from test_keyboard_drive import feed_position, feed_speed
+            clock.advance(.09)
+            feed_position(ctrl, 2, 70)
+            self.assertIn("ID 2", app._wheel_status())
+            feed_speed(ctrl, 4, 1)
+            self.assertIn("缓停", app._wheel_status())
+            sample(.10)
+            sample(.10)
+            clock.advance(.01)
+            br.encoder_link.accept(en(br.encoder_link,round(clock()*1000),"F,F,F,F,B,1"))
+            self.assertIn("ID 3", app._wheel_status())
+            version = br.encoder_link._version
+            clock.advance(.24)
+            self.assertNotIn("稳定", app._wheel_status())
+            self.assertEqual(version, br.encoder_link._version)
+            app._set_armed(False)
+            self.assertIsNone(app._wheel_release)
+            self.assertEqual(app._wheel_status(), app.sync.status())
+
+    def test_past_en1_proof_cannot_back_a_new_stop(self):
+        with linked() as (app, panel, br, ctrl, clock, held, writes, update):
+            app.armed = True
+            app.active = set()
+            app._wheel_release = clock()
+            original = writes[:]
+            for dt in (.08, .10):
+                clock.advance(dt)
+                feed_healthy(ctrl)
+            self.assertNotIn("稳定", app._wheel_status())
+            self.assertEqual(writes, original)
+            clock.advance(.01)
+            br.encoder_link.accept(en(br.encoder_link, round(clock() * 1000)))
+            self.assertIn("稳定", app._wheel_status())
+            app.active = {"forward"}
+            self.assertEqual(app._wheel_status(), app.sync.status())
+            self.assertEqual(writes, original)
+
     def test_measured_release_returns_one_observation_per_reversing_axis(self):
         from linked_unlock import ReversalHint
         hint = ReversalHint(measured=True)
@@ -151,6 +207,7 @@ class MeasuredTimingTest(unittest.TestCase):
             return hint.text(on+hold)
         self.assertIn("J/K/L", result(.075,.45))
         self.assertIn("0.2", result(.075,.45))
+        self.assertIn("0.55", result(.075,.45))
         self.assertFalse(result(.2,.45))
         self.assertFalse(result(.175,.45))
         self.assertFalse(result(.075,.55))

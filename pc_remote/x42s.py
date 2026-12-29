@@ -338,6 +338,7 @@ class MotorState:
         self.rpm = None
         self.position = None        # accumulated counts, signed
         self.position_sample = None # immutable (rx time, counts) for synchronous batches
+        self.position_pair = (None, None)  # read-only coast display
         self.status_h = None        # 0x3C byte 1: encoder/calibration/protection flags
         self.status_m = None        # 0x3C byte 2: enable/in-position/stall flags
         # Single serial reader publishes immutable samples for GUI fault snapshots.
@@ -586,7 +587,9 @@ class MotorController:
             p = int.from_bytes(data[2:6], "big")
             m.position = -p if data[1] else p
             m.position_at = time.monotonic()
-            m.position_sample = (m.position_at,m.position)
+            current = (m.position_at, m.position)
+            m.position_pair = (m.position_sample, current)
+            m.position_sample = current
         elif code == READ_STATUS and len(data) == 4 and checksum_ok:
             m.status_h, m.status_m = data[1], data[2]
             m.status_at = time.monotonic()

@@ -532,6 +532,7 @@ bool DM_ManualJog(DM_Controller *m,float velocity,uint32_t now){
 #if DM_LINKED_JOG
   if(!DM_JogSettled(m,now))return false;
   m->linked_reversal=linked_reverse(m,velocity,now);
+  m->lag_trim=0;m->lag_debt=0;m->lag_active=false;
 #endif
   /* Resume from the measured angle without disabling or replaying old speed. */
   m->jog_hold=m->point_arrived=m->intent_latched=false;
@@ -558,6 +559,46 @@ bool DM_ManualJog(DM_Controller *m,float velocity,uint32_t now){
 #endif
  m->manual_velocity=velocity;m->manual_ms=now;return true;
 }
+#if DM_LINKED_JOG
+/* The native speed loop can accumulate torque as the rotor lags, then
+ * break away in a few 10 ms frames. Reduce only a running EN1 0.065 jog.
+ * Keep the planner and the position safety envelope conservative. Neither
+ * the feedback values nor any of the protection comparisons are filtered. */
+static float damp_linked_lag(DM_Controller *m,float next,uint32_t now){
+ const float sign=next<0?-1.f:1.f;
+ const float nominal=fabsf(next);
+ uint32_t dt=now-m->target_at;
+ if(m->manual_cancel||m->point_active||m->jog_hold||!m->have_feedback||
+    m->feedback.status!=1||m->manual_velocity!=m->config.velocity||
+    fabsf(m->manual_velocity-sign*.065f)>=1e-6f||nominal<.045f||
+    dt>DM_MAX_GAP_MS){
+  m->lag_trim=0;m->lag_active=false;m->lag_debt=0;return next;
+ }
+ float torque=sign*m->feedback.torque;
+ float speed=sign*m->feedback.velocity;
+ float command=sign*m->command_velocity;
+ /* A 250 ms refractory period missed another rise just 110 ms after
+  * the preceding one. Integrate submitted relief instead. rad/s * ms
+  * is mrad. Charge the previous interval, never a future sample.
+  * Reserve headroom for the exit slew. A non-triggering interval
+  * replenishes at 0.65 mrad/s, without saving up any extra credit. */
+ m->lag_debt=fmaxf(0.f,m->lag_debt+(m->lag_trim-.00065f)*(float)dt);
+ bool fresh=(uint32_t)(now-m->last_rx)<=15u;
+ bool lag=fresh&&speed>.003f&&speed<command-.012f&&torque>=(sign>0?.105f:.14f);
+ if(!m->lag_active&&lag&&m->lag_debt<.44f){
+  m->lag_active=true;m->lag_at=now;
+ }
+ bool reduce=m->lag_active&&fresh&&m->lag_debt<.54f&&
+             ((uint32_t)(now-m->lag_at)<20u||lag||
+              (torque>=.185f&&speed>0&&speed<nominal));
+ if(!reduce)m->lag_active=false;
+ float trim=reduce?fminf(.010f,m->lag_trim+.00045f*dt):fmaxf(0,m->lag_trim-.00020f*dt);
+ if(m->lag_trim>0&&trim<m->lag_trim)
+  trim=fmaxf(trim,fminf(m->lag_trim,nominal-command-.000699f*dt));
+ m->lag_trim=trim;
+ return sign*(nominal-trim);
+}
+#endif
 void DM_Poll(DM_Controller *m,uint32_t now){
  m->now=now;
  if(m->state==DM_IDLE||m->state==DM_DONE){m->last_poll=now;return;}
@@ -626,6 +667,9 @@ void DM_Poll(DM_Controller *m,uint32_t now){
     if(!VR_Advance(&m->remote_filter,goal,now-m->target_at,.08f,&ref)){DM_Emergency(m,DM_BAD_CONFIG,now);return;}
     m->target_position+=ref.displacement;next=ref.velocity;
    }
+#if DM_LINKED_JOG
+   next=damp_linked_lag(m,next,now);
+#endif
   }else
 #endif
   {float rate=(fabsf(goal)>fabsf(m->command_velocity)?m->native_accel:-m->native_decel)*1000/m->gear_ratio;

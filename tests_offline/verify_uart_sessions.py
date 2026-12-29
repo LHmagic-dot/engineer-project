@@ -127,13 +127,13 @@ def replay(exe, root, case):
         == checks.get("status", 0) + checks.get("compact", 0),
         (case, "unmatched early queries", checks),
     )
-    if case in ("joint45", "joint55", "endurance"):
+    if case in ("joint45", "joint55", "endurance", "gap200"):
         reads = result["wheel_poll"]
         yaw.require(
             reads["losses"] >= 20 and reads["while_unconfirmed"] and reads["overlap"],
             (case, "wheel loss coverage", reads),
         )
-    if case == "endurance":
+    if case in ("endurance", "gap200"):
         # An independent end-to-end check: synthetic CAN drops, not the
         # desktop's own summary, predict exactly which IDs trigger a retry.
         diag = summary["recording"]["linked"]["wheel_rechecks"]
@@ -205,7 +205,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("exe", type=Path)
     ap.add_argument("directory", type=Path)
-    ap.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
+    ap.add_argument("--cases", nargs="+", choices=CASES + ("gap200",), default=CASES)
     ap.add_argument("--report", type=Path)
     args = ap.parse_args()
     report = {}

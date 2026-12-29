@@ -113,6 +113,8 @@ typedef struct {
  bool linked_reversal; /* Only a new low-speed intent from a confirmed jog hold. */
  uint32_t command_history_at[4];float command_history_v[4];
  uint8_t command_history_count,command_history_head;
+ /* Bounded load relief in low-speed EN1 jogs. Reset on a fresh intent. */
+ float lag_trim,lag_debt;uint32_t lag_at;bool lag_active;
  VR_State remote_filter;
  float trial_origin;
  bool trial_dwell_complete;

@@ -120,6 +120,10 @@ class WheelSync:
         return {w: (1 if v>0 else -1)*max(0,abs(v)-min(self.reduction[w],max(0,abs(v)-1)))
                 for w,v in planned.items()}
 
+    @property
+    def tracking(self):
+        return self._start is not None and not self._disabled and not self.fault
+
     def status(self):
         if self.fault or self.reason:
             return self.fault or self.reason

@@ -112,7 +112,7 @@ class ReversalHint:
         if not axes:
             return ""
         if self.measured:
-            return f"{axes} 换向行程可能偏小。等停稳，松键约 0.2 秒再反向。松键不补动作。"
+            return f"{axes} 换向可能偏短 · 空载参考间隔 0.2 秒、反向 0.55 秒 · 留足制动行程"
         if axes == "J":
             return "J 反向短按，摆幅可能偏小。等回转停稳后再按。"
         return f"{axes} 反向短按可能未完成，等轴停稳后再按。松键不追加动作。"

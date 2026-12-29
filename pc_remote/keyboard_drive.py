@@ -36,6 +36,7 @@ import ops_guard
 from linked_unlock import LinkedUnlock, ReversalHint
 from canvas_frame import CanvasFrame
 from wheel_sync import WheelSync
+from fine_balance import FineBalance, FineMemory
 from ops_track import TrackPanel
 from sensor_log import SessionRecorder, marker_payload, session_metadata
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'drive_config.json')
@@ -141,7 +142,12 @@ class App:
         self.sync = WheelSync()
         self._start_pending = True
         self._strafe_start = None
+        self._fine_start = None
+        self._fine_balance = None
+        self.fine_balance_enabled = False
+        self.fine_history = FineMemory()
         self._last_motion = -float('inf')
+        self._wheel_release = None
         self.tick_ms = TICK_MS
         self._timer_api = _en1_timer_api()
         self._timer_on = False
@@ -683,6 +689,8 @@ class App:
 
     def _set_armed(self, on):
         self.armed = on
+        self.fine_history = FineMemory()
+        self._wheel_release = None
         # Keep prior EN1 builds on their original cadence. A shorter polling
         # period alone can align repeated releases with a delayed UV reply.
         recent = bool(on and ops_guard.manual(self.bridge)
@@ -711,6 +719,8 @@ class App:
         self.planner.reset(time.monotonic() if now is None else now)
         self._start_pending = True
         self._strafe_start = None
+        self._fine_start = None
+        self._fine_balance = None
 
     def _enforce_drive_feedback(self, now):
         """Lock and FE-stop if any wheel's own fresh feedback is missing."""
@@ -978,7 +988,8 @@ class App:
             manual = ops_guard.manual(self.bridge)
             if manual:
                 problem,_ = self.bridge.encoder_link.check()
-                msg = 'EN1  无 OPS 手动    ·    ' + (problem or self.sync.status()) + '    ·    无绝对航向或地面定位'
+                feedback = problem or self._wheel_status()
+                msg = 'EN1  无 OPS 手动    ·    ' + feedback + '    ·    无绝对航向或地面定位'
                 color = '#a33724' if problem else '#126459'
                 notice = self.reverse_hint.text(started)
                 if notice and self.armed and not problem:
@@ -987,7 +998,7 @@ class App:
                 chart = tuple((w,drive.WHEEL_ID[w],self.cfg.reverse[w],
                                self.ctrl.motors[drive.WHEEL_ID[w]].recent_speed,
                                self.sync.reduction[w]) for w in drive.WHEELS)
-                self.track.manual(chart,self.sync.status(),self.armed or bool(self.test_wheel))
+                self.track.manual(chart,feedback,self.armed or bool(self.test_wheel))
             else:
                 msg,color = ops_display.label(self.bridge)
                 self.track.update(self.bridge, self.armed or bool(self.test_wheel))
@@ -1015,14 +1026,38 @@ class App:
             interval = 20 if ops_guard.manual(self.bridge) else self.tick_ms
             self.root.after(max(1, interval-round(1000*(time.monotonic()-started))), self.tick)
 
-    def _fresh_standstill(self, now):
+    def _wheel_status(self):
+        """A wheel feedback indicator only, never a grant or a station arrival."""
+        at = self._wheel_release
+        if not self.armed or self.active or at is None or not ops_guard.manual(self.bridge):
+            return self.sync.status()
+        now = time.monotonic()
+        motors = self.ctrl.motors
+        if not self._fresh_standstill(now, after=at):
+            return '四轮缓停 · 等待零速反馈'
+        mask = self.bridge.encoder_link.observed_still_mask(at)
+        if mask is None:
+            return '等待松键后的轮端确认'
+        waiting = []
+        for i, motor in sorted(motors.items()):
+            a, b = motor.position_pair
+            if (not mask & (1 << (i-1)) or not a or not b or a[0] <= at
+                    or not .080 <= b[0] - a[0] < .360 or not 0 <= now - b[0] < .360
+                    or abs(a[1] - b[1]) > 48):
+                waiting.append(str(i))
+        if waiting:
+            return '等编码器停稳 · ID ' + '、'.join(waiting)
+        return '四轮反馈稳定'
+
+    def _fresh_standstill(self, now, *, after=None):
+        cutoff = self._last_motion if after is None else max(after, self._last_motion)
         if len(self.ctrl.motors) != 4:
             return False
         for motor in self.ctrl.motors.values():
             first, last = motor.zero_pair
             if (motor.rpm != 0 or motor.target_rpm or motor.zero_resends
                     or motor.finish_after is not None or first is None or last is None
-                    or first <= self._last_motion or not .05 <= last-first < .18
+                    or first <= cutoff or not .05 <= last-first < .18
                     or not 0 <= now-last < .15):
                 return False
         return True
@@ -1031,6 +1066,17 @@ class App:
         """Short launch profile measured on this wheel map with acceleration 10."""
         if self._start_pending:
             self._start_pending = False
+            if (self.speed_profile == "fine" and ops_guard.manual(self.bridge)
+                    and self.active in ({"forward"}, {"back"})
+                    and self.cfg.acc == 10 and self.cfg.reverse == drive.DriveConfig().reverse
+                    and abs(requested["LF"]) == 12 and len(set(requested.values())) == 1
+                    and not any(shaped.values()) and self._fresh_standstill(now)
+                    and self.bridge.encoder_link.check(start=True)[0] is None):
+                self._fine_start = (self.active.copy(), requested.copy())
+                if getattr(self, "fine_balance_enabled", False):
+                    self.fine_history.pending = None
+                    self._fine_balance = FineBalance(now, self.active, self.ctrl.motors, self.fine_history)
+                return shaped
             if (self.active in ({'forward'}, {'back'}) and ops_guard.manual(self.bridge)
                     and self.speed_profile != "fine" and self.cfg.acc == 10 and not any(shaped.values())
                     and 20 <= abs(requested['LF']) <= 120 and len(set(requested.values())) == 1
@@ -1045,6 +1091,18 @@ class App:
                     or not self._fresh_standstill(now)):
                 return shaped
             self._strafe_start = (now, requested.copy(), self.active.copy())
+        if self._fine_start is not None:
+            keys, initial = self._fine_start
+            if self.active != keys or requested != initial:
+                self._fine_start = None
+            elif shaped == initial:
+                # Seven recorded short approaches hit 12 RPM for exactly
+                # one scan before release. Qualify only the last 11 -> 12
+                # step. No deferred target: the next poll reads the keys
+                # again. Neutral bypasses this path and resets everything.
+                self._fine_start = None
+                return {w: (11 if v > 0 else -11) for w, v in shaped.items()}
+            return shaped
         if self._strafe_start is None:
             return shaped
         start, initial, keys = self._strafe_start
@@ -1102,7 +1160,26 @@ class App:
             vx, vy, wz = drive.axes_from_actions(self.active)
             requested = drive.wheel_speeds(vx, vy, wz, self._gear_rpm(self.gear, turn=bool(wz)), self.cfg)
             self.requested_speeds = requested
+            balance = getattr(self, "fine_balance_enabled", False)
+            if balance and self.active and (
+                    self.speed_profile != "fine" or not ops_guard.manual(self.bridge)
+                    or self.active not in ({"forward"}, {"back"}) or self.cfg.acc != 10
+                    or self.cfg.reverse != drive.DriveConfig().reverse
+                    or (self._fine_balance and self._fine_balance.keys != self.active)
+                    or self.fine_history.pending is not None):
+                self.fine_history = FineMemory()
+                self._fine_balance = None
             if not any(requested.values()):
+                if ops_guard.manual(self.bridge) and any(self.sent.values()):
+                    self._wheel_release = now
+                    if balance and not self.active:
+                        self.fine_history.release(self._fine_balance, now)
+                elif (not self.active and balance
+                      and self.fine_history.pending is not None):
+                    at, _ = self.fine_history.pending
+                    self.fine_history.collect(now, self.ctrl.motors,
+                        self._fresh_standstill(now, after=at)
+                        and self.bridge.encoder_link.observed_still_mask(at) == 15)
                 # 松手/零请求：清整形状态并立即下发 0，仍由驱动内部加速度缓停。
                 self._reset_planner(now)
                 if self.active:
@@ -1124,6 +1201,13 @@ class App:
                         if self.sync.fault:
                             self.emergency_stop('四轮反馈异常 · '+self.sync.fault)
                             return
+                        if self._fine_balance is not None:
+                            if (self.speed_profile != "fine"
+                                    or not self.sync.tracking or any(self.sync.reduction.values())):
+                                self._fine_balance = None
+                            else:
+                                self.speeds = self._fine_balance.apply(
+                                    now, self.active, self.cfg, requested, self.speeds, motors)
                     else:
                         self.speeds = self.heading.apply(
                             now, self.active, self.cfg, requested, self.speeds, self.bridge, stopped)
@@ -1142,6 +1226,7 @@ class App:
         if not self.ctrl:
             return
         if any(self.speeds.values()):
+            self._wheel_release = None
             self._last_motion = now
         timed = (self.armed or self.test_wheel) and ops_guard.manual(self.bridge)
         self._send(self.speeds, sampled_at=sampled_at if timed else None)
