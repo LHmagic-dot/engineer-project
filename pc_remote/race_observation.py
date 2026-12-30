@@ -65,15 +65,34 @@ def issue(d,reference=None):
 
 class AxisWatch:
     """One outstanding read, monotone times and latched failure after binding."""
-    def __init__(self):
+    def __init__(self,*,done_at=None,observe_done=False):
+        # A supervised session can pin the already disabled DM_DONE position
+        # and the steppers' cumulative nonzero sample count. The keyboard
+        # may enter this path after Enter plus a matched idle supply reply.
+        self.observe_done=bool(observe_done or done_at is not None)
+        self.done_at=done_at
         self.lock=threading.Lock()
         self.token=secrets.randbits(16)
         self.sent=self.latest=self.reference=self.fault=None
 
+    def _check_sample(self,d):
+        why=issue(d,self.reference)
+        if why:
+            return why
+        if not self.observe_done:
+            if d['ys'] or d['yv'] or d['yrx'] or d['yvel']:
+                return '回转未保持初始空闲状态'
+            return None
+        if self.done_at is None:
+            self.done_at=(d['yp'],d['moving'])
+        if (d['ys']!=9 or d['yv']!=1 or abs(d['yvel'])>1
+                or (d['yp'],d['moving'])!=self.done_at or d['pm0'] or d['pm1']):
+            return '已停机的机构读数发生变化'
+
     def _reject(self,why):
         self.latest=None
         self.sent=None
-        if self.reference is not None and not self.fault:
+        if (self.reference is not None or self.observe_done) and not self.fault:
             self.fault=why
 
     def wheel_speed(self, motor_id, rpm):
@@ -105,8 +124,8 @@ class AxisWatch:
                 return
             self.latest=(self.sent,d)
             self.sent=None
-            if self.reference and not self.fault:
-                self.fault=issue(d,self.reference)
+            if (self.reference or self.observe_done) and not self.fault:
+                self.fault=self._check_sample(d)
 
     def read(self):
         with self.lock:
@@ -121,7 +140,7 @@ class AxisWatch:
             if not self.latest or not 0<=time.monotonic()-self.latest[0]<.120:
                 return '等待机构观察'
             d=self.latest[1]
-            why=issue(d)
+            why=self._check_sample(d)
             if not why:
                 self.reference=d
             return why

@@ -1,7 +1,7 @@
 """Trim only leading wheels during equal-magnitude, single-axis manual runs.
 
 0x36 is a signed motor-shaft count. It does not measure slip, chassis yaw
-or distance on the floor. The origin belongs to a single stopped launch.
+or distance on the floor. The origin belongs to one verified direction.
 """
 import math
 import drive
@@ -60,7 +60,7 @@ class WheelSync:
             if max(times)-min(times)<=.035:
                 return result
 
-    def apply(self, now, actions, cfg, requested, planned, motors, stopped, *, path=None):
+    def apply(self, now, actions, cfg, requested, planned, motors, stopped, *, path=None, rolling=False):
         if self.fault:
             return dict.fromkeys(drive.WHEELS,0)
         if self._disabled:
@@ -71,7 +71,8 @@ class WheelSync:
             return self._skip('组合或差速指令',planned)
         batch = self.coherent(motors,now) if path else self._batch(motors,now)
         if self._start is None:
-            if not stopped or not batch:
+            moving_start = bool(path and rolling and path.rolling)
+            if not (stopped or moving_start) or not batch:
                 return self._skip('等待下一次静止起步',planned)
             self._start = now
             self._initial = requested.copy()

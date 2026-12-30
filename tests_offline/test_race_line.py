@@ -75,7 +75,7 @@ class RaceTest(unittest.TestCase):
                     a=simulate(key,heading=angle)
                     self.assertIsNone(a['fault'])
                     self.assertIsNotNone(a['time'])
-                    self.assertEqual(a['rpm'],72 if len(key)==2 else 80)
+                    self.assertEqual(a['rpm'],80 if key in ('W','S') else 72)
                     self.assertLess(abs(a['s']-800),15)
                     self.assertLess(a['peak'],1)
                     self.assertIn('进站制动',{r[5] for r in a['log']})
@@ -211,7 +211,7 @@ class RaceTest(unittest.TestCase):
                 self.assertEqual(h._speed_scale(False),K)
                 h._observe_settling(.4,35,0,dp,dq)
                 self.assertTrue(h.adapted_braking)
-                self.assertAlmostEqual(h._speed_scale(False),.76*K)
+                self.assertAlmostEqual(h._speed_scale(False),.74*K)
                 self.assertEqual(h._finish_lead(),.06)
                 h.limit=14.
                 self.assertAlmostEqual(h._speed_scale(False),K)

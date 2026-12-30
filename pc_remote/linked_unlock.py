@@ -13,6 +13,7 @@ import heading_assist
 import ops_guard
 import race_observation
 from extension_prepare import fields
+from ops_still import SupplyRest
 
 
 def bus_voltage(raw):
@@ -123,6 +124,9 @@ class LinkedUnlock:
     def __init__(self, app):
         self.app = app
         self.supply_notice = ""
+        self.last_supply = None
+        self.rest = SupplyRest()
+        self._checking_supply = False
         self.phase = ""
         self.message = ""
         self.bound = None
@@ -134,6 +138,8 @@ class LinkedUnlock:
     def cancel(self, reason="", *, stop=True):
         if not self.pending:
             return
+        if self._checking_supply:
+            self._record_supply(None, "回转供电未确认，预检中断")
         active = self.phase in ("lift", "extend")
         self.phase = ""
         self.bound = None
@@ -157,12 +163,13 @@ class LinkedUnlock:
         now = time.monotonic()
         self.bridge = app.bridge
         self.errors = getattr(self.bridge, "errors", 0)
-        self.supply_notice = ""
+        # Keep a failed check latched until a new, matched idle response.
         self.started = self.last_tick = now
         self.bound = None
         self.phase = "inspect"
         self.race = getattr(app,"speed_profile","")=="race"
         self.voltage_checked = False
+        self._expect_done = None
         self.message = "检查四轮与机构"
         app.btn_arm.configure(text="取消准备（Enter）", bg="#9e6408")
         self.tick(now)
@@ -175,8 +182,21 @@ class LinkedUnlock:
         except (OSError, ValueError, RuntimeError) as exc:
             self.cancel("准备已中断 · " + str(exc))
 
-    def _supply_stop(self, reason):
+    def track_rest(self, now):
+        app = self.app
+        self.rest.observe(now, app.bridge if not app.armed and not app.test_wheel else None)
+
+    def _record_supply(self, volts, reason=""):
+        result = ("invalid" if volts is None else "low" if volts < 20.0
+                  else "high" if volts > 28.0 else "ok")
+        self._checking_supply = False
         self.supply_notice = reason
+        self.last_supply = dict(result=result, volts=volts, reason=reason,
+                                local_time=time.strftime("%H:%M:%S"))
+        self.app._record_event("supply_check", self.last_supply.copy())
+
+    def _supply_stop(self, reason, volts=None):
+        self._record_supply(volts, reason)
         self.cancel(reason)
 
     def _check_supply(self, panel, status, now):
@@ -189,6 +209,7 @@ class LinkedUnlock:
             # fresh unbusy U response after the result, never a timed unlock.
             if panel.client.status_at <= self.changed or status["busy"]:
                 return False
+            self._record_supply(self._matched_voltage)
             self.phase = "inspect"
             return True
         entry = getattr(self.bridge, "mechanism_readback", None)
@@ -220,8 +241,9 @@ class LinkedUnlock:
         voltage = bus_voltage(reply.get("raw"))
         reason = supply_problem(voltage)
         if reason:
-            self._supply_stop(reason)
+            self._supply_stop(reason, voltage)
             return False
+        self._matched_voltage = voltage
         self._phase("power_idle", now, f"回转供电 {voltage:.3f} V，等待静止确认")
         panel.write("U?\r")
         return False
@@ -281,6 +303,10 @@ class LinkedUnlock:
             return self.cancel(issue)
         checked = False
         if self.phase.startswith("power_"):
+            if getattr(br, "ops50", False):
+                issue = self.rest.issue(now, br, app.ctrl.motors)
+                if issue:
+                    return self.cancel(issue)
             checked = self._check_supply(panel, s, now)
             if not checked:
                 return
@@ -290,6 +316,10 @@ class LinkedUnlock:
                     or app.cfg.max_rpm<80 or app.cfg.strafe_rpm<80
                     or app.cfg.strafe_a_pct or app.cfg.strafe_d_pct):
                 return self.cancel("赛速需要 OPS50、供电检测、标准轮向与 80 RPM 轮速上限")
+            if self._expect_done is None:
+                self._expect_done = s.get("js")==9
+            if (s.get("js")==9) != self._expect_done:
+                return self.cancel("准备期间回转状态改变")
             if checked:
                 self.voltage_checked=True
         if self.phase == "inspect":
@@ -303,7 +333,16 @@ class LinkedUnlock:
             # Check before a new enable, including a chassis re-enable with
             # already prepared axes. An all-ready vehicle retains warm Enter.
             # Older firmware keeps its independent on-board interlock.
-            if not checked and s.get("vp") and (self.race or off or s["ready"] & 7 != 7):
+            if self.supply_notice and not s.get("vp"):
+                return self.cancel("上次供电预检未通过，当前无法复测")
+            if (not checked and s.get("vp")
+                    and (self.supply_notice or self.race or off or s["ready"] & 7 != 7)):
+                if getattr(br, "ops50", False):
+                    issue = self.rest.issue(now, br, app.ctrl.motors)
+                    if issue:
+                        self.message = issue
+                        return self.cancel(issue)
+                self._checking_supply = True
                 self._phase("power_request", now, "使能前核对回转供电")
                 panel.write("UNR3C\r")
                 return
@@ -327,18 +366,20 @@ class LinkedUnlock:
             return self.cancel(issue)
         if self.race:
             # A race-speed chassis test must not enable or command the arm.
-            if (not self.voltage_checked or not ops_guard.chassis_only_status_ok(s)
+            if (not self.voltage_checked or not ops_guard.chassis_only_status_ok(s,observed_done=self._expect_done)
                     or panel.window is not None or panel.mouse_session):
                 return self.cancel("机构状态或供电未确认")
             if self.phase!="observe":
                 self._phase("observe", now, "仅底盘 · 等待升降和伸缩静止回读")
                 self._quiet_sample=None
-                self._observation=race_observation.AxisWatch()
+                self._observation=race_observation.AxisWatch(observe_done=self._expect_done)
                 br.axis_watch=self._observation
                 return
             if now-self.changed>2.8 or br.axis_watch is not self._observation:
                 return self.cancel("观察超时，请核对赛速固件与机构反馈")
             sample=br.axis_watch.read()
+            if br.axis_watch.fault:
+                return self.cancel(br.axis_watch.fault)
             if not sample or now-self.changed<.40:
                 return
             d=sample[1]
@@ -350,6 +391,9 @@ class LinkedUnlock:
             if ((d["tick"]-self._quiet_sample["tick"])&0xffffffff)<700 or any(
                     d[k]==self._quiet_sample[k] for k in ("pt0","pt1","st0","st1")):
                 return
+            if self._expect_done and (d['yrx']==self._quiet_sample['yrx'] or
+                    br.axis_watch.done_at!=(d['yp'],d['moving'])):
+                return self.cancel("缺少独立的回转停机确认")
             if (not app._joint_neutral() or br.axis_watch.bind() or
                     not app._ops_ready(bind=True) or app.binding.check(br,controller=app.ctrl)):
                 return self.cancel("赛速反馈或按键变化，请停稳后重试")

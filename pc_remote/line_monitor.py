@@ -4,6 +4,7 @@ import time
 
 import drive
 import heading_assist as ha
+from ops_still import GroundWindow
 
 
 def course(keys):
@@ -40,6 +41,7 @@ class Monitor:
     """Independent of output and of arm authority. Never refresh the keyboard lease."""
     def __init__(self):
         self.index = 0
+        self.rest = GroundWindow(200)
         self.last_zero = None
         self.zero_age = None
         self.current = self.last = self.signature = None
@@ -96,6 +98,7 @@ class Monitor:
         if d:
             if not keys and self.release is None:
                 self.release = now
+                self.rest.clear()
                 d['phase'] = '制动'
             along,cross = project(d['origin'], d['vector'], a)
             yaw = ha.angle(a[6]-d['heading']) / 1000.
@@ -119,10 +122,14 @@ class Monitor:
                    motors=pos, line=dict(d) if d else None, mode=mode,trim=trim))
         if d and self.release is not None:
             after = self.release
-            if (now-after >= .50 and bridge.encoder_link.observed_still_mask(after) == 15
+            self.rest.add(a)
+            if (now-after >= .50 and self.rest.still() and set(motors)=={1,2,3,4}
+                    and bridge.encoder_link.observed_still_mask(after) == 15
                     and all(m.rpm == 0 and m.target_rpm == 0 and m.speed_at and
                             after < m.speed_at <= now and now-m.speed_at < .24 and
                             all(pair and pair[0] > after for pair in m.position_pair) and
+                            .05<=m.position_pair[1][0]-m.position_pair[0][0]<.36 and
+                            0<=now-m.position_pair[1][0]<.36 and
                             abs(m.position_pair[0][1]-m.position_pair[1][1]) <= 48
                             for m in motors.values())):
                 self._finish(record,'停稳')
@@ -134,4 +141,5 @@ class Monitor:
         if not d or d['phase'] == '数据中断':
             return None
         return (d['keys'], d['phase'], *d['origin'], *d['vector'], d['along'],
-                d['cross'], d['yaw'], d['peak'], d.get('mode',''), d.get('trim',0), *d['end'])
+                d['cross'], d['yaw'], d['peak'], d.get('mode',''), d.get('trim',0), *d['end'],
+                d['raw'],d['heading'],d['tick0'])

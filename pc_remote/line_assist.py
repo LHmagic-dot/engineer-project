@@ -262,7 +262,7 @@ class LineAssist(ha.HeadingAssist):
             if not batch or not (stopped or moving):
                 return planned
             self.rolling = not stopped
-        base=sync.apply(now,active,cfg,requested,planned,motors,True,path=self)
+        base=sync.apply(now,active,cfg,requested,planned,motors,stopped,path=self,rolling=self.rolling)
         if sync.fault or self.line_fault:
             return self._fault(self.line_fault or '编码器不同步')
         if not sync.tracking:

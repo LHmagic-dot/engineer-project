@@ -38,6 +38,37 @@ class Point(NamedTuple):
         return (self.y_mm, self.x_mm) if swap else (self.x_mm, self.y_mm)
 
 
+class BodyFrame:
+    """One rigid transform at the start of a run. No end-point fit or smoothing."""
+    def __init__(self,x100,y100,raw,heading,tick):
+        self.x,self.y=x100*.01,y100*.01
+        self.raw,self.heading=raw*.001,heading*.001
+        self.tick=tick
+        self.c,self.s=math.cos(math.radians(self.raw)),math.sin(math.radians(self.raw))
+
+    def contains(self,p):
+        return ((p.tick_ms-self.tick)&0xffffffff)<0x80000000
+
+    def project(self,dx,dy):
+        # Plot horizontal right, vertical forward, in the launch frame.
+        return dx*self.s+dy*self.c, dx*self.c-dy*self.s
+
+    def xy(self,x,y):
+        return self.project(x-self.x,y-self.y)
+
+    def point(self,p):
+        right,forward=self.xy(p.x_mm,p.y_mm)
+        return Point(p.part,p.epoch,p.tick_ms,p.seq,forward,right,
+                     (p.raw_deg-self.raw+180)%360-180,(p.heading_deg-self.heading+180)%360-180,
+                     p.vx_mm_s,p.vy_mm_s)
+
+    def guide(self, g):
+        label,phase,gx,gy,dx,dy,along,cross,turn,peak,mode,trim,ex,ey=g[:14]
+        right,forward=self.project(dx,dy)
+        rx,fy=self.xy(ex*.01,ey*.01)
+        return (label,phase,0.,0.,forward,right,along,cross,turn,peak,mode,trim,fy*100,rx*100)
+
+
 def write_csv(points, folder):
     # Use the device axes even when the plot has exchanged the two axes.
     folder = Path(folder)
@@ -234,6 +265,7 @@ class TrackPanel:
         self._key = None
         self._connected = self._driving = False
         self.swap = False
+        self.body_view = True
         self.zoom = 1
         self.frame = tk.Frame(parent, bg=BG)
         self.frame.pack(side='left',padx=(10,0))
@@ -277,6 +309,7 @@ class TrackPanel:
     def new_session(self):
         self.exit_playback()
         self.trace.pause('等待 OP2')
+        self.body_view = True
         self.trace.origin = None
         self.zoom = 1
         self._key = None
@@ -420,7 +453,17 @@ class TrackPanel:
             self.linked.select(-1)
             self.focus()
             return
-        self.swap = not self.swap
+        if self.trace.fast and not self.playback and not self.comparison:
+            # Body, vendor map, protocol map. The saved CSV always uses raw axes.
+            if self.body_view:
+                self.body_view,self.swap = False,True
+            elif self.swap:
+                self.swap = False
+            else:
+                self.body_view,self.swap = True,True
+            self._key = None
+        else:
+            self.swap = not self.swap
         self.buttons['换轴'].configure(text='还原轴' if self.swap else '换轴')
         self.focus()
 
@@ -630,20 +673,31 @@ class TrackPanel:
             elif count == len(data):
                 state += ' · 完成'
         current = data[count-1] if count else None
-        key = (connected,driving,self.swap,self.zoom,state,count,self.guide,current,live)
+        key = (connected,driving,self.body_view,self.swap,self.zoom,state,count,self.guide,current,live)
         if self._key == key:
             return
         self._key = key
         self._zoom_text()
         if self.trace.fast and not self.playback:
-            self.buttons['换轴'].configure(text='协议轴' if self.swap else '网页轴')
+            self.buttons['换轴'].configure(text='网页轴' if self.body_view else '协议轴' if self.swap else '车头轴')
         for label in ('换轴','全图'):
             self.buttons[label].configure(state='normal')
         for label in ('联动','对照','演示','实测','回放'):
             self.buttons[label].configure(state='disabled' if connected or driving else 'normal')
         for label in ('清空','导出'):
             self.buttons[label].configure(state='disabled' if driving or self.playback or not count else 'normal')
-        self.draw(list(data)[:count],state,live)
+        if (self.trace.fast and self.body_view and live and self.guide and len(self.guide)>=17
+                and not self.playback and count):
+            # Limit per-frame work to the currently visible segment.
+            begin=self.guide[16]
+            visible=[]
+            for p in reversed(data):
+                if p.part!=current.part or ((p.tick_ms-begin)&0xffffffff)>=0x80000000:
+                    break
+                visible.append(p)
+            self.draw(list(reversed(visible)) if visible else [current],state,live)
+        else:
+            self.draw(list(data)[:count],state,live)
 
     def draw(self, points, state, live):
         p, top, bottom = self.plot, self.header, self.footer
@@ -654,26 +708,45 @@ class TrackPanel:
             family = 'Consolas' if mono else FONT
             c.create_text(x,y,anchor=align,text=value,fill=color,
                           font=(family,size,'bold' if bold else 'normal'))
+        fast = self.trace.fast and not self.playback
+        guide = self.guide if fast and points and live else None
+        body = bool(guide and len(guide)>=17 and self.body_view)
+        swap = True if body else self.swap
+        if body:
+            frame=BodyFrame(guide[2],guide[3],*guide[14:17])
+            points=[frame.point(p) for p in points if frame.contains(p)]
+            if not points:
+                guide=None
+            else:
+                guide=frame.guide(guide)
+        elif guide:
+            guide=guide[:14]
         now = points[-1] if points and live else None
         tone = GOLD if self.playback else TEAL if live else GOLD if points else MUTED
-        fast = self.trace.fast and not self.playback
-        title = ('OPS  ·  网页坐标' if self.swap else 'OPS  ·  协议坐标') if fast else 'OPS   位置轨迹'
+        title = ('OPS  ·  起步车头朝上' if body else
+                 '按方向键后车头朝上' if self.body_view else
+                 'OPS  ·  网页坐标' if swap else 'OPS  ·  协议坐标') if fast else 'OPS   位置轨迹'
         text(top,13,16,title,size=11,bold=True)
         if fast and now:
             state = '在线  ·  序号 ' + str(now.seq)
         text(top,w-14,16,'●  '+state,tone,9,'e',True)
-        x,y = now.xy(self.swap) if now else (None,None)
+        x,y = now.xy(swap) if now else (None,None)
         axes = ('Y','X') if self.swap else ('X','Y')
         for col, (name, value, suffix) in enumerate((
                 (axes[0],x,' mm'),(axes[1],y,' mm'),('航向',now.heading_deg if now else None,'°'))):
             at = (14,160,310)[col]
-            if fast and col<2: name=('X','Y')[col]
+            if body: name=('向右','向前','相对航向')[col]
+            elif fast and col<2: name=('X','Y')[col]
             text(top,at,36,name+suffix,MUTED)
             text(top,at,60,'—' if value is None else f'{value:+.2f}',
                  GOLD if col==2 else FG,15 if fast else 12,'w',True,True)
 
         is_history = self.playback and self.playback[1]=='历史实测'
-        ox,oy,s,grid = projection(points,self.swap,w,h,self.zoom,4 if is_history else (40 if fast else 100))
+        fit=points
+        if body and now:
+            # Include the true key-down origin, even if two GUI scans are skipped.
+            fit=[now._replace(x_mm=0.,y_mm=0.),*points]
+        ox,oy,s,grid = projection(fit,swap,w,h,self.zoom,4 if is_history else (40 if fast else 100))
         step = s*grid
         for center,extent,vertical in ((ox,w,True),(oy,h,False)):
             first = math.ceil(-center/step)
@@ -686,10 +759,9 @@ class TrackPanel:
                     text(p,pos,h-10,f'{k*grid:g}',MUTED,8,'center',mono=True)
                 if points and not vertical and 25<pos<h-26:
                     text(p,6,pos,f'{-k*grid:g}',MUTED,8,mono=True)
-        guide = self.guide if fast and now else None
         if guide:
             label, phase, gx, gy, dx, dy, along, cross, turn, peak, mode, trim, ex0, ey0 = guide
-            if self.swap:
+            if swap:
                 gx, gy, dx, dy, ex0, ey0 = gy, gx, dy, dx, ey0, ex0
             startx, starty = ox+gx*.01*s, oy-gy*.01*s
             footx, footy = startx+dx*along*s, starty-dy*along*s
@@ -714,7 +786,7 @@ class TrackPanel:
             # work even for a CSV containing thousands of detached segments.
             segments, coords, previous, last_part = [], [], None, None
             for point in points:
-                px,py=point.xy(self.swap)
+                px,py=point.xy(swap)
                 pixel=(round(ox+s*px),round(oy-s*py))
                 if (previous is None or point.part != last_part or point.epoch != previous.epoch
                         or not follows(previous, point)
@@ -747,7 +819,7 @@ class TrackPanel:
                 yaw = math.radians(-now.raw_deg if fast else now.heading_deg)
                 for angle,color,length in ((yaw+math.pi/2,GREEN,23),(yaw,GOLD,33)):
                     dx,dy=math.cos(angle),math.sin(angle)
-                    if self.swap:
+                    if swap:
                         dx,dy=dy,dx
                     p.create_line(ex,ey,ex+dx*length,ey-dy*length,fill=color,
                                   width=2,arrow='last',arrowshape=(8,10,4))
@@ -762,7 +834,7 @@ class TrackPanel:
             text(p,42,56,'目标',MUTED,8)
             p.create_line(79,56,100,56,fill=TEAL,width=2)
             text(p,105,56,'实测',MUTED,8)
-        text(p,9,12,'↑ Y    → X' if fast else '↑ '+axes[1]+'    → '+axes[0],MUTED,9)
+        text(p,9,12,'↑ 前    → 右' if body else '↑ Y    → X' if fast else '↑ '+axes[1]+'    → '+axes[0],MUTED,9)
         text(p,w-10,12,f'{grid:g} mm / 格',MUTED,8,'e')
         speed = math.hypot(now.vx_mm_s,now.vy_mm_s) if now else None
         if self.playback:

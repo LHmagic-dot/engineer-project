@@ -41,6 +41,7 @@ def session_metadata(project, port, drive_config, sensor_supported):
                 'pc_remote/line_monitor.py','pc_remote/line_assist.py','pc_remote/heading_assist.py',
                 'pc_remote/ops_track.py','pc_remote/ops_display.py',
                 'pc_remote/race_line.py','pc_remote/race_session.py',
+                'pc_remote/manual_line.py','pc_remote/ops_still.py',
                 'pc_remote/race_observation.py','pc_remote/traction_control.py',
                 'Core/Src/ops.c','Core/Src/mechanism_app.c','Core/Inc/mechanism_port.h',
                 'pc_remote/mechanism_client.py','pc_remote/mechanism_panel.py',

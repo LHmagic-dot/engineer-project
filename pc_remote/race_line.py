@@ -20,10 +20,14 @@ LIMIT = 80
 # ID2 reported 88 RPM on an 80 RPM diagonal. Keep the independent trip
 # unchanged and reserve command headroom on both diagonal wheel pairs.
 DIAGONAL_LIMIT = 72
+# ZD01 read 86 RPM on ID3 at a lateral command of 80. Keep the trip at 85.
+STRAFE_LIMIT = 72
 
 
 def request_rpm(active):
-    return DIAGONAL_LIMIT if len(active)==2 else LIMIT
+    if len(active)==2:
+        return DIAGONAL_LIMIT
+    return STRAFE_LIMIT if active in ({'left'}, {'right'}) else LIMIT
 
 
 def valid(cfg, active, requested):
@@ -52,6 +56,7 @@ class RaceLine(LineAssist):
         self.finished = self.braking = False
         self.velocity = self.v_inst = self.travel_pred = 0.
         self.limit = self.grip = self.side_rate = 0.
+        self.axial_bias = 0.
         self.pairs = deque(maxlen=6)
         self.motion_window = deque(maxlen=14)
         self.lease_keys = None
@@ -69,7 +74,7 @@ class RaceLine(LineAssist):
         if self.race_active:
             d.update(race=True, ground_mm_s=round(self.velocity,1),
                      rate_limit=round(self.limit,2), predicted_mm=round(self.travel_pred,2),
-                     grip=round(self.grip,4), braking=self.braking, done=self.finished,
+                     grip=round(self.grip,4), axial_bias=round(self.axial_bias,5), braking=self.braking, done=self.finished,
                      settle_scale=round(self.settle_scale,4), adapted_braking=self.adapted_braking,
                      traction_ratio=self.traction.ratio, traction_cap=self.traction.cap,
                      traction_events=self.traction.interventions)
@@ -94,7 +99,7 @@ class RaceLine(LineAssist):
         if elapsed>.68:
             self.settle_history.clear()
             self.settle_scale=1.
-            self.grip=0.
+            self.grip=self.axial_bias=0.
             return
         blocked=implied>20 and ds<max(3.,implied*.20)
         # A diagonal uses just one pair. If the short OPS/speed window has
@@ -106,6 +111,23 @@ class RaceLine(LineAssist):
         self.disagreement=self.disagreement+1 if blocked else 0
         if self.disagreement>=2 or (implied>50 and ds<2.):
             self.line_fault='轮转与地面推进不符'
+            return
+        if self._axial():
+            # Both signed motor pairs have already been projected in the
+            # direction of travel. Their ground distances are ds+dc and
+            # ds-dc, including in reverse. Only learn in a coherent cruise
+            # or acceleration window. Freeze during braking and scale the
+            # correction down with rate. Never carry it into another run.
+            if not self.braking:
+                dp,dq=p-old[4],q-old[5]
+                if (elapsed<=.60 and min(dp,dq)>=32 and ds>=30
+                        and abs(self.error)<1. and abs(dc)<.12*ds):
+                    a,b=(ds+dc)/dp,(ds-dc)/dq
+                    if .65<min(a,b) and max(a,b)<1.30:
+                        observed=clamp((a-b)/max(a,b),.075)
+                        self.axial_bias+=.46*(observed-self.axial_bias)
+                        return
+                self.axial_bias*=.5
             return
         # For either strafe direction, the RF/LR pair produces ds-dn and
         # the LF/RR pair produces ds+dn. Their ratio changes with contact.
@@ -119,16 +141,32 @@ class RaceLine(LineAssist):
         if min(dp,dq)>=12 and ds>=8 and abs(self.error)<1.8:
             a,b=(ds-dc)/dp,(ds+dc)/dq
             if .3<max(a,b)<1.65 and min(a,b)>-.25:
-                self.grip += .32*(clamp((b-a)/max(a,b),.85)-self.grip)
+                self.grip += .52*(clamp((b-a)/max(a,b),.85)-self.grip)
                 return
         self.grip*=.70
+
+    def _axial(self):
+        return bool(self.unit and self.unit[0] and not self.unit[1]
+                    and self.distance is not None and self.distance>=600.)
+
+    def _remember(self,now,base,output):
+        # Apply the same bound to wheels returning from a trim. Record the
+        # effective differential, not an earlier unbounded intermediate value.
+        if (self.race_active and self.unit and not self.braking
+                and (self._axial() or not self.unit[0])):
+            prior=self.held_out or ZERO
+            # Lateral recovery needs both pairs to respond. Clamp only
+            # increases after the yaw, cross-track and encoder reductions.
+            step=2 if self._axial() else 4
+            output={w:clamp(v,abs(prior[w])+step) for w,v in output.items()}
+        return super()._remember(now,base,output)
 
     def _observe_settling(self,elapsed,ds,dc,dp,dq):
         """Estimate lateral mm per peak wheel RPM from coherent half-second windows.
 
         No change in cruise or initial braking. Require four consistent
         overlapping windows, each ending on a new four-wheel sweep. Only
-        below 52 RPM allow a 24% scale change, retaining 0.15 recovery
+        at or below 60 RPM allow a 26% scale change, retaining 0.15 recovery
         margin over the observed ratio. Never increase the braking limit.
         """
         wheel=max(dp,dq)
@@ -140,11 +178,11 @@ class RaceLine(LineAssist):
             self.settle_history.append(weak)
         else:
             self.settle_history.clear()
-        if (self.braking and self.limit<=52. and abs(self.grip)>.20
+        if (self.braking and self.limit<=60. and abs(self.grip)>.20
                 and len(self.settle_history)==4
                 and max(self.settle_history)-min(self.settle_history)<.11):
             self.adapted_braking=True
-            self.settle_scale=max(.76,min(1.,ds/wheel+.15))
+            self.settle_scale=max(.74,min(1.,ds/wheel+.15))
         elif not (good and 3.<=wheel<14. and .28*wheel<ds<.78*wheel):
             self.settle_scale=1.
 
@@ -188,10 +226,14 @@ class RaceLine(LineAssist):
         # Strafe traction can change within one 200 ms wheel sweep. The
         # short OPS derivative handles the onset. Update feedforward only
         # from paired encoder sweeps, never extrapolate a missing sweep.
-        kd,kp,ki = (.48,3.6,1.25) if lateral else (.24,2.75,.95)
+        kd,kp,ki = (.60,3.6,1.25) if lateral else (.24,2.75,.95)
         normal_rate=self.side_rate if lateral else self.cross_rate
         correction=(kp*err+kd*clamp(normal_rate,125))*response
         feed=self._pair_feed(rate,err,normal_rate) if lateral else 0.
+        if self._axial() and abs(self.error)<1.:
+            feed=.80*self.axial_bias*rate
+            if feed*err<0 and abs(err)>1.:
+                feed=0.
         cap=max(0,min(rate-2,int(rate*(.66 if lateral else .24))))
         raw=correction+feed+self.integral
         if self.braking:
@@ -205,6 +247,14 @@ class RaceLine(LineAssist):
             raw=0.
         if abs(self.cross_mm)<.7 and abs(normal_rate)<2.5:
             raw=feed+self.integral if not diag else 0.
+        # A wheel pair may recover faster than the overlapping position
+        # windows. Once OPS has crossed the line and is rapidly departing
+        # against the learned sign, retire stale trim before it drives drift.
+        if (lateral and self.grip*normal_rate<0 and abs(normal_rate)>45.
+                and self.cross_mm*self.grip<0 and abs(self.cross_mm)>2.):
+            raw=correction+self.integral
+            if self.cross_trim*self.grip>0:
+                self.cross_trim=round(self.cross_trim*.25)
         step=max(1,min(9,round((.15 if lateral else .067)*dt)))
         self.cross_trim=round(approach(self.cross_trim,clamp(raw,cap),step))
         yaw=4.8*dead(self.error,.12)-.52*clamp(self.rate,10)
@@ -219,17 +269,27 @@ class RaceLine(LineAssist):
         if self.adapted_braking and ((err*feed<0 and abs(err)>1)
                                      or (normal_rate*feed<0 and abs(normal_rate)>11)):
             return 0.
+        # Before the first complete encoder windows, act only on a measured
+        # departure. A decreasing error must immediately remove this term.
+        if (self.along<70 and abs(self.cross_mm)>1.5 and abs(self.side_rate)>2
+                and self.cross_mm*self.side_rate>0 and feed*self.cross_mm>=0):
+            feed=math.copysign(max(abs(feed),.20*rate),self.cross_mm)
         return feed
 
     def _finish_lead(self):
+        if self._axial() and self.braking and self.limit<=16:
+            return .090
         return .120 if self.adapted_braking and self.limit<=16 else .060
 
     def _brake_floor(self):
+        if (self._axial() and self.limit<=16 and abs(self.cross_mm)<3.
+                and abs(self.error)<1. and 0.<self.velocity<46.):
+            return 6.
         # Only inside the subtractive bound min(previous, ...). If the
         # profile is already slower, no change may make it speed up again.
         if (not self.unit[0] and self.settle_scale<.9 and abs(self.cross_mm)<3.
                 and abs(self.error)<1.8 and 0.<self.velocity<50.):
-            return 10.
+            return 12.
         return 4.
 
     def _minimum_mix(self):
@@ -237,7 +297,7 @@ class RaceLine(LineAssist):
 
     def _speed_scale(self,diagonal):
         base=MM_PER_RPM_S*(math.sqrt(.5) if diagonal else 1.)
-        if (self.braking and not self.unit[0] and self.limit<=52.
+        if (self.braking and not self.unit[0] and self.limit<=60.
                 and abs(self.cross_mm)<5. and abs(self.error)<1.8):
             # Restore the nominal stopping envelope continuously by 14 RPM.
             return base*max(self.settle_scale,min(1.,1.-(self.limit-14.)*.025))
@@ -254,7 +314,7 @@ class RaceLine(LineAssist):
         # Never use integration in place of missing OPS/encoder authority.
         v=max(0.,.65*self.v_inst+.35*self.velocity)
         self.travel_pred=self.along+min(.145,age)*min(380.,v)
-        cruise = DIAGONAL_LIMIT if diagonal else LIMIT
+        cruise = DIAGONAL_LIMIT if diagonal else STRAFE_LIMIT if not f else LIMIT
         limit=float(cruise)
         if self.distance is not None:
             left=self.distance-self.travel_pred
@@ -262,7 +322,7 @@ class RaceLine(LineAssist):
             # a late packet, recoil or noise increases the remaining estimate.
             # Emm acc=10 is nominally 12.3 ms per RPM. Frequent F6 updates
             # and driver load leave less braking authority. Reserve margin.
-            decel=scale*41.
+            decel=scale*(38. if self._axial() else 41.)
             delay=.17
             if left<=max(.85,v*self._finish_lead()) or self.along>=self.distance:
                 self.finished=True
@@ -282,7 +342,7 @@ class RaceLine(LineAssist):
             if self.braking:
                 limit=min(self.limit,max(self._brake_floor(),bound))
         accel=54.
-        decel_rate=44. if self.limit>=32. else 29.
+        decel_rate=(41. if self._axial() else 44.) if self.limit>=32. else 29.
         self.limit=approach(self.limit,limit,elapsed*(decel_rate if self.braking else accel))
         self.phase='进站制动' if self.braking else '巡航' if self.limit>=cruise-.5 else '加速'
         return round(self.limit)
@@ -343,6 +403,9 @@ class RaceLine(LineAssist):
         peak=self._motion(now,elapsed,age,dt,prior_s)
         if self.finished:
             return ZERO.copy()
+        return self._apply_translation(now,active,cfg,requested,planned,motors,sync,stopped,dt,peak)
+
+    def _apply_translation(self,now,active,cfg,requested,planned,motors,sync,stopped,dt,peak):
         self.traction.update(tick=self.previous[1],dt=dt,s=self.along,e=self.cross_mm,
                              unit=self.unit,motors=motors,requested=requested,cfg=cfg,
                              peak=peak,braking=self.braking)
@@ -352,7 +415,13 @@ class RaceLine(LineAssist):
         # The existing planner/launch and the distance profile are both upper
         # bounds. Neither can reverse a wheel or amplify another correction.
         shaped={w:clamp(v,peak) for w,v in planned.items()}
-        base=sync.apply(now,active,cfg,requested,shaped,motors,stopped,path=self)
+        # Avoid accumulating several acceleration steps into a single UART
+        # update. Bound only increases. Stops, caps and reductions always win.
+        launching=self._axial() and self.phase=='加速'
+        if launching:
+            for w,v in shaped.items():
+                shaped[w]=clamp(v,abs((self.held_base or ZERO)[w])+2)
+        base=sync.apply(now,active,cfg,requested,shaped,motors,stopped,path=self,rolling=self.rolling)
         if sync.fault or self.line_fault or not sync.tracking:
             return self._fault(self.line_fault or sync.fault or '编码器不同步')
         self.tracking=True
@@ -363,16 +432,20 @@ class RaceLine(LineAssist):
         # At 115200 the slow UT read must not pile up behind four ACKs at
         # every Tk tick. Never coalesce release, brake-to-zero or faults.
         if (now-self.last_issue<.036 and self.held_out and any(self.held_out.values())
-                and (self.traction.cap is None or max(map(abs,self.held_out.values()))<=peak)
+                and (not launching or max(map(abs,shaped.values()))<
+                     max(map(abs,self.held_base.values()))+2)
+                and ((self.traction.cap is None and not (self.braking and self._axial()))
+                     or max(map(abs,self.held_out.values()))<=peak)
                 and rate>0 and all(abs(self.held_out[w])<=abs(planned[w]) or
                                   not requested[w] for w in requested)):
             return self._remember(now,self.held_base,self.held_out.copy())
         self.last_issue=now
         self.held_base=base.copy()
         if not sync.samples or rate<self._minimum_mix():
-            self.held_out=base.copy()
             self.trim=self.cross_trim=self.applied=self.cross_applied=0
-            return self._remember(now,base,base)
+            output=self._remember(now,base,base)
+            self.held_out=output.copy()
+            return output
         self.cross_trim=clamp(self.cross_trim,max(0,int(rate*(.66 if not self.unit[0] else .24))))
         self.trim=clamp(self.trim,rate//6)
         # An auxiliary diagonal is never driven through a live polarity change.

@@ -135,6 +135,21 @@ def label(bridge):
          f'{age:.0f} ms    段 {a[15]}    断序 {a[17]}   CRC {a[18]}   拒收 {a[19]}')
     return msg,'#00695C' if a[13] and age<230 else '#975515'
 
+def standstill_label(bridge):
+    """Show the OPS readiness step independently of any supply preflight."""
+    sample = bridge.ops_link.read()[1]
+    if sample and bridge.alive:
+        stamp, a = sample
+        age = ((a[0]-a[1]) & 0xffffffff) + 1000*(time.monotonic()-stamp)
+        if a[12] and 0 <= age < 185:
+            if not a[13] or a[14] == 1:
+                return 'OPS 正在估计零偏 · 保持静止，等待四轮零速更新', '#99520a'
+            if a[14] != 2 or abs(a[7]) > 90000:
+                return 'OPS 等待四轮零速更新 · 保持静止', '#99520a'
+            return 'OPS 零偏已更新 · 偏线为正表示偏向行进方向左侧', '#126459'
+    return '等待连续有效的 OPS 数据', '#99520a'
+
+
 class OpsPanel:
     """Device-native values, plus the axis mapping used by the supplied web app."""
     def __init__(self, notebook):

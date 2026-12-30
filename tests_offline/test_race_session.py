@@ -58,6 +58,30 @@ class Watch(unittest.TestCase):
                 self.assertTrue(w.check())
                 self.assertTrue(w.bind())
 
+    def test_done_requires_explicit_observation_and_fixed_position(self):
+        import ops_guard
+        from mechanism_client import parse_status
+        from test_parallel_client import status
+        done=parse_status(status(ready='07',mix=1,uack=1,jh=1,xhost=1,vp=1,sr=1,js=9,zw=0))
+        self.assertFalse(ops_guard.chassis_only_status_ok(done))
+        self.assertTrue(ops_guard.chassis_only_status_ok(done,observed_done=True))
+        for field,v in (('busy',1),('jh',2),('js',10),('va',1),('zw',1),('armed',1),('ready',1),('fault',1)):
+            self.assertFalse(ops_guard.chassis_only_status_ok(dict(done,**{field:v}),observed_done=True))
+        for field,v in (('yp',3193),('ys',0),('yvel',2),('yvel',-2),('s0',-1),('s1',1),('moving',223),('pm0',1),('yv',0)):
+            with self.subTest(field=field,v=v),fake_monotonic(FakeClock()) as clock:
+                w=ob.AxisWatch(done_at=(3192,222))
+                state=dict(ys=9,yv=1,yp=3192,yvel=-1,yrx=470,moving=222)
+                observe(w,490,**state)
+                self.assertIsNone(w.bind())
+                clock.advance(.05)
+                observe(w,540,**dict(state,yvel=1))
+                self.assertIsNone(w.check())
+                clock.advance(.05)
+                observe(w,590,**dict(state,**{field:v}))
+                clock.advance(.05)
+                observe(w,640,**state)
+                self.assertTrue(w.check())
+
     def test_timeout_sequence_and_wrap(self):
         for event in ('invalid','old','stale','delay','backwards','wheel'):
             with self.subTest(case=event),fake_monotonic(FakeClock()) as clock:
@@ -83,7 +107,7 @@ class Watch(unittest.TestCase):
 
 
 class Keyboard(unittest.TestCase):
-    def start(self,ctx):
+    def start(self,ctx,warm=False):
         a,p,b,c,t,held,writes,update = ctx
         b.ops50=True
         b.ops_link=ops_display.OpsLink(True)
@@ -95,9 +119,15 @@ class Keyboard(unittest.TestCase):
             i=round(50*(t()-1000)+dt*50)
             publish(b,i)
             if b.axis_watch:
-                observe(b.axis_watch,round((t()+dt)*1000))
-            update(dt,vp=1,sr=1,js=0,zw=0,**extra)
-        tick()
+                stamp=round((t()+dt)*1000)
+                if warm:
+                    observe(b.axis_watch,stamp,ys=9,yv=1,yp=3192,yvel=-1,yrx=stamp-30)
+                else:
+                    observe(b.axis_watch,stamp)
+            update(dt,vp=1,sr=1,js=9 if warm else 0,zw=0,**extra)
+        for _ in range(8):
+            tick(.08)
+            a.unlock.track_rest(t())
         self.assertEqual(a.speed_profile,'fine')
         a.profile_buttons['race'].invoke()
         self.assertEqual(a.speed_profile,'race')
@@ -139,6 +169,32 @@ class Keyboard(unittest.TestCase):
             self.assertTrue(a.armed,list(a._log_queue)[-5:])
         self.assertTrue(any(a.sent.values()),a.race.note)
         return tick
+
+    def test_completed_yaw_quiet_observation_without_reset_or_axis_writes(self):
+        for event in ('position','velocity','underlying','enable','release'):
+            with self.subTest(case=event),linked() as ctx:
+                a,p,b,c,t,held,writes,update=ctx
+                tick=self.start(ctx,True)
+                for _ in range(17):tick(.08)
+                self.assertTrue(a.armed,list(a._log_queue)[-4:])
+                self.assertEqual(b.axis_watch.done_at,(3192,7))
+                a._drive(t())
+                self.assertTrue(a.armed)
+                if event=='release':
+                    a.toggle_arm()
+                else:
+                    t.advance(.04)
+                    d=dict(ys=9,yv=1,yp=3192,yvel=0,yrx=round(t()*1000),moving=7)
+                    if event=='position':d['yp']+=1
+                    if event=='velocity':d['yvel']=2
+                    if event=='underlying':d['moving']+=1
+                    if event=='enable':d['ys']=4
+                    observe(b.axis_watch,round(t()*1000),**d)
+                    tick(.06)
+                    a._drive(t())
+                self.assertFalse(a.armed or any(a.sent.values()))
+                self.assertIsNone(b.axis_watch)
+                self.assertFalse(any(w.startswith(('UE','UB','UV','UR','UQ')) for w in writes))
 
     def test_cold_arm_release_and_no_restart(self):
         with linked('01') as ctx:
@@ -276,7 +332,7 @@ class Keyboard(unittest.TestCase):
                 self.assertEqual(a.race.settled['keys'],command)
                 self.assertTrue(a.race.settled['distance_stop'])
                 self.assertAlmostEqual(a.race.settled['along_error'],(x*x+y*y)**.5-800,delta=.02)
-                self.assertEqual(peak,72 if len(command)==2 else 80)
+                self.assertEqual(peak,80 if command in ('W','S') else 72)
                 self.assertFalse(any(w.startswith(('UE','UB','UV','UR')) for w in writes))
                 self.assertTrue(a.race.blocked)
                 a.active.clear()

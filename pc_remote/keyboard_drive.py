@@ -34,6 +34,7 @@ import ops_display
 import heading_assist
 import line_assist
 import race_line
+import manual_line
 from race_session import RaceSession
 from line_monitor import Monitor
 import ops_guard
@@ -41,12 +42,12 @@ from linked_unlock import LinkedUnlock, ReversalHint
 from canvas_frame import CanvasFrame
 from wheel_sync import WheelSync
 from fine_balance import FineBalance, FineMemory
-from ops_track import TrackPanel
+from ops_track import TrackPanel, BodyFrame
 from sensor_log import SessionRecorder, marker_payload, session_metadata
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'drive_config.json')
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RECORDING_ROOT = PROJECT_ROOT / 'recordings'
-RACE_REVIEW = PROJECT_ROOT / 'validation_line_20261229' / '赛速与路线复核.html'
+RACE_REVIEW = PROJECT_ROOT / 'validation_race_20261230' / '遥控轨迹与实测复盘.html'
 EXPERIMENTS = {'静止': 'static', '前进': 'forward', '后退': 'backward', '左移': 'left', '右移': 'right', '左转': 'ccw', '右转': 'cw', '矩形': 'rectangle', '自定义': 'custom'}
 MARKER_PHASES = {'起点': 'start', '终点': 'end', '备注': 'note'}
 TICK_MS = 40
@@ -142,7 +143,7 @@ class App:
         self.root = root
         self.cfg = drive.DriveConfig.load(CONFIG_PATH)
         self.planner = drive.WheelTrajectory()
-        self.heading = race_line.RaceLine()
+        self.heading = manual_line.ManualLine()
         self.race = RaceSession()
         self.race_notice = ""
         self.lines = Monitor()
@@ -171,6 +172,7 @@ class App:
         self._recorded_state = None
         self._recording_error_shown = False
         self.armed = False
+        self._bias_hold = False
         self.gear = 1
         self.speed_profile = "original"
         self.test_wheel = None
@@ -338,9 +340,11 @@ class App:
         ttk.Label(marks, text='备注').pack(side='left', padx=(6, 2))
         ttk.Entry(marks, textvariable=self.var_note, width=22).pack(side='left')
         ttk.Button(marks, text='打点', width=7, takefocus=False, command=self.add_marker).pack(side='left', padx=5)
-        self.btn_review = ttk.Button(marks,text='八向复盘与路线',takefocus=False,
+        self.btn_review = ttk.Button(marks,text='轨迹复盘与路线',takefocus=False,
                                      command=self._open_race_review)
         self.btn_review.pack(side='right',padx=5)
+        self.supply_label = ttk.Label(marks, anchor='e', width=1, font=(FONT, 9))
+        self.supply_label.pack(side='right', fill='x', expand=True, padx=5)
         self.ops_label = ttk.Label(bottom,text='四轮反馈    未连接',anchor='w',width=1)
         self.ops_label.pack(fill='x',pady=(6,0))
         self.txt = tk.Text(bottom, height=3, state='disabled')
@@ -351,7 +355,7 @@ class App:
         if self.bridge or self.ctrl or self.armed or self.test_wheel or self.unlock.pending:
             return
         if not RACE_REVIEW.is_file():
-            self.log('未找到历史报告，请检查 validation_line_20261229 文件夹。')
+            self.log('未找到实测复盘，请检查 validation_race_20261230 文件夹。')
             return
         try:
             os.startfile(str(RACE_REVIEW))
@@ -484,6 +488,7 @@ class App:
             state['axis_release_required'] = self.mechanisms.release_required
             state['encoder_assist'] = {'span_counts':self.sync.span,'trim_rpm':self.sync.reduction.copy(),
                                        'samples':self.sync.samples,'state':self.sync.status()}
+        state['bias_hold'] = self._bias_hold
         state['ops_assist'] = {'enabled': self.armed and (not manual or getattr(self.bridge,'ops50',False)), 'target_mdeg': self.heading.ref,
                                'error_deg': self.heading.error, 'trim_rpm': self.heading.applied,
                                'cross_mm': self.heading.cross_mm, 'cross_trim': self.heading.cross_applied,
@@ -649,7 +654,7 @@ class App:
         self.lbl_conn.configure(text=f'已连接 {port}', foreground='green')
         if ops_guard.manual(self.bridge):
             self.profile_label.configure(text='EN1 + OPS 50 Hz' if getattr(self.bridge,'ops50',False) else 'EN1  ·  四轮与三轴')
-            self.log(f'已连接 {port}，按 Enter 一起解锁四轮和三轴。当前{SPEED_LABELS[self.speed_profile]} {self._gear_rpm(self.gear)} RPM。' + ('OPS 精细挡八向纠偏，松键停止，斜向可微调另一对轮。' if getattr(self.bridge,'ops50',False) else '无 OPS 定位。'))
+            self.log(f'已连接 {port}，按 Enter 一起解锁四轮和三轴。当前{SPEED_LABELS[self.speed_profile]} {self._gear_rpm(self.gear)} RPM。' + ('OPS 精细挡、联动挡与原挡 20～80 RPM 支持八向纠偏，松键制动。' if getattr(self.bridge,'ops50',False) else '无 OPS 定位。'))
         else:
             self.profile_label.configure(text='OP2  ·  单键平移自动保向')
             self.log(f'已连接 {port}，OP2 常联。等待四轮零速更新后按 Enter。X/Y 待外部标定。')
@@ -718,6 +723,8 @@ class App:
             return
         if not self._ops_ready():
             return
+        if self._supply_blocked():
+            return
         self.ctrl.enable_all(True)
         self.log('已给四个电机发使能')
 
@@ -752,6 +759,7 @@ class App:
 
     def _set_armed(self, on):
         self.armed = on
+        self._bias_hold = False
         self.fine_history = FineMemory()
         self._wheel_release = None
         # Keep prior EN1 builds on their original cadence. A shorter polling
@@ -777,6 +785,7 @@ class App:
         self._refresh_profiles()
         self._record_event('operator_action', {'action': 'arm' if on else 'lock'})
         if on:
+            self._watch_translation()
             self.btn_arm.configure(text='锁定（Enter）', bg='#ef6c00')
         else:
             self.btn_arm.configure(text='解锁驾驶（Enter）', bg='#2e7d32')
@@ -821,7 +830,8 @@ class App:
             if (not getattr(self.bridge,'axis_watch',None)
                     or self.mechanisms.bridge is not self.bridge
                     or not self.mechanisms.linked_available()
-                    or not ops_guard.chassis_only_status_ok(self.mechanisms.parallel.status)):
+                    or not ops_guard.chassis_only_status_ok(self.mechanisms.parallel.status,
+                        observed_done=getattr(self.bridge.axis_watch,'done_at',None) is not None)):
                 self.emergency_stop('赛速机构观察异常')
                 return False
             if any(abs(m.rpm or 0)>race_line.WHEEL_TRIP_RPM for m in self.ctrl.motors.values()):
@@ -838,7 +848,12 @@ class App:
         # after an original-speed session. Never rewrite the user's settings.
         manual = ops_guard.manual(self.bridge)
         self._next_render = 0.0
-        self.unlock.supply_notice = ""
+        # Keep the last measurement visibly historical while disconnected.
+        # On reconnect discard its value, but a failed preflight still needs
+        # a successful fresh reading before EN1 can use a warm start.
+        if self.bridge:
+            self.unlock.last_supply = None
+        self._show_supply()
         self.speed_profile = ("fine" if getattr(self.bridge,"ops50",False) else "linked") if manual else "original"
         self.gear = 2 if manual else 1
         self.race = RaceSession()
@@ -894,7 +909,7 @@ class App:
             panel.apply_speed_profile()
             self._reset_planner()
             if selection == "race":
-                self.log("仅底盘验证，按住 WASD 最长 800 mm，松手立即发零速。直行与横移上限 80，斜向 72 RPM。")
+                self.log("仅底盘验证，按住 WASD 最长 800 mm，松手立即发零速。直行上限 80，横移与斜向 72 RPM。")
                 self.log("横移和左前、右后曾推进不足。请先确认升降可靠固定、四周有净空且能随时断电。")
             else:
                 yaw, lift, extend = panel.parallel.axis_efforts
@@ -910,8 +925,21 @@ class App:
             if self.speed_profile == "fine":
                 return min(rpm, 8 if turn else 12)
             if self.speed_profile == "linked":
-                return min(rpm, LINK_SPEEDS[i])
+                rpm = min(rpm, LINK_SPEEDS[i])
+            if not turn and self._manual_range(i) and manual_line.course(self.active):
+                rpm = min(rpm,race_line.request_rpm(self.active))
         return rpm
+
+    def _manual_range(self,i):
+        rpm = self.cfg.gears[i]
+        if self.speed_profile == 'linked':
+            rpm = min(rpm, LINK_SPEEDS[i])
+        return (ops_guard.manual(self.bridge) and getattr(self.bridge,'ops50',False)
+                and self.speed_profile in ('original','linked') and 20<=rpm<=80)
+
+    def _watch_translation(self):
+        if self.ctrl:
+            self.binding.watch_translation(self.ctrl.motors,self._manual_range(self.gear))
 
     def _joint_neutral(self):
         return (self.keys.focused() and not typing_focus(self.root) and not self.keys.actions()
@@ -1062,7 +1090,13 @@ class App:
             return
         if self.speed_profile=='race':
             return
+        if self.armed and self._manual_range(i)!=self._manual_range(self.gear):
+            if self.active or any(self.sent.values()) or not self._fresh_standstill(time.monotonic()):
+                self.log('请松键停稳后切换纠偏速度范围')
+                return
         self.gear = i
+        if self.armed:
+            self._watch_translation()
         self.log(f'{i + 1} 档：{self._gear_rpm(i)} RPM')
 
     def test_one(self, wheel):
@@ -1086,6 +1120,8 @@ class App:
         if not self._drive_input_ready():
             return
         if not self._ops_ready():
+            return
+        if self._supply_blocked():
             return
         if ops_guard.manual(self.bridge) and (self.cfg.max_rpm>120 or self.cfg.acc!=10):
             self.log('EN1 需要加速度 10 和最高 120 RPM。')
@@ -1119,10 +1155,14 @@ class App:
             # A descheduled key scan must not renew its own input lease.
             sampled_at = time.monotonic()
             self.active = self.keys.actions()
+            if getattr(self.bridge,'ops50',False):
+                self.unlock.track_rest(sampled_at)
             self._drive(sampled_at)
             self._record_control_state()
             if getattr(self.bridge,'ops50',False) and self.ctrl:
                 running = self.race.keys if self.speed_profile=='race' else self.active
+                if self.heading.waiting or self._bias_hold:
+                    running = set()  # retain the full braking tail of the last line
                 self.lines.update(self.bridge, self.ctrl.motors, running, self.armed,
                                   self._record_event, self._line_mode(), self.heading.cross_applied)
                 if self.race.keys and self.lines.current:
@@ -1177,6 +1217,7 @@ class App:
                 if self.heading.reason:
                     color = '#A33724'
             self.ops_label.configure(text=msg,foreground=color)
+            self._show_supply()
             if self.sensor_window is not None and self.sensor_window.exists():
                 self.sensor_window.refresh(self.bridge)
             self._flush_log()
@@ -1191,6 +1232,32 @@ class App:
             interval = 20 if ops_guard.manual(self.bridge) else self.tick_ms
             self.root.after(max(1, interval-round(1000*(time.monotonic()-started))), self.tick)
 
+    def _supply_blocked(self):
+        if ops_guard.manual(self.bridge) and self.unlock.supply_notice:
+            self.log('上次供电预检未通过，保持锁定。检查供电后用 Enter 重新预检。')
+            return True
+        return False
+
+    def _show_supply(self):
+        check = self.unlock.last_supply
+        text, color = '', '#506070'
+        if self.unlock.phase.startswith('power_'):
+            text, color = '回转供电 · 正在预检', '#99520a'
+        elif check:
+            tag = '上次预检' if self.bridge else '历史预检'
+            state = dict(low='偏低', high='偏高', invalid='未确认', ok='通过')[check['result']]
+            volts = check['volts']
+            value = ''
+            if volts is not None:
+                digits = 6 if check['result'] != 'ok' and round(volts, 3) in (20., 28.) else 3
+                value = f' {volts:.{digits}f} V'
+            text = f"{tag} {check['local_time']}{value} · {state}"
+            if self.bridge:
+                color = '#126459' if check['result']=='ok' else '#a33724'
+        elif ops_guard.manual(self.bridge):
+            text = '回转供电 · 未测' + ('，需复检' if self.unlock.supply_notice else '')
+        self.supply_label.configure(text=text, foreground=color)
+
     def _line_mode(self):
         if self.heading.engaged:
             return self.heading.phase
@@ -1203,9 +1270,16 @@ class App:
         color = '#126459'
         if self.speed_profile=='race' and self.race_notice:
             msg,color = '已锁定 · ' + self.race_notice,'#a33724'
+        elif self.armed and self._bias_hold:
+            msg,color = '零偏保护制动 · 松开方向键，等四轮零速更新后重新按键', '#a33724'
         elif self.armed and self.lines.zero_age is not None and self.lines.zero_age>=42:
-            msg = f'已连续 {int(self.lines.zero_age)} s 未更新零偏，请松键停稳，等“四轮零速更新”'
+            remaining=max(0,52-int(self.lines.zero_age))
+            msg = f'距零偏保护制动约 {remaining} 秒，请松开方向键停稳，等待零偏更新'
             color = '#a33724'
+        elif not self.armed and not line and self.bridge and getattr(self.bridge,'ops50',False):
+            msg,color = ops_display.standstill_label(self.bridge)
+            if not self.unlock.rest.window.still() and '已更新' in msg:
+                msg,color = 'OPS 零偏已更新 · 等待车身连续停稳', '#99520a'
         elif not self.track.trace.live:
             msg, color = '等待连续有效的 OPS 数据', '#99520a'
         elif self.speed_profile=='race' and self.race.settled:
@@ -1219,9 +1293,15 @@ class App:
             msg, color = '数据中断，本段落点无效', '#a33724'
         elif line:
             x,y = ((end-start)/100 for start,end in zip(line['origin'],line['end']))
-            if self.track.swap:
-                x,y = y,x
-            msg = f"{line['keys']}  {line['phase']}   ΔX {x:+.1f}   ΔY {y:+.1f}   最大偏线 {line['peak']:.1f} mm"
+            if self.track.body_view:
+                frame=BodyFrame(*line['origin'],line['raw'],line['heading'],line['tick0'])
+                right,forward=frame.project(x,y)
+                delta=f'向右 {right:+.1f}   向前 {forward:+.1f}'
+            else:
+                if self.track.swap:
+                    x,y = y,x
+                delta=f'ΔX {x:+.1f}   ΔY {y:+.1f}'
+            msg = f"{line['keys']}  {line['phase']}   {delta}   最大偏线 {line['peak']:.1f} mm"
             if abs(line['cross'])>2 or line['phase']=='未确认停稳':
                 color = '#a33724'
         else:
@@ -1376,6 +1456,21 @@ class App:
         if self.race.settled is not None and self.race.settled is not previous_result:
             self._record_event('race_settled',dict(self.race.settled,run=self.race.monitor_id))
 
+    def _bias_brake(self):
+        # Firmware expires the estimator at 60 s. A learning flag can outlive
+        # its block by ~3 s. Reserve time to coast and reacquire a full block.
+        # This is an ordinary neutral, never a renewal of the original lease.
+        if not getattr(self.bridge,'ops50',False) or not ops_guard.manual(self.bridge):
+            return False
+        age=self.lines.zero_age
+        if age is not None and age>=52:
+            if not self._bias_hold:
+                self._record_event('bias_brake',dict(age=age,keys=sorted(self.active)))
+            self._bias_hold=True
+        elif self._bias_hold and not self.active and age==0. and not ops_guard.startup(self.bridge)[0]:
+            self._bias_hold=False
+        return self._bias_hold
+
     def _drive(self, sampled_at=None):
         now = time.monotonic()
         if sampled_at is None:
@@ -1409,7 +1504,8 @@ class App:
                     return
                 return self._race_drive(now,sampled_at)
             vx, vy, wz = drive.axes_from_actions(self.active)
-            requested = drive.wheel_speeds(vx, vy, wz, self._gear_rpm(self.gear, turn=bool(wz)), self.cfg)
+            requested = (zero.copy() if self._bias_brake() else
+                drive.wheel_speeds(vx, vy, wz, self._gear_rpm(self.gear, turn=bool(wz)), self.cfg))
             self.requested_speeds = requested
             balance = getattr(self, "fine_balance_enabled", False)
             if balance and self.active and (
@@ -1434,19 +1530,21 @@ class App:
                 # 松手/零请求：清整形状态并立即下发 0，仍由驱动内部加速度缓停。
                 self._reset_planner(now)
                 if self.active:
-                    self.heading.reason = '请松开方向键'
+                    self.heading.reason = '等待零偏更新和松键' if self._bias_hold else '请松开方向键'
                 self.speeds = zero
             else:
                 try:
                     fused = bool(getattr(self.bridge,'ops50',False) and ops_guard.manual(self.bridge))
-                    path = (fused and self.speed_profile=="fine" and not balance
+                    normal = (fused and self._manual_range(self.gear) and
+                              manual_line.supported(self.cfg,self.active,requested))
+                    path = normal or (fused and self.speed_profile=="fine" and not balance
                             and line_assist.supported(self.cfg,self.active,requested))
                     if fused:
-                        signature = (frozenset(self.active),tuple(requested.items()),path)
+                        signature = (frozenset(self.active),tuple(requested.items()),path,normal)
                         if self.heading.input_id not in (None,signature):
                             # Continue from the actual trimmed output. Never snap
                             # back to the untrimmed shape across key changes.
-                            if self.heading.used:
+                            if self.heading.used or self.heading.manual_active:
                                 self.planner.resume_from(self.speeds,requested,now)
                             self.sync.reset()
                             self.heading.reset()
@@ -1461,7 +1559,8 @@ class App:
                         if stopped:
                             stopped = self.bridge.encoder_link.check(start=True)[0] is None
                         if path:
-                            self.speeds = self.heading.control(
+                            correct = self.heading.manual if normal else self.heading.control
+                            self.speeds = correct(
                                 time.monotonic(),self.active,self.cfg,requested,self.speeds,self.bridge,motors,self.sync,stopped)
                             if self.heading.line_fault:
                                 reason=self.sync.fault or self.heading.line_fault
@@ -1588,8 +1687,10 @@ class App:
         if getattr(self.bridge,'ops50',False):
             age = self.lines.zero_age
             warn = age is not None and age>=42
-            words = ('松键等零偏更新' if warn else
+            words = ('已制动 · 松方向键' if self._bias_hold else '松键等零偏更新' if warn else
                      '赛速 · 底盘纠偏' if self.speed_profile=='race' else
+                     '换向 · 等待停稳' if self.heading.waiting else
+                     '遥控 · 八向纠偏' if self.heading.manual_active else
                      '精细 · 八向纠偏' if self.speed_profile=='fine' and not self.cfg.strafe_swap
                      and not self.cfg.strafe_a_pct and not self.cfg.strafe_d_pct
                      and heading_assist.calibrated(self.cfg) and 8<=self._gear_rpm(self.gear)<=12
@@ -1656,7 +1757,10 @@ class App:
         rpm = min(self.cfg.gears[2], LINK_SPEEDS[2]) if preview else self._gear_rpm(self.gear, turn=bool(wz))
         lateral = min(self.cfg.strafe_rpm, rpm if preview else self._gear_rpm(self.gear))
         c.create_text(440, 352, anchor='e', text=f'{gear_name}  {rpm} RPM', fill='#e0e0e0', font=(FONT, 14, 'bold'))
-        caption = '斜向 ≤ 72 RPM' if self.speed_profile=='race' else f'横移 ≤ {lateral} RPM'
+        if self.speed_profile=='race' or self._manual_range(self.gear) and rpm>72:
+            caption = f'横移 ≤ {min(lateral,72)} · 斜向 ≤ 72 RPM'
+        else:
+            caption = f'横移 ≤ {lateral} RPM'
         c.create_text(440, 384, anchor='e', text=caption, fill='#9e9e9e', font=(FONT, 10))
 
         c.finish()

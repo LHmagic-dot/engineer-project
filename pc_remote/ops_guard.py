@@ -3,6 +3,7 @@ import threading
 import time
 
 import heading_assist
+from race_observation import WHEEL_TRIP_RPM
 from mechanism_client import parse_status
 
 # Match the existing parallel-client update deadline. The writer checks the
@@ -31,12 +32,16 @@ def linked_status_ok(s):
                 and (not s["va"] or s["vd"]))
 
 
-def chassis_only_status_ok(s):
+def chassis_only_status_ok(s,*,observed_done=False):
     """Race driving must not prepare, arm or send a vector to any mechanism."""
+    if observed_done and not (s and s.get('js')==9 and s['ready']==7 and s['jh']==1
+            and s.get('zw')==0 and s['axis']==255
+            and not any(s[k] for k in ('token','seq','vs','vd'))):
+        return False
     return bool(s and s['ok'] and s['mix'] and s['xhost'] and s['uack'] and s['jh']
                 and s.get('vp') and s.get('sr') and s['vec']==7 and s['ready'] & 1
                 and not (s['fault'] or s['busy'] or s['armed'] or s['va'] or s['vm']
-                         or s['yprobe'] or s.get('js',0)))
+                         or s['yprobe'] or (not observed_done and s.get('js',0))))
 
 
 def manual(bridge):
@@ -82,10 +87,12 @@ class DriveBinding:
         self._session = None
         self._fault = None
         self._input_at = None
+        self._wheel_watch = None
 
     def begin(self, bridge, *, linked=False, chassis_only=False):
         with self._lock:
             self._input_at = None
+            self._wheel_watch = None
             self._linked = linked
             self._chassis_only = chassis_only
             self._axis_watch = getattr(bridge,'axis_watch',None)
@@ -100,8 +107,27 @@ class DriveBinding:
             self._errors = getattr(bridge,"errors",0)
             return self._fault
 
+    def watch_translation(self,motors,enable):
+        # The reader publishes immutable tuples. Check intervening RPM at
+        # both keyboard and final write guard, including during release.
+        with self._lock:
+            if not enable:
+                self._wheel_watch=None
+            elif self._wheel_watch is None and self._session is not None:
+                self._wheel_watch=(motors,time.monotonic())
+
+    def _wheel_excess(self):
+        if self._wheel_watch is not None:
+            motors,start=self._wheel_watch
+            for mid,m in motors.items():
+                if (abs(m.rpm or 0)>WHEEL_TRIP_RPM or
+                        any(t>=start and type(r) is int and abs(r)>WHEEL_TRIP_RPM
+                            for t,_,r in reversed(m.recent_speed))):
+                    return f'ID{mid} 轮速超过 {WHEEL_TRIP_RPM} RPM'
+
     def end(self):
         with self._lock:
+            self._wheel_watch = None
             self._input_at = None
             self._session = None
 
@@ -134,6 +160,7 @@ class DriveBinding:
                 if self._expire_input(time.monotonic()):
                     return INPUT_EXPIRED
                 failure, current = _manual_check(bridge)
+                failure = failure or self._wheel_excess()
                 if not failure and getattr(bridge,'errors',0)!=self._errors:
                     failure = '串口拒绝指令或接收溢出，请停稳后重新解锁'
                 if not failure and current != self._session:
@@ -148,7 +175,8 @@ class DriveBinding:
                 if not failure and self._chassis_only:
                     entry = getattr(bridge, "mechanism_status", None)
                     if not (entry and 0 <= time.monotonic()-entry[0] < .5
-                            and chassis_only_status_ok(parse_status(entry[1]))):
+                            and chassis_only_status_ok(parse_status(entry[1]),
+                                observed_done=getattr(self._axis_watch,'done_at',None) is not None)):
                         failure = '赛速机构状态异常或回读过期'
                 if not failure and self._linked:
                     # A later good U? reply cannot erase a rejection between polls.
