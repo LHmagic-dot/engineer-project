@@ -272,6 +272,10 @@ class Keyboard(unittest.TestCase):
                     y-=l*MM_PER_RPM_S*.02
                 self.assertIsNotNone(stop,a.race.note)
                 self.assertAlmostEqual((x*x+y*y)**.5,800,delta=15)
+                self.assertIsNotNone(a.race.settled)
+                self.assertEqual(a.race.settled['keys'],command)
+                self.assertTrue(a.race.settled['distance_stop'])
+                self.assertAlmostEqual(a.race.settled['along_error'],(x*x+y*y)**.5-800,delta=.02)
                 self.assertEqual(peak,72 if len(command)==2 else 80)
                 self.assertFalse(any(w.startswith(('UE','UB','UV','UR')) for w in writes))
                 self.assertTrue(a.race.blocked)
@@ -296,6 +300,59 @@ class Keyboard(unittest.TestCase):
             self.assertTrue(a.armed)
             self.assertTrue(a.race.blocked)
             self.assertEqual(a.race.keys,frozenset())
+            self.assertIsNotNone(a.race.settled)
+            self.assertFalse(a.race.settled['distance_stop'])
+            self.assertIsNone(a.race.settled['along_error'])
+
+    def test_plausible_endpoint_after_pose_jump_is_not_logged_as_settled(self):
+        with linked('01') as ctx:
+            a,p,b,c,t,held,writes,update=ctx
+            self.drive(ctx)
+            a.active.clear()
+            a._drive(t())
+            t.advance(.04)
+            publish(b,round((t()-1000)*50),False,20000,0)
+            observe(b.axis_watch,round(t()*1000))
+            a._drive(t())
+            self.assertIn('定位跳变',a.race_notice)
+            self.assertFalse(a.armed or any(a.sent.values()) or a.race.settled)
+
+    def test_wheel_zero_is_not_a_ground_stop(self):
+        from test_keyboard_drive import feed_position
+        for fault in ('ground','encoder'):
+            with self.subTest(problem=fault),linked('01') as ctx:
+                a,p,b,c,t,held,writes,update=ctx
+                self.drive(ctx)
+                a.active.clear()
+                a._drive(t())
+                for i in range(1,31):
+                    update(.08,vp=1,sr=1,js=0,zw=0)
+                    publish(b,round((t()-1000)*50),False,i*70 if fault=='ground' else 0,0)
+                    observe(b.axis_watch,round(t()*1000))
+                    if fault=='encoder':
+                        feed_position(c,1,i*90)
+                    c._speed_plan(t())
+                    a._drive(t())
+                    self.assertIsNone(a.race.settled)
+                    self.assertFalse(any(a.sent.values()))
+                    if not a.armed:break
+                self.assertFalse(a.armed)
+                self.assertIn('未确认停稳',a.race_notice)
+
+    def test_review_only_while_disconnected(self):
+        import keyboard_drive as kd
+        from test_keyboard_drive import gui_app
+        from unittest.mock import patch
+        with patch.object(kd.os,'startfile',create=True) as launch, patch.object(kd.x42s,'list_ports',return_value=[]):
+            with gui_app(FakeClock()) as a:
+                a.btn_review.invoke()
+                launch.assert_called_once_with(str(kd.RACE_REVIEW))
+            launch.reset_mock()
+            with linked('01') as ctx:
+                ctx[0].btn_review.invoke()
+                self.drive(ctx)
+                ctx[0]._open_race_review()
+            launch.assert_not_called()
 
     def test_forbid_spin_or_single_wheel(self):
         with linked('01') as ctx:

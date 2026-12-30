@@ -46,6 +46,7 @@ from sensor_log import SessionRecorder, marker_payload, session_metadata
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'drive_config.json')
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RECORDING_ROOT = PROJECT_ROOT / 'recordings'
+RACE_REVIEW = PROJECT_ROOT / 'validation_line_20261229' / '赛速与路线复核.html'
 EXPERIMENTS = {'静止': 'static', '前进': 'forward', '后退': 'backward', '左移': 'left', '右移': 'right', '左转': 'ccw', '右转': 'cw', '矩形': 'rectangle', '自定义': 'custom'}
 MARKER_PHASES = {'起点': 'start', '终点': 'end', '备注': 'note'}
 TICK_MS = 40
@@ -337,10 +338,25 @@ class App:
         ttk.Label(marks, text='备注').pack(side='left', padx=(6, 2))
         ttk.Entry(marks, textvariable=self.var_note, width=22).pack(side='left')
         ttk.Button(marks, text='打点', width=7, takefocus=False, command=self.add_marker).pack(side='left', padx=5)
+        self.btn_review = ttk.Button(marks,text='八向复盘与路线',takefocus=False,
+                                     command=self._open_race_review)
+        self.btn_review.pack(side='right',padx=5)
         self.ops_label = ttk.Label(bottom,text='四轮反馈    未连接',anchor='w',width=1)
         self.ops_label.pack(fill='x',pady=(6,0))
         self.txt = tk.Text(bottom, height=3, state='disabled')
         self.txt.pack(fill='x', pady=(8, 0))
+
+    def _open_race_review(self):
+        # Never transfer focus or launch another process during a live session.
+        if self.bridge or self.ctrl or self.armed or self.test_wheel or self.unlock.pending:
+            return
+        if not RACE_REVIEW.is_file():
+            self.log('未找到历史报告，请检查 validation_line_20261229 文件夹。')
+            return
+        try:
+            os.startfile(str(RACE_REVIEW))
+        except (OSError,AttributeError) as exc:
+            self.log(f'无法打开离线报告 {exc}')
 
     def toggle_recording(self):
         if self.recorder is not None and self.recorder.snapshot()['accepting']:
@@ -629,6 +645,7 @@ class App:
                 self.toggle_recording()
         self.sent = {mid: 0 for mid in self.sent}
         self.btn_conn.configure(text='断开')
+        self.btn_review.configure(state='disabled')
         self.lbl_conn.configure(text=f'已连接 {port}', foreground='green')
         if ops_guard.manual(self.bridge):
             self.profile_label.configure(text='EN1 + OPS 50 Hz' if getattr(self.bridge,'ops50',False) else 'EN1  ·  四轮与三轴')
@@ -669,6 +686,7 @@ class App:
         self.ctrl = self.bridge = None
         self._reset_speed_profile()
         self.btn_conn.configure(text='连接')
+        self.btn_review.configure(state='normal')
         self.lbl_conn.configure(text='未连接', foreground='gray')
         if was_connected:
             self.log('已停止全部电机并断开')
@@ -999,14 +1017,15 @@ class App:
         if self.speed_profile == 'race':
             self.race_notice = reason or '手动急停'
             if self.armed:
+                segment_id = self.race.monitor_id if self.race.keys or self.race.release is not None else None
                 try:
                     watch = self.binding._axis_watch
                     sample = watch.read() if watch else None
-                    self._record_event('race_stop',dict(reason=self.race_notice,keys=sorted(self.race.keys),
+                    self._record_event('race_stop',dict(reason=self.race_notice,run=segment_id,keys=sorted(self.race.keys),
                         feedback=self.heading.telemetry(),axes=sample[1] if sample else None,
                         current_rpm={i:m.rpm for i,m in self.ctrl.motors.items()} if self.ctrl else {}))
                 except Exception:
-                    self._record_event('race_stop',dict(reason=self.race_notice,telemetry_unavailable=True))
+                    self._record_event('race_stop',dict(reason=self.race_notice,run=segment_id,telemetry_unavailable=True))
         event = {'action': 'emergency_stop'}
         if reason:
             event['reason'] = reason
@@ -1106,6 +1125,8 @@ class App:
                 running = self.race.keys if self.speed_profile=='race' else self.active
                 self.lines.update(self.bridge, self.ctrl.motors, running, self.armed,
                                   self._record_event, self._line_mode(), self.heading.cross_applied)
+                if self.race.keys and self.lines.current:
+                    self.race.monitor_id = self.lines.current['run']
             # Poll keys and update targets independently of the heavier Tk plots.
             if ops_guard.manual(self.bridge):
                 if started < self._next_render:
@@ -1187,6 +1208,13 @@ class App:
             color = '#a33724'
         elif not self.track.trace.live:
             msg, color = '等待连续有效的 OPS 数据', '#99520a'
+        elif self.speed_profile=='race' and self.race.settled:
+            d = self.race.settled
+            travel = (f"沿线差 {d['along_error']:+.1f}" if d['distance_stop']
+                      else f"松键行程 {d['along']:.1f}")
+            msg = f"上段 {d['keys']} 停稳   {travel} mm   偏线 {d['cross']:+.1f} mm   偏航 {d['yaw']:+.2f}°"
+            if abs(d['cross'])>2 or abs(d['along_error'] or 0)>5:
+                color = '#a33724'
         elif line and line['phase']=='数据中断':
             msg, color = '数据中断，本段落点无效', '#a33724'
         elif line:
@@ -1330,6 +1358,7 @@ class App:
     def _race_drive(self, now, sampled_at):
         stopped = (now-self._last_motion>.35 and self._fresh_standstill(now)
                    and self.bridge.encoder_link.check(start=True)[0] is None)
+        previous_result = self.race.settled
         try:
             requested,output = self.race.step(
                 time.monotonic(),self.active,self.cfg,self.bridge,self.ctrl.motors,
@@ -1344,6 +1373,8 @@ class App:
         elif any(self.sent.values()):
             self._wheel_release = now
         self._send(output,sampled_at=sampled_at)
+        if self.race.settled is not None and self.race.settled is not previous_result:
+            self._record_event('race_settled',dict(self.race.settled,run=self.race.monitor_id))
 
     def _drive(self, sampled_at=None):
         now = time.monotonic()

@@ -198,6 +198,72 @@ class RaceTest(unittest.TestCase):
             self.assertGreater(max(map(abs,sent.values())),0)
             self.assertLessEqual(max(map(abs,sent.values())),33)
 
+    def test_settling_requires_four_stable_lateral_sweeps(self):
+        for grip in (.55,-.55):
+            with self.subTest(grip=grip):
+                h=RaceLine()
+                h.unit=(0,1)
+                h.braking=True
+                h.limit=50.
+                h.grip=grip
+                dp,dq=(80,39) if grip>0 else (39,80)
+                for _ in range(3):h._observe_settling(.4,35,0,dp,dq)
+                self.assertEqual(h._speed_scale(False),K)
+                h._observe_settling(.4,35,0,dp,dq)
+                self.assertTrue(h.adapted_braking)
+                self.assertAlmostEqual(h._speed_scale(False),.76*K)
+                self.assertEqual(h._finish_lead(),.06)
+                h.limit=14.
+                self.assertAlmostEqual(h._speed_scale(False),K)
+                self.assertEqual(h._finish_lead(),.12)
+                h._observe_settling(.4,70,0,dp,dq)
+                self.assertEqual(h.settle_scale,1.)
+                self.assertEqual(h._brake_floor(),4.)
+                h.reset()
+                self.assertFalse(h.adapted_braking or h.settle_history)
+
+    def test_settling_never_increases_braking_limit(self):
+        for rate in (4,6,8,10,14,22,32,48,52):
+            h=RaceLine()
+            h.unit=(0,-1)
+            h.braking=h.adapted_braking=True
+            h.settle_scale=.76
+            h.limit=rate
+            h.distance=800.
+            h.velocity=20.
+            self.assertLessEqual(h._motion(0,.02,.02,0,0),rate)
+            h.cross_mm=7.
+            self.assertEqual(h._speed_scale(False),K)
+            self.assertEqual(h._brake_floor(),4.)
+
+    def test_no_new_profile_on_variable_grip_or_heading_loss(self):
+        for event in ('late','motion','head','unstable','wrong-sign','cruise'):
+            h=RaceLine()
+            h.unit=(0,1)
+            h.braking=event!='cruise'
+            h.grip=.55
+            h.limit=48
+            for j in range(12):
+                h.cross_mm=8. if event=='motion' else 0.
+                h.error=2. if event=='head' else 0.
+                ds=48 if j%2 and event=='unstable' else 35
+                h._observe_settling(.66 if event=='late' else .4,ds,0,
+                                     -80 if event=='wrong-sign' else 80,39)
+            self.assertFalse(h.adapted_braking)
+            self.assertEqual(h.settle_scale,1.)
+
+    def test_partly_moving_diagonal_must_not_spin_until_timeout(self):
+        for key in ('WA','SD'):
+            for gain in (.23,.37,.5):
+                with self.subTest(key=key,gain=gain):
+                    a=simulate(key,grip=gain)
+                    self.assertEqual(a['fault'],'轮转与地面推进不符')
+                    self.assertLess(a['time'],3.)
+                    self.assertEqual(a['log'][-1][4],ZERO)
+            a=simulate(key,grip=.96)
+            self.assertIsNone(a['fault'])
+            self.assertLess(abs(a['s']-800),15)
+
     def test_disagreement_stops(self):
         for key in ('WA','A','W'):
             with self.subTest(key=key),fake_monotonic(FakeClock()) as c:

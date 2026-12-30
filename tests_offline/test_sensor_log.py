@@ -23,6 +23,42 @@ class RecordingTests(unittest.TestCase):
             r.stop('test_cleanup');r.wait(3)
         self.tmp.cleanup()
 
+    def test_race_controller_sources_are_recorded(self):
+        from sensor_log import session_metadata
+        import hashlib
+        root=Path(__file__).resolve().parents[1]
+        source=session_metadata(root,'FAKE',{},False)['source_sha256']
+        for module in ('race_line','race_session','race_observation','traction_control'):
+            key=f'pc_remote/{module}.py'
+            self.assertEqual(source[key],hashlib.sha256((root/key).read_bytes()).hexdigest())
+
+    def test_race_summary_never_transfers_a_result_to_a_later_segment(self):
+        import sys
+        with mock.patch.object(sys,'path',[str(Path(__file__).resolve().parents[1]/'ops')]+sys.path):
+            from line_report import analyze
+        events=[]
+        def add(kind,**payload):
+            events.append(json.dumps(dict(host_monotonic_ns=len(events)*1000000,kind=kind,payload=payload)))
+        def begin(i):
+            add('line_sample',row=[0,20*i],line=dict(run=i,keys='W',phase='行驶',cross=1.,
+                along=700.,raw=0,origin=[0,0],end=[70000,-100]),trim=1,motors=[[x,None,None,0] for x in range(1,5)])
+        begin(1)
+        add('race_settled',run=1,distance_stop=True,along=799.6,cross=2.,yaw=-.1,along_error=-.4,coast_sec=.66)
+        add('race_stop',run=None,reason='manual lock after stop')
+        begin(2)
+        add('race_stop',run=2,reason='speed')
+        begin(3)
+        path=self.root/'events.jsonl'
+        path.write_text('\n'.join(events)+'\n',encoding='utf8')
+        first,second,third=analyze(path)[0]
+        self.assertEqual(first['settled_along'],799.6)
+        self.assertEqual(first['along'],700.)
+        self.assertEqual(first['along_error'],-.4)
+        self.assertEqual(second['race_stop'],'speed')
+        self.assertIsNone(second['settled_along'])
+        self.assertIsNone(third['distance_stop'])
+        self.assertIsNone(third['race_stop'])
+
     def recorder(self, **kwargs):
         r=SessionRecorder(self.root, {'data_origin':'offline_test','port':'FAKE','drive_config':{}}, **kwargs)
         self.recorders.append(r)

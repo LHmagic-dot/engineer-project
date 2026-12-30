@@ -17,6 +17,7 @@ class TractionLimit:
     RELEASE = .73
     STRAFE_FLOOR = 62.
     STRAFE_TRIGGER = .39
+    DIAGONAL_TRIGGER = .57
 
     def __init__(self):
         self.window = deque(maxlen=16)
@@ -71,7 +72,7 @@ class TractionLimit:
         if self.ratio is None or s<5:
             self.low_ms=self.good_ms=0
             return
-        low = self.ratio < (.57 if diag else self.STRAFE_TRIGGER)
+        low = self.ratio < (self.DIAGONAL_TRIGGER if diag else self.STRAFE_TRIGGER)
         self.low_ms = self.low_ms + min(dt,60) if low else 0
         self.good_ms = self.good_ms + min(dt,60) if self.ratio>=(self.RELEASE if diag else .60) else 0
         if self.cap is None and self.low_ms>=80 and peak>=(22 if diag else 59):

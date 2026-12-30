@@ -3,13 +3,15 @@
 No serial writer. A held key can start only one segment. A release or change
 of direction always requests zero, including during approach and braking.
 """
+from collections import deque
 import math
 
 import drive
 import ops_guard
 from heading_assist import angle, feedback
 from line_assist import ZERO
-from line_monitor import course, project
+from line_monitor import course, name, project
+from ops_display import cadence
 from race_line import request_rpm
 from wheel_sync import WheelSync
 
@@ -24,6 +26,9 @@ class RaceSession:
         self.blocked = False
         self.note = ''
         self.release = None
+        self.settled = self.tail = None
+        self.tail_poses = deque(maxlen=16)
+        self.monitor_id = None
 
     @staticmethod
     def _idle():
@@ -33,13 +38,15 @@ class RaceSession:
         self.blocked = bool(keys)
         self.pending = frozenset()
         if self.keys:
+            self.released_keys = self.keys
             self.keys = frozenset()
+            self.tail = None
+            self.tail_poses.clear()
             self.release = now
         self.note = note
         return self._idle()
 
-    @staticmethod
-    def _coast(now, bridge, heading):
+    def _coast(self, now, bridge, heading):
         sample = feedback(bridge, now)
         if not sample or sample[0] != heading.segment:
             raise ValueError('制动中定位失效')
@@ -48,16 +55,55 @@ class RaceSession:
         if (abs(angle(a[6]-heading.ref)) >= 3000 or abs(e) >= 32
                 or math.hypot(s,e) >= 930 or s < -3):
             raise ValueError('制动超出赛段范围')
+        before = self.tail or heading.previous
+        step = (a[2]-before[2]) & 65535
+        dt = (a[1]-before[1]) & 0xffffffff
+        if (((a[16]-before[16]) & 0xffffffff)!=step
+                or (not step and a[1:12]!=before[1:12])
+                or (step and (not cadence(step,dt,True)
+                    or math.dist(a[3:5],before[3:5])*.01>1.5+.43*dt
+                    or abs(angle(a[6]-before[6]))>20*dt))):
+            raise ValueError('制动中定位跳变')
+        self.tail = a
+        if step:
+            self.tail_poses.append(a)
+            while (len(self.tail_poses)>3 and
+                   ((a[1]-self.tail_poses[1][1])&0xffffffff)>=200):
+                self.tail_poses.popleft()
+        return s, e, angle(a[6]-heading.ref)*.001
+
+    def _settled(self,now,motors):
+        # A zero RPM response cannot rule out body motion with locked wheels.
+        # Require fresh post-release position pairs and a continuous 200 ms
+        # span of distinct ground poses. Never use this result alone to arm.
+        if (len(self.tail_poses)<3 or
+                ((self.tail[1]-self.tail_poses[0][1])&0xffffffff)<200):
+            return False
+        if any(math.dist(p[3:5],self.tail[3:5])>100 or
+               abs(angle(p[6]-self.tail[6]))>120 for p in self.tail_poses):
+            return False
+        if set(motors)!={1,2,3,4}:
+            return False
+        for m in motors.values():
+            a,b=m.position_pair
+            if (not a or not b or a[0]<=self.release or not .05<=b[0]-a[0]<.36
+                    or not 0<=now-b[0]<.36 or abs(a[1]-b[1])>48):
+                return False
+        return True
 
     def step(self, now, keys, cfg, bridge, motors, planner, sync, heading, stopped):
         keys = frozenset(keys)
         if self.release is not None:
-            self._coast(now,bridge,heading)
+            s,e,yaw = self._coast(now,bridge,heading)
             self.blocked = bool(keys)
-            if not stopped or now-self.release < .5:
+            if not stopped or now-self.release < .5 or not self._settled(now,motors):
                 if now-self.release >= 2.1:
-                    raise ValueError('制动后四轮未确认停稳')
+                    raise ValueError('制动后四轮或 OPS 未确认停稳')
                 return self._idle()
+            self.settled = dict(keys=name(self.released_keys),distance_stop=heading.finished,
+                                along=round(s,3),cross=round(e,3),yaw=round(yaw,3),
+                                along_error=round(s-self.LENGTH_MM,3) if heading.finished else None,
+                                coast_sec=round(now-self.release,3),seq=self.tail[2])
             self.release = None
             heading.reset()
             sync.reset()
@@ -85,6 +131,8 @@ class RaceSession:
             heading.reset()
             sync.reset()
             planner.reset(now)
+            self.settled = self.tail = None
+            self.monitor_id = None
             self.keys,self.pending = keys,frozenset()
             self.start = now
             self.note = ''
