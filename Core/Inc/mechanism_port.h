@@ -9,6 +9,7 @@ typedef struct {
  uint8_t fault_reason,fault_axis;int16_t fault_speed,fault_command;
  uint8_t step_stopping;      /* per-axis stop proof still pending */
  uint8_t zero_samples[2];
+ uint32_t moving_samples; /* count of matched nonzero K/L speed replies since init */
  uint8_t speed_valid,pos_valid; /* bit per axis: fresh matched 0x35 / 0x36 reply */
  int16_t speed_rpm10[2];      /* signed 0.1 rpm */
  uint32_t pos_mag[2];         /* raw 0.1 deg magnitude (full 32-bit range) */

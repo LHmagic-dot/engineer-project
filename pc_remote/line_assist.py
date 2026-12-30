@@ -128,7 +128,7 @@ class LineAssist(ha.HeadingAssist):
                 return False
         return True
 
-    def _read(self, now, unit, bridge):
+    def _read(self, now, unit, bridge, *, max_mm_ms=.115):
         reading = ha.feedback(bridge, now)
         if not reading:
             return self._fault('航向不可用')
@@ -154,7 +154,7 @@ class LineAssist(ha.HeadingAssist):
         if step:
             turn = ha.angle(a[6]-old[6])
             distance = math.hypot(a[3]-old[3],a[4]-old[4])*.01
-            if distance>1.5+.115*dt:
+            if distance>1.5+max_mm_ms*dt:
                 return self._fault('位置跳变')
             if abs(turn)>20*dt:
                 return self._fault('航向跳变')

@@ -1,4 +1,7 @@
 #include "mechanism_app.h"
+#if defined(RC_EN1_OPS) && RC_EN1_OPS
+#include "ops.h"
+#endif
 #include "mechanism_remote.h"
 #include "mechanism_parallel.h"
 #include "mechanism_port.h"
@@ -191,8 +194,45 @@ void Mechanism_Service(void){
   else if((uint32_t)(now-wheel_stop_retry)>=50u){wheel_stop_retry=now;(void)CanBridge_PriorityStopWheels();}
  }
 }
+#if defined(RC_EN1_OPS) && RC_EN1_OPS
+/* Compact bench telemetry replaces a >450-byte UT response on a 115200 link.
+ * Uses the existing rate-limited 0x35/0x36 queries only. Never grants motion,
+ * invokes service, refreshes a lease or clears any state on the caller's behalf.
+ * First return value is nonzero for faults OR mechanism ownership. A changing
+ * nonzero-speed counter catches samples between adjacent host snapshots. */
+static void report_observation(uint32_t query){
+ uint32_t t=HAL_GetTick();
+ MP_Diagnostics d;MP_GetDiagnostics(&d,t);
+ unsigned unsafe=state.armed||parallel.armed||state.fault||state.stop_pending_mask||
+   wheel_stop_pending||d.port_fault||d.can2_fault||d.step_stopping||d.yaw_fault||
+   d.fault_reason||d.can_fault_code||d.yaw_command_mrad_s||d.yaw_holding||
+   d.yaw_trial_window_active||d.command_rpm10[0]||d.command_rpm10[1]||MP_Busy();
+ char out[224];
+ int n=snprintf(out,sizeof out,"UO,%04X,%lu,%u,%u,%u,%lu,%d,%lu,%u,%lu,%lu,%d,%lu,%u,%lu,%lu,%u,%u,%ld,%ld,%lu",
+   (unsigned)query,(unsigned long)t,unsafe,(unsigned)d.speed_valid,(unsigned)d.pos_valid,
+   (unsigned long)d.moving_samples,
+   (int)d.speed_rpm10[0],(unsigned long)d.speed_at[0],(unsigned)d.pos_negative[0],
+   (unsigned long)d.pos_mag[0],(unsigned long)d.pos_at[0],
+   (int)d.speed_rpm10[1],(unsigned long)d.speed_at[1],(unsigned)d.pos_negative[1],
+   (unsigned long)d.pos_mag[1],(unsigned long)d.pos_at[1],
+   (unsigned)d.yaw_state,(unsigned)d.yaw_have_feedback,(long)d.yaw_position_mrad,
+   (long)d.yaw_velocity_mrad_s,(unsigned long)d.yaw_last_rx);
+ if(n<=0||(unsigned)n>sizeof out-7u)return;
+ unsigned crc=Ops_Crc16((const uint8_t*)out,(unsigned)n);
+ if(snprintf(out+n,7,",%04X\r",crc)==6)Uart1_Puts(out);
+}
+#endif
 bool Mechanism_Command(const char *s,unsigned n){
  if(!n||s[0]!='U')return false;
+#if defined(RC_EN1_OPS) && RC_EN1_OPS
+ /* UO2 remains the existing mode command. This longer prefix is disjoint. */
+ if(n>=3&&s[1]=='O'&&s[2]=='?'){
+  uint32_t query;
+  if(n==7&&hex(s+3,4,&query))report_observation(query);
+  else Uart1_Puts("UO,ERR\r");
+  return true;
+ }
+#endif
  /* A read/rejected read must neither service nor cancel the motion session. */
  if(n>=2&&s[1]=='Y'){report_yaw_trace(s,n);return true;}
  if(n==2&&s[1]=='P'){

@@ -572,7 +572,7 @@ int main(void){
  assert(!speed_waiting[0]&&(diag_speed_valid&1u)&&diag_speed_rpm10[0]==-100&&diag_speed_at[0]==now+1u);
  assert(zero_samples[0]==0&&!step_stopping); /* cached outside stopping, never stop proof */
  poll_at(now+1u);
- MP_GetDiagnostics(&dg,now);assert((dg.speed_valid&1u)&&dg.speed_rpm10[0]==-100&&dg.speed_at[0]==now);
+ MP_GetDiagnostics(&dg,now);assert((dg.speed_valid&1u)&&dg.speed_rpm10[0]==-100&&dg.speed_at[0]==now&&dg.moving_samples>0);
  /* Rotate to the axis-0 position read at the 25 ms boundary. */
  poll_at(now+24u);abort_owner(0);ds=sends;
  MP_GetDiagnostics(&dg,now);

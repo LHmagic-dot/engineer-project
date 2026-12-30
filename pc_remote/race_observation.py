@@ -1,0 +1,137 @@
+"""Read-only compact K/L telemetry on the OPS50 bridge, for chassis-only runs."""
+import binascii
+import re
+import secrets
+import threading
+import time
+
+
+WHEEL_TRIP_RPM = 85
+
+
+def decode(line, token):
+    body, _, crc = line.rpartition(',')
+    if (not body.isascii() or not body.startswith(f'UO,{token:04X},')
+            or crc != f'{binascii.crc_hqx(body.encode("ascii"),65535):04X}'):
+        return None
+    fields = body.split(',')[2:]
+    if len(fields)!=20 or any(not re.fullmatch(r'-?[0-9]{1,10}',s) for s in fields):
+        return None
+    d=dict(zip(('tick unsafe sv pv moving s0 st0 pn0 pm0 pt0 s1 st1 pn1 pm1 pt1 '
+                'ys yv yp yvel yrx').split(),map(int,fields)))
+    for k,x in d.items():
+        if k in ('unsafe','pn0','pn1','yv'):
+            valid=x in (0,1)
+        elif k in ('sv','pv'):
+            valid=0<=x<=3
+        elif k in ('yp','yvel'):
+            valid=-2147483648<=x<=2147483647
+        elif k in ('s0','s1'):
+            valid=-32768<=x<=32767
+        else:
+            valid=0<=x<=4294967295
+        if not valid:
+            return None
+    return d
+
+
+def positions(d):
+    return tuple(d['pm'+k]*(-1 if d['pn'+k] else 1) for k in '01')
+
+
+def issue(d,reference=None):
+    if d['unsafe']:
+        return '机构忙或有故障'
+    if d['sv']!=3 or d['pv']!=3 or any(
+            ((d['tick']-d[k])&0xffffffff)>=380 for k in ('st0','pt0','st1','pt1')):
+        return '升降或伸缩反馈延迟'
+    for i,label in (('0','升降 ID5'),('1','伸缩 ID6')):
+        if d['s'+i]:
+            return f"{label} 非零速度 {d['s'+i]/10:+.1f} RPM"
+    if reference and d['moving']!=reference['moving']:
+        return '两次回读间出现过升降或伸缩速度'
+    if d['yv']:
+        if ((d['tick']-d['yrx'])&0xffffffff)>=380 or abs(d['yvel'])>3:
+            return '回转反馈异常'
+    elif d['ys'] or d['yrx'] or d['yvel']:
+        return '回转状态异常'
+    if reference:
+        if max(abs(a-b) for a,b in zip(positions(d),positions(reference)))>2:
+            return '升降或伸缩位置变化'
+        if d['yv']!=reference['yv'] or d['ys']!=reference['ys'] or abs(d['yp']-reference['yp'])>3:
+            return '回转状态变化'
+    return None
+
+
+class AxisWatch:
+    """One outstanding read, monotone times and latched failure after binding."""
+    def __init__(self):
+        self.lock=threading.Lock()
+        self.token=secrets.randbits(16)
+        self.sent=self.latest=self.reference=self.fault=None
+
+    def _reject(self,why):
+        self.latest=None
+        self.sent=None
+        if self.reference is not None and not self.fault:
+            self.fault=why
+
+    def wheel_speed(self, motor_id, rpm):
+        # Catch a transient 0x35 response even if the next GUI frame is late.
+        if abs(rpm) > WHEEL_TRIP_RPM:
+            with self.lock:
+                self._reject(f'ID{motor_id} 轮速 {rpm} RPM 超限')
+
+    def request(self):
+        with self.lock:
+            now=time.monotonic()
+            if self.sent is not None:
+                if 0<=now-self.sent<.085:
+                    return
+                self._reject('机构观察请求超时')
+            self.sent=now
+            self.token=(self.token+1)&65535
+            return f'UO?{self.token:04X}\r'
+
+    def accept(self,line):
+        with self.lock:
+            now=time.monotonic()
+            d=decode(line,self.token)
+            if not d or self.sent is None or not 0<=now-self.sent<.085:
+                self._reject('机构观察回包无效')
+                return
+            if self.latest and not 0<((d['tick']-self.latest[1]['tick'])&0xffffffff)<160:
+                self._reject('机构观察时间不连续')
+                return
+            self.latest=(self.sent,d)
+            self.sent=None
+            if self.reference and not self.fault:
+                self.fault=issue(d,self.reference)
+
+    def read(self):
+        with self.lock:
+            if self.latest and not 0<=time.monotonic()-self.latest[0]<.160:
+                self._reject('机构观察中断')
+            return self.latest
+
+    def bind(self):
+        with self.lock:
+            if self.fault or self.reference is not None:
+                return self.fault or '重复机构观察绑定'
+            if not self.latest or not 0<=time.monotonic()-self.latest[0]<.120:
+                return '等待机构观察'
+            d=self.latest[1]
+            why=issue(d)
+            if not why:
+                self.reference=d
+            return why
+
+    def check(self):
+        with self.lock:
+            now=time.monotonic()
+            if not self.reference:
+                return '未绑定机构观察'
+            if not self.latest or not 0<=now-self.latest[0]<.160 or (
+                    self.sent is not None and not 0<=now-self.sent<.085):
+                self._reject('机构观察超时')
+            return self.fault

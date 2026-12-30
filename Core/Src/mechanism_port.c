@@ -124,6 +124,7 @@ static void observe_step(unsigned axis,uint32_t id,unsigned dlc,const uint8_t *d
  s->at=now;s->count++;step_diag[axis].rx++;
 }
 static uint8_t diag_speed_valid,diag_pos_valid;
+static uint32_t moving_samples;
 static int16_t diag_speed_rpm10[2];
 static uint32_t diag_speed_at[2],diag_pos_at[2],diag_pos_mag[2];
 static uint8_t diag_pos_negative[2];
@@ -166,7 +167,7 @@ static void diag_invalidate(void){
  XO_Reset(&extend_observer);
  current_seen=current_waiting=current_sent=false;
  current_request=current_at=current_ma=0;
- diag_speed_valid=diag_pos_valid=0;
+ diag_speed_valid=diag_pos_valid=0;moving_samples=0;
  memset(diag_speed_rpm10,0,sizeof diag_speed_rpm10);
  memset(diag_speed_at,0,sizeof diag_speed_at);
  memset(diag_pos_at,0,sizeof diag_pos_at);
@@ -763,7 +764,7 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
   if(speed_waiting[i]&&speed_sent[i]&&(uint32_t)(now-speed_request[i])<100u&&AF_ZdtXReadSpeed(f->data,f->dlc,&rpm10)){
    speed_waiting[i]=false;
    /* Live speed diagnostics update outside stopping; they are not stop proof. */
-   if(rpm10)stationary_samples[i]=0;
+   if(rpm10){stationary_samples[i]=0;moving_samples++;}
    else if(stationary_samples[i]<2&&(!stationary_samples[i]||(uint32_t)(now-stationary_at[i])>=40u)){stationary_samples[i]++;stationary_at[i]=now;}
    uint8_t bit=(uint8_t)(1u<<i);
    uint32_t gap=now-diag_speed_at[i];
@@ -1081,6 +1082,7 @@ void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
  d->step_stopping=step_stopping;
  d->zero_samples[0]=zero_samples[0];d->zero_samples[1]=zero_samples[1];
  d->speed_valid=diag_speed_valid;d->pos_valid=diag_pos_valid;
+ d->moving_samples=moving_samples;
  d->extension_speed_observed_valid=extend_observer.valid&&(diag_pos_valid&2u)&&(uint32_t)(now-diag_pos_at[1])<300u;
  d->extension_speed_observed_rpm10=extend_observer.rpm10;
  d->extension_speed_observed_at=diag_pos_at[1];

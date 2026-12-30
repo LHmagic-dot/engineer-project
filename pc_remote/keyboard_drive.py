@@ -33,6 +33,8 @@ from sensor_view import ImuPanel, SensorWindow
 import ops_display
 import heading_assist
 import line_assist
+import race_line
+from race_session import RaceSession
 from line_monitor import Monitor
 import ops_guard
 from linked_unlock import LinkedUnlock, ReversalHint
@@ -49,7 +51,7 @@ MARKER_PHASES = {'起点': 'start', '终点': 'end', '备注': 'note'}
 TICK_MS = 40
 TEST_SECONDS = 1.5
 LINK_SPEEDS = (20, 30, 40)
-SPEED_LABELS = {"linked": "联动", "fine": "精细", "original": "原挡"}
+SPEED_LABELS = {"linked": "联动", "fine": "精细", "original": "原挡", "race":"赛速"}
 TYPING_CLASSES = ('TEntry', 'Entry', 'TSpinbox', 'Spinbox', 'TCombobox', 'Text')
 FONT = 'Microsoft YaHei UI'
 
@@ -139,7 +141,9 @@ class App:
         self.root = root
         self.cfg = drive.DriveConfig.load(CONFIG_PATH)
         self.planner = drive.WheelTrajectory()
-        self.heading = line_assist.LineAssist()
+        self.heading = race_line.RaceLine()
+        self.race = RaceSession()
+        self.race_notice = ""
         self.lines = Monitor()
         self.binding = ops_guard.DriveBinding()
         self.sync = WheelSync()
@@ -212,15 +216,18 @@ class App:
         self.btn_conn.pack(side='left', padx=4)
         self.lbl_conn = ttk.Label(top, text='未连接', foreground='gray')
         self.lbl_conn.pack(side='left', padx=8)
-        ttk.Button(top, text='机构详情', takefocus=False, command=lambda: self.mechanisms.open()).pack(side='left', padx=4)
+        self.btn_axes = ttk.Button(top, text='机构详情', takefocus=False, command=lambda: self.mechanisms.open())
+        self.btn_axes.pack(side='left', padx=4)
         self.var_profile = tk.StringVar(value="")
         self.profile_buttons = {}
-        for key, label in (("linked", "联动 20 / 30 / 40"), ("fine", "精细 12 / 8"), ("original", "原挡")):
+        self._race_display = False
+        for key, label in (("linked", "联动 20/30/40"), ("fine", "精细 12/8"), ("original", "原挡"), ("race", "赛速 800 mm")):
             button = ttk.Radiobutton(top, text=label, value=key, variable=self.var_profile,
                                      takefocus=False, state="disabled", command=self._change_speed_profile)
             button.pack(side="left", padx=6)
             self.profile_buttons[key] = button
-        ttk.Label(top, text='WASD / QE  ·  JKL  ·  1/2/3 换挡  ·  Enter 解锁  ·  空格/Esc 急停', foreground='#555').pack(side='right')
+        self.shortcuts = ttk.Label(top, text='WASD / QE   JKL   1/2/3   Enter 解锁   空格/Esc 急停', foreground='#555')
+        self.shortcuts.pack(side='right')
 
     def _build_body(self):
         body = ttk.Frame(self.root, padding=8)
@@ -239,12 +246,15 @@ class App:
         cal = ttk.LabelFrame(side, text=' 方向校准（架空后逐个测试） ', padding=8)
         cal.pack(fill='x')
         self.var_rev = {}
+        self._single_buttons = []
         for r, w in enumerate(drive.WHEELS):
             ttk.Label(cal, text=f'{drive.WHEEL_NAME[w]} ID{drive.WHEEL_ID[w]}', width=9).grid(row=r, column=0, sticky='w')
             v = self.var_rev[w] = tk.BooleanVar(value=self.cfg.reverse[w])
             v.trace_add('write', self._on_setting)
             ttk.Checkbutton(cal, text='反向', variable=v, takefocus=False).grid(row=r, column=1, padx=6)
-            ttk.Button(cal, text='测试', width=6, takefocus=False, state='normal', command=lambda w=w: self.test_one(w)).grid(row=r, column=2, pady=1)
+            test = ttk.Button(cal, text='测试', width=6, takefocus=False, command=lambda w=w: self.test_one(w))
+            test.grid(row=r,column=2,pady=1)
+            self._single_buttons.append(test)
         self.var_swap = tk.BooleanVar(value=self.cfg.strafe_swap)
         self.var_swap.trace_add('write', self._on_setting)
         ttk.Checkbutton(cal, text='按 A 往右走时勾上（左右对调）', variable=self.var_swap, takefocus=False).grid(row=4, column=0, columnspan=3, sticky='w', pady=(6, 0))
@@ -442,6 +452,11 @@ class App:
             state['gear_limit_rpm'] = self._gear_rpm(self.gear)
             parallel = self.mechanisms.parallel
             state['axis_efforts'] = list(parallel.axis_efforts)
+            if self.speed_profile == 'race':
+                state['race_segment'] = dict(keys=sorted(self.race.keys),goal_mm=self.race.LENGTH_MM,
+                                             blocked=self.race.blocked,note=self.race.note,
+                                             stopped_by=self.race_notice)
+                state['axis_efforts'] = [0,0,0]
             state['axis_request'] = list(parallel.values)
             state['axis_phase'] = parallel.phase
             # Expose untransmitted key changes separately from accepted writes.
@@ -691,7 +706,7 @@ class App:
     def _ops_ready(self, *, bind=False, linked=False):
         if bind:
             issue = (ops_guard.wheel_issue(self.ctrl.motors, at_rest=True)
-                     or self.binding.begin(self.bridge, linked=linked))
+                     or self.binding.begin(self.bridge, linked=linked, chassis_only=self.speed_profile=='race'))
             if not issue:
                 self.ctrl.ops_guard = self.binding
         else:
@@ -735,7 +750,13 @@ class App:
         self.reverse_hint = ReversalHint(measured=measured)
         if not on:
             self.binding.end()
+            if getattr(self.bridge, 'axis_watch', None) is not None:
+                self.bridge.axis_watch = None
+        else:
+            self.race_notice = ""
+        self.race = RaceSession()
         self._reset_planner()
+        self._refresh_profiles()
         self._record_event('operator_action', {'action': 'arm' if on else 'lock'})
         if on:
             self.btn_arm.configure(text='锁定（Enter）', bg='#ef6c00')
@@ -775,6 +796,20 @@ class App:
         if not 0 <= now - sampled_at < ops_guard.INPUT_MAX_AGE:
             self.emergency_stop(ops_guard.INPUT_EXPIRED, chassis_only=True)
             return False
+        if self.speed_profile == 'race':
+            if any(self.mechanisms.key_down(k) for k in (27,32,74,75,76)):
+                self.emergency_stop('赛速底盘已停，机构键无效')
+                return False
+            if (not getattr(self.bridge,'axis_watch',None)
+                    or self.mechanisms.bridge is not self.bridge
+                    or not self.mechanisms.linked_available()
+                    or not ops_guard.chassis_only_status_ok(self.mechanisms.parallel.status)):
+                self.emergency_stop('赛速机构观察异常')
+                return False
+            if any(abs(m.rpm or 0)>race_line.WHEEL_TRIP_RPM for m in self.ctrl.motors.values()):
+                self.emergency_stop('赛速轮速超限')
+                return False
+            return self._enforce_drive_feedback(now)
         if not self.mechanisms.joint_feedback_ok():
             self.emergency_stop('整车联动反馈异常')
             return False
@@ -788,6 +823,8 @@ class App:
         self.unlock.supply_notice = ""
         self.speed_profile = ("fine" if getattr(self.bridge,"ops50",False) else "linked") if manual else "original"
         self.gear = 2 if manual else 1
+        self.race = RaceSession()
+        self.race_notice = ""
         self.var_profile.set(self.speed_profile if manual else "")
         self.mechanisms.apply_speed_profile()
         self._refresh_profiles()
@@ -795,8 +832,16 @@ class App:
     def _refresh_profiles(self):
         enabled = (ops_guard.manual(self.bridge) and not self.armed and not self.test_wheel
                    and not self.unlock.pending)
-        for button in self.profile_buttons.values():
-            button.state(["!disabled" if enabled else "disabled"])
+        race = self.speed_profile=='race'
+        if self._race_display != race:
+            self._race_display = race
+            self.shortcuts.configure(text=('按住 WASD   仅底盘   Enter 解锁   空格/Esc 急停' if race
+                                           else 'WASD / QE   JKL   1/2/3   Enter 解锁   空格/Esc 急停'))
+            for control in [self.btn_axes,*self._single_buttons]:
+                control.state(['disabled' if race else '!disabled'])
+        for kind,button in self.profile_buttons.items():
+            allow = enabled and (kind != 'race' or getattr(self.bridge,'ops50',False))
+            button.state(["!disabled" if allow else "disabled"])
 
     def _change_speed_profile(self):
         selection = self.var_profile.get()
@@ -810,6 +855,13 @@ class App:
             self.var_profile.set(self.speed_profile if manual else "")
             self.log("切换模式需要 EN1，先锁定整车、松开所有控制键，等待四轮和三轴停稳。")
             return
+        if selection == "race" and (
+                not getattr(self.bridge,"ops50",False) or not heading_assist.calibrated(self.cfg)
+                or self.cfg.max_rpm<80 or self.cfg.strafe_rpm<80 or self.cfg.strafe_a_pct
+                or self.cfg.strafe_d_pct or panel.window is not None or panel.mouse_session):
+            self.var_profile.set(self.speed_profile)
+            self.log("赛速需关闭机构详情，使用 OPS50、标准轮向、加速度 10、上限至少 80 RPM、横移微调为零。")
+            return
         if not self._ops_ready():
             # Keep the wheel-specific reason reported by _ops_ready. Never
             # queue the selection while waiting for a new stationary proof.
@@ -817,17 +869,26 @@ class App:
             return
         if selection != self.speed_profile:
             self.speed_profile = selection
+            self._refresh_profiles()
+            self.race = RaceSession()
+            self.race_notice = ""
             self.gear = 1 if selection == "original" else 2
             panel.apply_speed_profile()
             self._reset_planner()
-            yaw, lift, extend = panel.parallel.axis_efforts
-            self.log(f"{SPEED_LABELS[selection]} · 底盘 {self._gear_rpm(self.gear)} RPM · "
-                     f"J {yaw / 10000:g} rad/s · K/L {lift / 100:g} / {extend / 100:g} RPM")
+            if selection == "race":
+                self.log("仅底盘验证，按住 WASD 最长 800 mm，松手立即发零速。直行与横移上限 80，斜向 72 RPM。")
+                self.log("横移和左前、右后曾推进不足。请先确认升降可靠固定、四周有净空且能随时断电。")
+            else:
+                yaw, lift, extend = panel.parallel.axis_efforts
+                self.log(f"{SPEED_LABELS[selection]} · 底盘 {self._gear_rpm(self.gear)} RPM · "
+                         f"J {yaw / 10000:g} rad/s · K/L {lift / 100:g} / {extend / 100:g} RPM")
         self.canvas.focus_set()
 
     def _gear_rpm(self, i, *, turn=False):
         rpm = self.cfg.gears[i]
         if ops_guard.manual(self.bridge):
+            if self.speed_profile == "race":
+                return 0 if turn else min(self.cfg.max_rpm,race_line.request_rpm(self.active))
             if self.speed_profile == "fine":
                 return min(rpm, 8 if turn else 12)
             if self.speed_profile == "linked":
@@ -857,6 +918,9 @@ class App:
         self._return_down = False
 
     def _reset_fault(self):
+        if self.speed_profile == 'race':
+            self.log('赛速不复位故障，请停稳、核对现场并断开重连。')
+            return
         if self.ctrl and self.mechanisms.fault_locked() and not self.armed and not self.test_wheel:
             self.mechanisms.reset()
             self.log('已请求复位。等待主控确认，复位后仍需按 Enter 解锁。')
@@ -914,6 +978,15 @@ class App:
     def emergency_stop(self, reason=None, *, chassis_only=False):
         """Lock and stop wheels. Explicit emergency actions also stop the arm."""
         joint = ops_guard.manual(self.bridge) and (self.armed or self.unlock.pending)
+        # Chassis-only race stops take priority over observation, UI and log work.
+        # stop_all clears periodic targets under the same lock as its FE writes.
+        early = self.speed_profile == 'race' and self.armed and self.ctrl is not None
+        stop_error = None
+        if early:
+            try:
+                self.ctrl.stop_all()
+            except Exception as exc:
+                stop_error = exc
         self.unlock.cancel(stop=False)
         if (not chassis_only or joint) and hasattr(self, 'mechanisms'):
             try:
@@ -923,6 +996,17 @@ class App:
                     getattr(self.mechanisms,'emergency_stop',self.mechanisms.stop)()
             except OSError:
                 pass
+        if self.speed_profile == 'race':
+            self.race_notice = reason or '手动急停'
+            if self.armed:
+                try:
+                    watch = self.binding._axis_watch
+                    sample = watch.read() if watch else None
+                    self._record_event('race_stop',dict(reason=self.race_notice,keys=sorted(self.race.keys),
+                        feedback=self.heading.telemetry(),axes=sample[1] if sample else None,
+                        current_rpm={i:m.rpm for i,m in self.ctrl.motors.items()} if self.ctrl else {}))
+                except Exception:
+                    self._record_event('race_stop',dict(reason=self.race_notice,telemetry_unavailable=True))
         event = {'action': 'emergency_stop'}
         if reason:
             event['reason'] = reason
@@ -934,7 +1018,10 @@ class App:
         self.speeds = {w: 0 for w in drive.WHEELS}
         if self.ctrl:
             try:
-                self.ctrl.stop_all()
+                if stop_error is not None:
+                    raise stop_error
+                if not early:
+                    self.ctrl.stop_all()
             except Exception as exc:  # noqa: BLE001 - log, disconnect, never recurse
                 self._record_event('operator_action', {'action': 'stop_write_failed', 'error': str(exc)})
                 self.log(f'停车指令写入失败：{exc}。遥控已锁定，请现场确认停车，必要时切断电机电源。')
@@ -954,10 +1041,18 @@ class App:
         if self.unlock.pending:
             self.unlock.cancel("准备期间更换挡位，请松键后再按 Enter")
             return
+        if self.speed_profile=='race':
+            return
         self.gear = i
         self.log(f'{i + 1} 档：{self._gear_rpm(i)} RPM')
 
     def test_one(self, wheel):
+        if self.speed_profile=='race':
+            if self.armed:
+                self.emergency_stop('赛速不允许单轮测试')
+            else:
+                self.log('赛速不允许单轮测试')
+            return
         if self.unlock.pending:
             return
         if hasattr(self, 'mechanisms') and self.mechanisms.busy():
@@ -1008,7 +1103,8 @@ class App:
             self._drive(sampled_at)
             self._record_control_state()
             if getattr(self.bridge,'ops50',False) and self.ctrl:
-                self.lines.update(self.bridge, self.ctrl.motors, self.active, self.armed,
+                running = self.race.keys if self.speed_profile=='race' else self.active
+                self.lines.update(self.bridge, self.ctrl.motors, running, self.armed,
                                   self._record_event, self._line_mode(), self.heading.cross_applied)
             # Poll keys and update targets independently of the heavier Tk plots.
             if ops_guard.manual(self.bridge):
@@ -1066,6 +1162,10 @@ class App:
         except (serial.SerialException, OSError) as e:
             self.log(f'串口错误：{e}')
             self.disconnect()
+        except Exception:
+            if self.armed or self.test_wheel:
+                self.emergency_stop('遥控界面异常')
+            raise
         finally:
             interval = 20 if ops_guard.manual(self.bridge) else self.tick_ms
             self.root.after(max(1, interval-round(1000*(time.monotonic()-started))), self.tick)
@@ -1080,7 +1180,9 @@ class App:
     def _show_line(self):
         line = self.lines.current or self.lines.last
         color = '#126459'
-        if self.armed and self.lines.zero_age is not None and self.lines.zero_age>=42:
+        if self.speed_profile=='race' and self.race_notice:
+            msg,color = '已锁定 · ' + self.race_notice,'#a33724'
+        elif self.armed and self.lines.zero_age is not None and self.lines.zero_age>=42:
             msg = f'已连续 {int(self.lines.zero_age)} s 未更新零偏，请松键停稳，等“四轮零速更新”'
             color = '#a33724'
         elif not self.track.trace.live:
@@ -1225,6 +1327,24 @@ class App:
         self._drive(sampled_at)
         self._record_control_state()
 
+    def _race_drive(self, now, sampled_at):
+        stopped = (now-self._last_motion>.35 and self._fresh_standstill(now)
+                   and self.bridge.encoder_link.check(start=True)[0] is None)
+        try:
+            requested,output = self.race.step(
+                time.monotonic(),self.active,self.cfg,self.bridge,self.ctrl.motors,
+                self.planner,self.sync,self.heading,stopped)
+        except ValueError as exc:
+            self.emergency_stop('赛速保护 · '+str(exc))
+            return
+        self.requested_speeds,self.speeds = requested,output
+        if any(output.values()):
+            self._wheel_release = None
+            self._last_motion = now
+        elif any(self.sent.values()):
+            self._wheel_release = now
+        self._send(output,sampled_at=sampled_at)
+
     def _drive(self, sampled_at=None):
         now = time.monotonic()
         if sampled_at is None:
@@ -1252,6 +1372,11 @@ class App:
                     return
             elif not self._enforce_drive_feedback(now):
                 return
+            if self.speed_profile=='race':
+                if not ops_guard.manual(self.bridge) or not getattr(self.bridge,'ops50',False):
+                    self.emergency_stop('赛速定位连接已变化')
+                    return
+                return self._race_drive(now,sampled_at)
             vx, vy, wz = drive.axes_from_actions(self.active)
             requested = drive.wheel_speeds(vx, vy, wz, self._gear_rpm(self.gear, turn=bool(wz)), self.cfg)
             self.requested_speeds = requested
@@ -1348,7 +1473,10 @@ class App:
         self._send(self.speeds, sampled_at=sampled_at if timed else None)
 
     def _send(self, speeds, *, sampled_at=None):
-        self.ctrl.feed()
+        if self.speed_profile=='race' and self.armed:
+            self.ctrl.feed(.11)
+        else:
+            self.ctrl.feed()
         targets = drive.motor_targets(speeds, self.cfg)
         changed = {mid: rpm for mid, rpm in targets.items() if self.sent.get(mid) != rpm}
         if changed or sampled_at is not None:
@@ -1377,6 +1505,8 @@ class App:
             if ops_guard.manual(self.bridge):
                 if self.unlock.supply_notice:
                     return ('供电预检未通过 · 整车保持锁定', '#ffb85e')
+                if self.speed_profile == "race":
+                    return ('赛速已锁定 · Enter 仅解锁底盘', '#ffcf73')
                 return ('已锁定 · Enter 一起解锁四轮与三轴', '#64e0c9')
             return ('OPS 就绪 · 按 Enter 解锁', '#64e0c9')
         if not self.keys.focused():
@@ -1384,6 +1514,8 @@ class App:
         if typing_focus(self.root):
             return ('正在改参数：点一下这里回到驾驶', '#ffb300')
         if ops_guard.manual(self.bridge):
+            if self.speed_profile == 'race':
+                return ('按住 WASD 平移 · 松键制动 · 空格急停', '#ffcf73')
             return ('整车已解锁 · WASD / QE + JKL · 空格急停', '#66bb6a')
         return ('驾驶中：按住走，松手缓停，空格/Esc 立即停', '#66bb6a')
 
@@ -1404,7 +1536,7 @@ class App:
         detected = self._preview_keys() if preview else ()
         cx, cy, bw, bh = (230, 190, 140, 200)
         resettable = self.ctrl and not self.armed and not self.test_wheel and self.mechanisms.fault_locked()
-        self.btn_reset.configure(state='normal' if resettable else 'disabled')
+        self.btn_reset.configure(state='normal' if resettable and self.speed_profile!='race' else 'disabled')
         if not self.mechanisms.busy():
             self._last_block = None
         text, color = self._banner()
@@ -1415,6 +1547,8 @@ class App:
         elif ops_guard.manual(self.bridge):
             notice = self.unlock.supply_notice if not self.armed else ""
             detail = self.unlock.message if self.unlock.pending else notice or self.mechanisms.main_status()
+            if self.speed_profile=='race' and not self.unlock.pending and not notice:
+                detail = self.race.note or self.race_notice or '单段目标 800 mm  ·  换向请松键停稳  ·  机构控制关闭'
             c.create_text(cx, 48, text=detail, fill='#ffccbc' if notice else '#c5e7fa', font=(FONT, 10), width=440)
         c.create_text(cx, cy - bh / 2 - 14, text='▲ 车头', fill='#bdbdbd', font=(FONT, 10))
         c.create_rectangle(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2, outline='#90a4ae', width=2, fill='#263238')
@@ -1424,6 +1558,7 @@ class App:
             age = self.lines.zero_age
             warn = age is not None and age>=42
             words = ('松键等零偏更新' if warn else
+                     '赛速 · 底盘纠偏' if self.speed_profile=='race' else
                      '精细 · 八向纠偏' if self.speed_profile=='fine' and not self.cfg.strafe_swap
                      and not self.cfg.strafe_a_pct and not self.cfg.strafe_d_pct
                      and heading_assist.calibrated(self.cfg) and 8<=self._gear_rpm(self.gear)<=12
@@ -1445,13 +1580,18 @@ class App:
         caps = [('Q', 'ccw', 0, 0), ('W', 'forward', 1, 0), ('E', 'cw', 2, 0), ('A', 'left', 0, 1), ('S', 'back', 1, 1), ('D', 'right', 2, 1)]
         for label, act, col, row in caps:
             x0, y0 = (24 + col * 40, 330 + row * 40)
+            if self.speed_profile=='race' and act in ('cw','ccw'):
+                continue
             on = act in self.active
             c.create_rectangle(x0, y0, x0 + 34, y0 + 34, fill='#ffd54f' if on else '#37474f', outline='#90a4ae')
             c.create_text(x0 + 17, y0 + 17, text=label, fill='#212121' if on else '#cfd8dc', font=('Consolas', 13, 'bold'))
         self._refresh_profiles()
         gear_name = f"{self.gear + 1} 档"
         if preview or ops_guard.manual(self.bridge):
-            self._draw_axis_keys(c, detected)
+            if preview or self.speed_profile!='race':
+                self._draw_axis_keys(c, detected)
+            else:
+                c.create_text(219,368,text="仅底盘",font=(FONT,11,'bold'),fill="#ffcf73")
             if preview:
                 from mechanism_panel import LINK_AXIS_EFFORTS
                 yaw, lift, extend = LINK_AXIS_EFFORTS
@@ -1465,10 +1605,17 @@ class App:
                 c.create_text(cx, cy + 39, text='EN1 连接预设', font=(FONT, 10, 'bold'), fill='#7adacf')
             else:
                 yaw, lift, extend = self.mechanisms.parallel.axis_efforts
-            c.create_text(cx, cy + 62, text=f"J  {yaw / 10000:g} rad/s", font=(FONT, 10), fill="#e0e0e0")
-            c.create_text(cx, cy + 84, text=f"K/L  {lift / 100:g} RPM", font=(FONT, 10), fill="#c5e7fa")
+            if not preview and self.speed_profile=='race':
+                speed = f"{self.heading.velocity:.0f} mm/s" if self.race.keys else "—"
+                c.create_text(cx,cy+62,text='地速 '+speed,font=(FONT,10,'bold'),fill="#83ebd8")
+                c.create_text(cx,cy+84,text='目标 800 mm',font=(FONT,10),fill="#c5e7fa")
+            else:
+                c.create_text(cx, cy + 62, text=f"J  {yaw / 10000:g} rad/s", font=(FONT, 10), fill="#e0e0e0")
+                c.create_text(cx, cy + 84, text=f"K/L  {lift / 100:g} RPM", font=(FONT, 10), fill="#c5e7fa")
             if preview:
                 gear_name = "联动"
+            elif self.speed_profile == "race":
+                gear_name = "赛速"
             elif self.speed_profile == "fine":
                 gear_name = "精细"
             elif self.speed_profile == "linked":
@@ -1478,7 +1625,8 @@ class App:
         rpm = min(self.cfg.gears[2], LINK_SPEEDS[2]) if preview else self._gear_rpm(self.gear, turn=bool(wz))
         lateral = min(self.cfg.strafe_rpm, rpm if preview else self._gear_rpm(self.gear))
         c.create_text(440, 352, anchor='e', text=f'{gear_name}  {rpm} RPM', fill='#e0e0e0', font=(FONT, 14, 'bold'))
-        c.create_text(440, 384, anchor='e', text=f'横移 ≤ {lateral} RPM', fill='#9e9e9e', font=(FONT, 10))
+        caption = '斜向 ≤ 72 RPM' if self.speed_profile=='race' else f'横移 ≤ {lateral} RPM'
+        c.create_text(440, 384, anchor='e', text=caption, fill='#9e9e9e', font=(FONT, 10))
 
         c.finish()
 

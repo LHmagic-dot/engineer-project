@@ -31,6 +31,14 @@ def linked_status_ok(s):
                 and (not s["va"] or s["vd"]))
 
 
+def chassis_only_status_ok(s):
+    """Race driving must not prepare, arm or send a vector to any mechanism."""
+    return bool(s and s['ok'] and s['mix'] and s['xhost'] and s['uack'] and s['jh']
+                and s.get('vp') and s.get('sr') and s['vec']==7 and s['ready'] & 1
+                and not (s['fault'] or s['busy'] or s['armed'] or s['va'] or s['vm']
+                         or s['yprobe'] or s.get('js',0)))
+
+
 def manual(bridge):
     return bool(getattr(bridge,'encoder_v1',False))
 
@@ -75,12 +83,20 @@ class DriveBinding:
         self._fault = None
         self._input_at = None
 
-    def begin(self, bridge, *, linked=False):
+    def begin(self, bridge, *, linked=False, chassis_only=False):
         with self._lock:
             self._input_at = None
             self._linked = linked
+            self._chassis_only = chassis_only
+            self._axis_watch = getattr(bridge,'axis_watch',None)
             self._rejection = getattr(bridge, "mechanism_rejection", None)
             self._fault, self._session = startup(bridge)
+            if chassis_only and (linked or self._axis_watch is None or not manual(bridge)
+                                 or not getattr(bridge,'ops50',False)):
+                self._fault,self._session = '需要赛速机构观察与 OPS50',None
+            if not self._fault and self._axis_watch is not None:
+                self._fault=self._axis_watch.check()
+                if self._fault:self._session=None
             self._errors = getattr(bridge,"errors",0)
             return self._fault
 
@@ -122,6 +138,18 @@ class DriveBinding:
                     failure = '串口拒绝指令或接收溢出，请停稳后重新解锁'
                 if not failure and current != self._session:
                     failure = '四轮 EN1 数据不连续，请停稳后重新解锁'
+                if not failure and self._axis_watch is not None:
+                    if self._axis_watch is not getattr(bridge,'axis_watch',None):
+                        failure = '机构观察会话已改变'
+                    else:
+                        failure = self._axis_watch.check()
+                        if not failure and getattr(bridge,'mechanism_rejection',None) is not self._rejection:
+                            failure = '主控拒绝机构指令'
+                if not failure and self._chassis_only:
+                    entry = getattr(bridge, "mechanism_status", None)
+                    if not (entry and 0 <= time.monotonic()-entry[0] < .5
+                            and chassis_only_status_ok(parse_status(entry[1]))):
+                        failure = '赛速机构状态异常或回读过期'
                 if not failure and self._linked:
                     # A later good U? reply cannot erase a rejection between polls.
                     if getattr(bridge, "mechanism_rejection", None) is not self._rejection:

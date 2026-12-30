@@ -11,6 +11,7 @@ import time
 
 import heading_assist
 import ops_guard
+import race_observation
 from extension_prepare import fields
 
 
@@ -160,6 +161,8 @@ class LinkedUnlock:
         self.started = self.last_tick = now
         self.bound = None
         self.phase = "inspect"
+        self.race = getattr(app,"speed_profile","")=="race"
+        self.voltage_checked = False
         self.message = "检查四轮与机构"
         app.btn_arm.configure(text="取消准备（Enter）", bg="#9e6408")
         self.tick(now)
@@ -281,6 +284,14 @@ class LinkedUnlock:
             checked = self._check_supply(panel, s, now)
             if not checked:
                 return
+        if self.race:
+            if (getattr(app,"speed_profile","")!="race" or not getattr(br,"ops50",False)
+                    or not s.get("vp") or not s.get("sr")
+                    or app.cfg.max_rpm<80 or app.cfg.strafe_rpm<80
+                    or app.cfg.strafe_a_pct or app.cfg.strafe_d_pct):
+                return self.cancel("赛速需要 OPS50、供电检测、标准轮向与 80 RPM 轮速上限")
+            if checked:
+                self.voltage_checked=True
         if self.phase == "inspect":
             if s["busy"] or panel.preparation.active or panel._lift_pending(now):
                 return self.cancel("机构正忙，请等待停稳后再按 Enter")
@@ -292,7 +303,7 @@ class LinkedUnlock:
             # Check before a new enable, including a chassis re-enable with
             # already prepared axes. An all-ready vehicle retains warm Enter.
             # Older firmware keeps its independent on-board interlock.
-            if not checked and s.get("vp") and (off or s["ready"] & 7 != 7):
+            if not checked and s.get("vp") and (self.race or off or s["ready"] & 7 != 7):
                 self._phase("power_request", now, "使能前核对回转供电")
                 panel.write("UNR3C\r")
                 return
@@ -314,6 +325,39 @@ class LinkedUnlock:
         issue = app.ctrl.drive_issue(now)
         if issue:
             return self.cancel(issue)
+        if self.race:
+            # A race-speed chassis test must not enable or command the arm.
+            if (not self.voltage_checked or not ops_guard.chassis_only_status_ok(s)
+                    or panel.window is not None or panel.mouse_session):
+                return self.cancel("机构状态或供电未确认")
+            if self.phase!="observe":
+                self._phase("observe", now, "仅底盘 · 等待升降和伸缩静止回读")
+                self._quiet_sample=None
+                self._observation=race_observation.AxisWatch()
+                br.axis_watch=self._observation
+                return
+            if now-self.changed>2.8 or br.axis_watch is not self._observation:
+                return self.cancel("观察超时，请核对赛速固件与机构反馈")
+            sample=br.axis_watch.read()
+            if not sample or now-self.changed<.40:
+                return
+            d=sample[1]
+            why=race_observation.issue(d,self._quiet_sample)
+            if why:return self.cancel(why)
+            if self._quiet_sample is None:
+                self._quiet_sample=d
+                return
+            if ((d["tick"]-self._quiet_sample["tick"])&0xffffffff)<700 or any(
+                    d[k]==self._quiet_sample[k] for k in ("pt0","pt1","st0","st1")):
+                return
+            if (not app._joint_neutral() or br.axis_watch.bind() or
+                    not app._ops_ready(bind=True) or app.binding.check(br,controller=app.ctrl)):
+                return self.cancel("赛速反馈或按键变化，请停稳后重试")
+            self.phase=self.message=""
+            self.bound=None
+            app._set_armed(True)
+            app.log("赛速仅限底盘平移 · 按住 WASD，换向前松键停稳，空格或 Esc 急停。")
+            return
         if self.phase == "lift":
             if now - self.changed >= 1.6:
                 return self.cancel("升降 ID5 准备超时")

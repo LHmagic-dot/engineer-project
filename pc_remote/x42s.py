@@ -47,6 +47,7 @@ class SlcanBridge:
         self.mechanism_status = None
         self.mechanism_ack = None
         self.mechanism_diagnostics = None
+        self.axis_watch = None
         self.mechanism_fault = None
         self.mechanism_config = None
         self.mechanism_info = None
@@ -132,6 +133,11 @@ class SlcanBridge:
     def _handle_line(self, line):
         self._record('rx_line', {'line':line})
         line = line.strip()
+        if line.startswith('UO,'):
+            watch = getattr(self,'axis_watch',None)
+            if watch is not None:
+                watch.accept(line)
+            return
         if line.startswith('EN1'):
             if self.encoder_v1:
                 self.encoder_link.accept(line)
@@ -267,11 +273,17 @@ class SlcanBridge:
             query = self.encoder_link.request()
             if query is not None:
                 self._write(query)
+            watch = getattr(self,'axis_watch',None)
             if self.ops50 and time.monotonic() >= self._pose_due:
-                # One snapshot per 100 ms, after the priority EN1 query.
+                # Normal OPS display at 10 Hz. Use the existing second slot
+                # for chassis-only race feedback. EN1 always goes first.
                 query = self.ops_link.request(skip_pending=True)
                 if query is not None:
-                    self._pose_due = time.monotonic() + .080
+                    self._pose_due = time.monotonic() + (.034 if watch is not None else .080)
+                    self._write(query)
+            if watch is not None and self.ops50:
+                query = watch.request()
+                if query:
                     self._write(query)
         elif self.ops_v2:
             query = self.ops_link.request(skip_pending=True)
@@ -597,6 +609,9 @@ class MotorController:
         if code == READ_SPEED and len(data) == 5 and checksum_ok and data[1] in (0, 1):
             v = (data[2] << 8) | data[3]
             m.rpm = -v if data[1] else v
+            watch = getattr(getattr(self, 'bridge', None), 'axis_watch', None)
+            if watch is not None:
+                watch.wheel_speed(m.addr,m.rpm)
             stamp = time.monotonic()
             m.zero_pair = (m.zero_pair[1],stamp) if not v else (None,None)
             m.speed_at = stamp

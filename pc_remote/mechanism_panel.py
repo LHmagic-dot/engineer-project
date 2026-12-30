@@ -80,6 +80,9 @@ class MechanismPanel:
         if self.app.bridge is None or not self.app.bridge.alive or not hasattr(self.app.bridge,'_write'):
             raise OSError('串口未连接')
         bridge = self.app.bridge
+        if getattr(self.app,"speed_profile","")=="race" and text not in (
+                "U?\r","UNR3C\r","UNR?\r","US\r","UX\r","UF?\r","UT\r","UF?\rUT\r"):
+            raise LinkedWriteRefused("赛速仅限底盘，机构控制已锁定")
         if (manual(bridge) and text.startswith(('UBH', 'UBD', 'UV', 'USM'))
                 and hasattr(bridge, 'write_guarded')):
             def check():
@@ -228,6 +231,7 @@ class MechanismPanel:
             return 'drive'
         self.app.emergency_stop('切换到机构键盘遥控，底盘已锁定')
     def keyboard_eligible(self,panel_only=False):
+        if getattr(self.app,"speed_profile","")=="race":return False
         w=self.window
         try:
             joint = manual(self.app.bridge)
@@ -271,6 +275,9 @@ class MechanismPanel:
             return self.app.reverse_hint.sample(c.values,now,
                 waiting=status.get('zw',0) if same else 0,received=c.status_at)
     def open(self):
+        if getattr(self.app,"speed_profile","")=="race":
+            self.app.log("赛速已锁定三轴，先锁车并切回精细挡再打开机构详情。")
+            return
         if self.window is not None and self.window.winfo_exists():
             self.window.lift();return
         w=self.window=tk.Toplevel(self.app.root)
@@ -386,6 +393,7 @@ class MechanismPanel:
             if focused is None or focused.winfo_toplevel() is not self.window:
                 self.stop()
     def press(self,axis,direction,button):
+        if getattr(self.app,"speed_profile","")=="race":return
         if self.preparing_joint() or (axis<3 and manual(self.app.bridge) and not self.app.armed):
             self.app.log('请先松键，按 Enter 解锁整车。')
             return 'break'
@@ -448,6 +456,9 @@ class MechanismPanel:
         self.stop()
 
     def reset(self):
+        if getattr(self.app,"speed_profile","")=="race":
+            self.app.log("赛速不执行故障复位。先检查现场，锁车切回精细挡。")
+            return
         if self.app.armed or getattr(self.app,'test_wheel',None):
             self.app.log('请先锁定底盘，确认停稳后再复位。')
             return
@@ -477,6 +488,7 @@ class MechanismPanel:
         return ''
 
     def enable_axis(self,axis):
+        if getattr(self.app,"speed_profile","")=="race":return
         now=time.monotonic()
         reason=self._prepare_block(axis,now)
         if reason:
