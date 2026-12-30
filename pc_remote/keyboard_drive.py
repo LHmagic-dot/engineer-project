@@ -1691,6 +1691,9 @@ class App:
                      '赛速 · 底盘纠偏' if self.speed_profile=='race' else
                      '换向 · 等待停稳' if self.heading.waiting else
                      '遥控 · 八向纠偏' if self.heading.manual_active else
+                     '遥控 · 纠偏待命' if not self.active and self._manual_range(self.gear)
+                     and heading_assist.calibrated(self.cfg) and not self.cfg.strafe_a_pct
+                     and not self.cfg.strafe_d_pct else
                      '精细 · 八向纠偏' if self.speed_profile=='fine' and not self.cfg.strafe_swap
                      and not self.cfg.strafe_a_pct and not self.cfg.strafe_d_pct
                      and heading_assist.calibrated(self.cfg) and 8<=self._gear_rpm(self.gear)<=12
@@ -1758,7 +1761,7 @@ class App:
         lateral = min(self.cfg.strafe_rpm, rpm if preview else self._gear_rpm(self.gear))
         c.create_text(440, 352, anchor='e', text=f'{gear_name}  {rpm} RPM', fill='#e0e0e0', font=(FONT, 14, 'bold'))
         if self.speed_profile=='race' or self._manual_range(self.gear) and rpm>72:
-            caption = f'横移 ≤ {min(lateral,72)} · 斜向 ≤ 72 RPM'
+            caption = '横移 / 斜向 ≤ 72 RPM' if lateral>=72 else f'横移 ≤ {lateral} · 斜向 ≤ 72'
         else:
             caption = f'横移 ≤ {lateral} RPM'
         c.create_text(440, 384, anchor='e', text=caption, fill='#9e9e9e', font=(FONT, 10))

@@ -5,7 +5,7 @@ from line_assist import ZERO
 from line_monitor import course, project, world_vector
 from ops_still import GroundWindow
 from race_line import RaceLine, request_rpm, WHEEL_TRIP_RPM
-from wheel_sync import WheelSync
+from wheel_sync import WheelSync, COUNTS_PER_RPM_S
 
 
 def supported(cfg,active,requested):
@@ -26,6 +26,7 @@ class ManualLine(RaceLine):
         self.settle=GroundWindow(120)
         self.since=None
         self.aligned=None
+        self.wait_segment=None
 
     def telemetry(self):
         data=super().telemetry()
@@ -49,15 +50,16 @@ class ManualLine(RaceLine):
         for mid,v in targets.items():
             m=motors[mid]
             if (m.speed_at<=self.since or
-                    (v and (abs(m.rpm)<5 or m.rpm*v<=0 or abs(m.rpm)>abs(v))) or
+                    (v and (abs(m.rpm)<5 or m.rpm*v<=0 or abs(m.rpm)>abs(v)
+                            or m.target_rpm*v<0)) or
                     (not v and (m.rpm or m.target_rpm))):
                 self.aligned=None
                 return False
         stamps=tuple(motors[i].speed_at for i in range(1,5))
         if self.aligned is None:
-            self.aligned=(row,stamps)
+            self.aligned=(row,stamps,batch)
             return False
-        a,prior=self.aligned
+        a,prior,previous=self.aligned
         if (not all(b>p for b,p in zip(stamps,prior))
                 or min(t for t,_ in batch.values())<=self.since):
             return False
@@ -65,6 +67,18 @@ class ManualLine(RaceLine):
         if span>310:
             self.aligned=None
             return False
+        # A fresh sweep alone may represent the *old* direction. Compare
+        # two entire bursts, using electrical signs before chassis reversal.
+        if any(t<=previous[w][0] for w,(t,x) in batch.items()):
+            return False
+        for w,(t,x) in batch.items():
+            old,pos=previous[w]
+            v=targets[drive.WHEEL_ID[w]]
+            if (t-old>.36 or abs(x-pos)>WHEEL_TRIP_RPM*COUNTS_PER_RPM_S*(t-old)+96
+                    or (v and (abs(x-pos)<=48 or (x-pos)*v<=0))
+                    or (not v and abs(x-pos)>48)):
+                self.aligned=None
+                return False
         along,cross=project(a[3:5],world_vector(unit,a[5]),row)
         return (60<=span and 1.<=along<=.39*span+1.5
                 and abs(cross)<min(2.,.16*along+.5)
@@ -100,8 +114,13 @@ class ManualLine(RaceLine):
             reading=ha.feedback(bridge,now)
             if not reading:
                 return self._fault('航向不可用')
-            row=reading[1]
+            segment,row=reading
+            if self.wait_segment is not None and segment!=self.wait_segment:
+                return self._fault('数据中断')
+            self.wait_segment=segment
             self.settle.add(row)
+            if len(self.settle.poses)==1 and self.aligned and row[1]!=self.aligned[0][1]:
+                self.aligned=None
             still=stopped and not any(m.rpm or m.target_rpm for m in motors.values())
             if self.waiting:
                 still=still and self.settle.still() and all(m.speed_at>self.since for m in motors.values())
