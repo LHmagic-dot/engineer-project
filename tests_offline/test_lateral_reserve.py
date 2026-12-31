@@ -43,6 +43,43 @@ class Lateral(unittest.TestCase):
         h.cross_mm,h.side_rate=2.,5.
         self.assertEqual(h._pair_feed(40.,2.,5.),0.)
 
+    def test_release_stale_correction_only_for_confirmed_side_recovery(self):
+        for sign in (-1,1):
+            for expect,change in [(True,{}),(False,{'braking':True}),
+                    (False,{'limit':59.}),(False,{'along':80.}),
+                    (False,{'cross_mm':sign*6.0}),
+                    (False,{'rate':40.*sign}),(False,{'rate':-35.*sign}),
+                    (False,{'history':[.42,.45,.43]}),
+                    (False,{'history':[.42,.45,.43,.59]})]:
+                with self.subTest(sign=sign,change=change):
+                    h=Runner()
+                    h.unit=(0.,float(sign))
+                    h.limit=change.get('limit',72.)
+                    h.along=change.get('along',200.)
+                    h.braking=change.get('braking',False)
+                    h.grip=sign*.48
+                    h.cross_mm=change.get('cross_mm',2.*sign)
+                    h.cross_trim=32*sign
+                    h.settle_history.extend(change.get('history',[.42,.45,.43,.44]))
+                    h.side_rate=change.get('rate',-40.*sign)
+                    result=h._pair_feed(70.,h.cross_mm,h.side_rate)
+                    self.assertEqual(result==0.,expect)
+                    self.assertEqual(h.cross_trim,(8 if expect else 32)*sign)
+
+    def test_confirmed_departure_discards_old_differential(self):
+        for sign in (-1,1):
+            h=Runner()
+            h.unit=(0.,float(sign))
+            h.limit=72.
+            h.along=250.
+            h.grip=sign*.5
+            h.cross_trim=32*sign
+            h.cross_mm=-3.*sign
+            h.side_rate=-50.*sign
+            h.settle_history.extend([.45,.42,.42,.44])
+            h._advance_race(20,72)
+            self.assertLessEqual(h.cross_trim*sign,0)
+
     def test_slew_applied_to_individual_wheels_after_trim(self):
         for key in ('A','D'):
             with self.subTest(key=key),fake_monotonic(FakeClock()) as clock:

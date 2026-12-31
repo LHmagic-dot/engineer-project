@@ -43,6 +43,55 @@ class Watch(unittest.TestCase):
         self.assertIsNone(ob.issue(ob.decode(response(7,3,st0=0xfffffff0),7)))
         self.assertTrue(ob.issue(ob.decode(response(7,405,st0=25),7)))
 
+    def test_initial_probe_cannot_hide_a_brief_motion_or_cached_counter_change(self):
+        for change in (dict(s0=1),dict(s1=-1),dict(moving=8),dict(yp=1),
+                       dict(unsafe=1),dict(yvel=2),dict(ys=9),dict(yv=1)):
+            with self.subTest(change=change),fake_monotonic(FakeClock()) as t:
+                w=ob.AxisWatch()
+                observe(w,120,sv=0,pv=0)
+                t.advance(.05)
+                observe(w,170,**change)
+                t.advance(.05)
+                observe(w,220)
+                self.assertTrue(w.bind())
+                self.assertIsNotNone(w.fault)
+
+    def test_first_fault_is_retained_after_newer_zero_replies(self):
+        with fake_monotonic(FakeClock()) as t:
+            w=ob.AxisWatch()
+            observe(w,280)
+            self.assertIsNone(w.bind())
+            t.advance(.05)
+            observe(w,330,s0=-1,st0=316,moving=8)
+            t.advance(.05)
+            observe(w,380,moving=8)
+            self.assertEqual(w.read()[1]['s0'],0)
+            self.assertIn('ID5',w.check())
+            snap=w.first_event()
+            self.assertEqual(snap['axes']['s0'],-1)
+            self.assertEqual(snap['axes']['st0'],316)
+            self.assertEqual(snap['counter_delta'],1)
+            snap['axes']['s0']=0
+            self.assertEqual(w.first_event()['axes']['s0'],-1)
+            w.wheel_speed(2,88)
+            self.assertEqual(w.first_event()['axes']['s0'],-1)
+
+    def test_preflight_speed_and_invalid_frames_inhibit_binding(self):
+        for event in ('speed','invalid'):
+            with self.subTest(event=event),fake_monotonic(FakeClock()) as t:
+                w=ob.AxisWatch()
+                if event=='speed':
+                    w.wheel_speed(3,86)
+                    w.wheel_speed(3,0)
+                else:
+                    w.request()
+                    w.accept('UO,ERR')
+                t.advance(.05)
+                observe(w,300)
+                self.assertTrue(w.bind())
+                self.assertIsNone(w.reference)
+                if event=='speed':self.assertEqual(w.first_event()['wheel'],(3,86))
+
     def test_fault_between_scans_is_latched(self):
         for problem in (dict(s0=-1),dict(s1=1),dict(pm0=3),dict(pm1=3),
                         dict(moving=8),dict(sv=1),dict(unsafe=1),dict(yv=1),
@@ -252,6 +301,24 @@ class Keyboard(unittest.TestCase):
                 self.assertFalse(any(a.sent.values()))
                 self.assertTrue(any(f[0]==0xfe for _,f in b.frames))
                 self.assertFalse(any(w.startswith(('UE','UB','UV','UR')) for w in writes))
+
+    def test_event_log_keeps_trigger_and_latest_separate(self):
+        with linked('01') as ctx:
+            a,p,b,c,t,held,writes,update=ctx
+            self.drive(ctx)
+            saved=[]
+            a._record_event=lambda k,data:saved.append((k,data))
+            t.advance(.02)
+            observe(b.axis_watch,round(t()*1000),s0=1,moving=8)
+            t.advance(.02)
+            observe(b.axis_watch,round(t()*1000),moving=8)
+            a._drive(t())
+            self.assertFalse(a.armed)
+            event,=[q for k,q in saved if k=='race_stop']
+            self.assertEqual(event['axes']['s0'],0)
+            self.assertEqual(event['first_event']['axes']['s0'],1)
+            self.assertEqual(event['first_event']['counter_delta'],1)
+            self.assertFalse(any(a.sent.values()))
 
     def test_race_stops_before_diagnostics(self):
         with linked('01') as ctx:

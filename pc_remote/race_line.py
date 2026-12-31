@@ -250,8 +250,7 @@ class RaceLine(LineAssist):
         # A wheel pair may recover faster than the overlapping position
         # windows. Once OPS has crossed the line and is rapidly departing
         # against the learned sign, retire stale trim before it drives drift.
-        if (lateral and self.grip*normal_rate<0 and abs(normal_rate)>45.
-                and self.cross_mm*self.grip<0 and abs(self.cross_mm)>2.):
+        if lateral and self._departing(normal_rate):
             raw=correction+self.integral
             if self.cross_trim*self.grip>0:
                 self.cross_trim=round(self.cross_trim*.25)
@@ -262,12 +261,35 @@ class RaceLine(LineAssist):
             yaw=0.
         self.trim=round(approach(self.trim,clamp(yaw,min(9,rate//6)),max(1,round(dt*.023))))
 
+    def _departing(self,normal_rate):
+        return (self.grip*normal_rate<0 and abs(normal_rate)>45.
+                and self.cross_mm*self.grip<0 and abs(self.cross_mm)>2.)
+
+    def _recovering(self,feed,normal_rate):
+        """Retire old pair imbalance before a fast crossing in lateral cruise.
+
+        Four coherent encoder windows must first show a sustained asymmetry.
+        Project the OPS normal velocity just one 100 ms interval. This test
+        may only remove feedforward, never change a goal or a travel limit.
+        """
+        history=self.settle_history
+        return (not self.braking and self.limit>=60. and self.along>100.
+                and abs(self.grip)>.32 and self.cross_trim*feed>0
+                and feed*normal_rate<0 and abs(normal_rate)>36.
+                and len(history)==4 and max(history)-min(history)<.12
+                and (self.cross_mm+.10*normal_rate)*math.copysign(1.,feed)<-.60)
+
     def _pair_feed(self,rate,err,normal_rate):
         feed=self.grip*.89*rate
         # A wheel pair may regain contact within the final approach. Do
         # not continue the earlier asymmetry against measured OPS recovery.
         if self.adapted_braking and ((err*feed<0 and abs(err)>1)
                                      or (normal_rate*feed<0 and abs(normal_rate)>11)):
+            return 0.
+        if self._recovering(feed,normal_rate):
+            # Remove the old differential completely only after a confirmed
+            # crossing. _remember still limits each actual wheel's recovery.
+            self.cross_trim=0 if self._departing(normal_rate) else round(self.cross_trim*.25)
             return 0.
         # Before the first complete encoder windows, act only on a measured
         # departure. A decreasing error must immediately remove this term.

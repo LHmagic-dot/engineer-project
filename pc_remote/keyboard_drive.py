@@ -1051,6 +1051,7 @@ class App:
                     sample = watch.read() if watch else None
                     self._record_event('race_stop',dict(reason=self.race_notice,run=segment_id,keys=sorted(self.race.keys),
                         feedback=self.heading.telemetry(),axes=sample[1] if sample else None,
+                        first_event=watch.first_event() if watch else None,
                         current_rpm={i:m.rpm for i,m in self.ctrl.motors.items()} if self.ctrl else {}))
                 except Exception:
                     self._record_event('race_stop',dict(reason=self.race_notice,run=segment_id,telemetry_unavailable=True))
