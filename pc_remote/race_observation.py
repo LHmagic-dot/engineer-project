@@ -39,24 +39,37 @@ def positions(d):
     return tuple(d['pm'+k]*(-1 if d['pn'+k] else 1) for k in '01')
 
 
+def sample_age_issue(d, host_delay):
+    """Use the request time as a conservative upper bound on transport delay."""
+    if not 0 <= host_delay < .160:
+        return '机构观察中断'
+    keys=('st0','pt0','st1','pt1')+(('yrx',) if d['yv'] else ())
+    for key in keys:
+        if ((d['tick']-d[key]) & 0xffffffff)+host_delay*1000 >= 380:
+            return '回转反馈延迟' if key=='yrx' else '升降或伸缩反馈延迟'
+    return None
+
+
 def issue(d,reference=None):
     if d['unsafe']:
         return '机构忙或有故障'
-    if d['sv']!=3 or d['pv']!=3 or any(
-            ((d['tick']-d[k])&0xffffffff)>=380 for k in ('st0','pt0','st1','pt1')):
+    if d['sv']!=3 or d['pv']!=3:
         return '升降或伸缩反馈延迟'
+    age_issue=sample_age_issue(d,0.)
+    if age_issue:
+        return age_issue
     for i,label in (('0','升降 ID5'),('1','伸缩 ID6')):
         if d['s'+i]:
             return f"{label} 非零速度 {d['s'+i]/10:+.1f} RPM"
     if reference and d['moving']!=reference['moving']:
         return '两次回读间出现过升降或伸缩速度'
     if d['yv']:
-        if ((d['tick']-d['yrx'])&0xffffffff)>=380 or abs(d['yvel'])>3:
+        if abs(d['yvel'])>3:
             return '回转反馈异常'
     elif d['ys'] or d['yrx'] or d['yvel']:
         return '回转状态异常'
     if reference:
-        if max(abs(a-b) for a,b in zip(positions(d),positions(reference)))>2:
+        if positions(d)!=positions(reference):
             return '升降或伸缩位置变化'
         if d['yv']!=reference['yv'] or d['ys']!=reference['ys'] or abs(d['yp']-reference['yp'])>3:
             return '回转状态变化'
@@ -75,6 +88,7 @@ class AxisWatch:
         self.token=secrets.randbits(16)
         self.sent=self.latest=self.reference=self.fault=None
         self._initial_count=self._first_event=None
+        self._still_positions={}
 
     def _check_sample(self,d):
         why=issue(d,self.reference)
@@ -122,6 +136,12 @@ class AxisWatch:
         for i,label in (('0','升降 ID5'),('1','伸缩 ID6')):
             if d['sv']&(1<<int(i)) and d['s'+i] and ((d['tick']-d['st'+i])&0xffffffff)<380:
                 return f"{label} 非零速度 {d['s'+i]/10:+.1f} RPM"
+            # A fresh signed position can change and return before the next Tk
+            # scan. Keep the first live magnitude even during a partial sweep.
+            if d['pv']&(1<<int(i)) and ((d['tick']-d['pt'+i])&0xffffffff)<380:
+                actual=positions(d)[int(i)]
+                if self._still_positions.setdefault(i,actual)!=actual:
+                    return f"{label} 准备期间位置变化"
         if d['moving']!=self._initial_count:
             return '准备期间出现过升降或伸缩速度'
 
@@ -162,7 +182,10 @@ class AxisWatch:
             if self._initial_count is None:
                 self._initial_count=d['moving']
             if not self.fault:
-                why=self._check_sample(d) if self.reference or self.observe_done else self._preflight_issue(d)
+                if self.reference or self.observe_done:
+                    why=self._check_sample(d) or sample_age_issue(d,now-self.latest[0])
+                else:
+                    why=self._preflight_issue(d)
                 self._latch(why,axes=d)
 
     def read(self):
@@ -178,7 +201,7 @@ class AxisWatch:
             if not self.latest or not 0<=time.monotonic()-self.latest[0]<.120:
                 return '等待机构观察'
             d=self.latest[1]
-            why=self._check_sample(d)
+            why=self._check_sample(d) or sample_age_issue(d,time.monotonic()-self.latest[0])
             if not why:
                 self.reference=d
             else:
@@ -193,4 +216,7 @@ class AxisWatch:
             if not self.latest or not 0<=now-self.latest[0]<.160 or (
                     self.sent is not None and not 0<=now-self.sent<.085):
                 self._reject('机构观察超时')
+            elif not self.fault:
+                stamp,d=self.latest
+                self._latch(sample_age_issue(d,now-stamp),axes=d)
             return self.fault

@@ -18,8 +18,8 @@ HISTORY = Path(__file__).resolve().parents[1]/'validation_track_20261224'/'实�
 ACTIONS = ('前进','后退','前进','后退','左移','右移','逆时针','顺时针')
 MAX_POINTS = 4000
 FONT = 'Microsoft YaHei UI'
-BG, PLOT, GRID = '#10252e', '#0a1921', '#1e3741'
-FG, MUTED, TEAL, GOLD, GREEN = '#eff8f7', '#a0bbc4', '#5ee7df', '#ffb654', '#b9ef68'
+BG, PLOT, GRID = '#13263b', '#0c1c2e', '#1c334a'
+FG, MUTED, TEAL, GOLD, GREEN = '#f4f9fd', '#a8bfd5', '#45e2ce', '#ffbd67', '#b9ef68'
 
 
 class Point(NamedTuple):
@@ -253,6 +253,31 @@ def read_comparison(folder=HISTORY.parents[1]/'validation_manual_20261226'):
                  for action in ('forward','back','left','right'))
 
 
+def deviation_marker(cross):
+    """Normalized meter offset. Left of the commanded path is positive."""
+    span=next((n for n in (5,10,25,50,100,250,500,1000) if abs(cross)<=n),
+              max(1000,math.ceil(abs(cross))))
+    return span,-cross/span
+
+
+def deviation_meter(canvas,width,cross):
+    span,portion=deviation_marker(cross)
+    mid=width/2
+    radius=mid-78
+    y=37
+    color='#ffb569' if abs(cross)>2 else TEAL
+    canvas.create_line(mid-radius,y,mid+radius,y,fill='#49627b',width=2)
+    for step in range(-5,6):
+        x=mid+radius*step/5
+        length=6 if step==0 else 4 if abs(step)==5 else 2
+        canvas.create_line(x,y-length,x,y+length,fill=FG if step==0 else MUTED)
+    for x,label,anchor in ((12,f'左 {span} mm','w'),(width-12,f'右 {span} mm','e')):
+        canvas.create_text(x,y,text=label,fill=MUTED,font=(FONT,-11),anchor=anchor)
+    x=mid+portion*radius
+    canvas.create_line(mid,y,x,y,fill=color,width=3)
+    canvas.create_oval(x-4,y-4,x+4,y+4,fill=color,outline=BG,tags='deviation')
+
+
 class TrackPanel:
     WIDTH, HEIGHT = 448, 268
 
@@ -264,20 +289,23 @@ class TrackPanel:
         self.playback = None
         self._key = None
         self._connected = self._driving = False
+        self.review = None
+        self._footer_height=36
         self.swap = False
         self.body_view = True
         self.zoom = 1
         self.frame = tk.Frame(parent, bg=BG)
-        self.frame.pack(side='left',padx=(10,0))
-        self.header = tk.Canvas(self.frame, width=self.WIDTH, height=76,
+        self.frame.pack(side='left',padx=(12,0),fill='both',expand=True)
+        self.header = tk.Canvas(self.frame, width=self.WIDTH, height=88,
                                 bg=BG, highlightthickness=0)
-        self.header.pack()
+        self.header.pack(fill='x')
         self.plot = tk.Canvas(self.frame, width=self.WIDTH, height=self.HEIGHT,
                               bg=PLOT, highlightthickness=0)
-        self.plot.pack()
+        self.plot.pack(fill='both',expand=True)
+        self.plot.bind('<Configure>',self._resize)
         self.footer = tk.Canvas(self.frame, width=self.WIDTH, height=36,
                                 bg=BG, highlightthickness=0)
-        self.footer.pack()
+        self.footer.pack(fill='x')
         for widget in (self.plot,self.header,self.footer):
             widget.bind('<Button-1>',lambda _: self.focus())
         self.plot.bind('<MouseWheel>', self._wheel)
@@ -286,7 +314,7 @@ class TrackPanel:
         self.footer.bind('<B1-Motion>', self._seek)
         self._paused = None
         bar = tk.Frame(self.frame, bg=BG, height=40, width=self.WIDTH)
-        bar.pack()
+        bar.pack(fill='x')
         bar.pack_propagate(False)
         self._bar = bar
         self._manual = False
@@ -299,12 +327,29 @@ class TrackPanel:
                 ('联动',self.show_linked),('对照',self.compare),('演示',self.demo),('实测',self.history),('回放',self.load),('换轴',self.exchange),
                 ('全图',self.magnify),('清空',self.clear),('导出',self.save))):
             btn = tk.Button(bar, text=label, command=command, font=(FONT,9),
-                            takefocus=False, relief='flat', bd=0, bg='#22414c',
-                            activebackground='#305966', fg=FG, activeforeground=FG,
-                            disabledforeground='#70909b',cursor='hand2')
-            btn.place(x=5+49*i, y=4, width=46, height=28)
+                            takefocus=False, relief='flat', bd=0, bg='#213c56' if i<5 else '#1b344d',
+                            activebackground='#355271', fg=FG, activeforeground=FG,
+                            disabledforeground='#8096ad',cursor='hand2')
+            btn.place(x=5+49*i, y=4, width=46, height=29)
             self.buttons[label] = btn
         self.update(None, False)
+
+    def _set_footer(self,height):
+        if height!=self._footer_height:
+            self.footer.configure(height=height)
+            self._footer_height=height
+
+    def _resize(self,event):
+        if event.width<100 or event.height<80:
+            return
+        if (self.WIDTH,self.HEIGHT)==(event.width,event.height):
+            return
+        self.WIDTH,self.HEIGHT=event.width,event.height
+        self._key=None
+        for i,button in enumerate(self.buttons.values()):
+            x=7+round((self.WIDTH-12)*i/9)
+            right=7+round((self.WIDTH-12)*(i+1)/9)
+            button.place_configure(x=x,width=right-x-3)
 
     def new_session(self):
         self.exit_playback()
@@ -315,6 +360,8 @@ class TrackPanel:
         self._key = None
 
     def exit_playback(self):
+        self.review=None
+        self._set_footer(36)
         if self.linked is not None:
             self.linked = None
             self.buttons['联动'].configure(text='联动')
@@ -453,7 +500,7 @@ class TrackPanel:
             self.linked.select(-1)
             self.focus()
             return
-        if self.trace.fast and not self.playback and not self.comparison:
+        if self.review or (self.trace.fast and not self.playback and not self.comparison):
             # Body, vendor map, protocol map. The saved CSV always uses raw axes.
             if self.body_view:
                 self.body_view,self.swap = False,True
@@ -639,7 +686,7 @@ class TrackPanel:
             self._manual_frames = ()
             self._manual = False
             self._note.pack_forget()
-            self._bar.pack()
+            self._bar.pack(fill='x')
             self._key=None
         connected = bridge is not None
         self._connected, self._driving = connected, driving
@@ -672,13 +719,16 @@ class TrackPanel:
                 state += ' · 暂停'
             elif count == len(data):
                 state += ' · 完成'
+        if self.review is not None:
+            count=max(1,count)
+            self.review.index=count-1
         current = data[count-1] if count else None
         key = (connected,driving,self.body_view,self.swap,self.zoom,state,count,self.guide,current,live)
         if self._key == key:
             return
         self._key = key
         self._zoom_text()
-        if self.trace.fast and not self.playback:
+        if self.review or (self.trace.fast and not self.playback):
             self.buttons['换轴'].configure(text='网页轴' if self.body_view else '协议轴' if self.swap else '车头轴')
         for label in ('换轴','全图'):
             self.buttons[label].configure(state='normal')
@@ -708,8 +758,8 @@ class TrackPanel:
             family = 'Consolas' if mono else FONT
             c.create_text(x,y,anchor=align,text=value,fill=color,
                           font=(family,size,'bold' if bold else 'normal'))
-        fast = self.trace.fast and not self.playback
-        guide = self.guide if fast and points and live else None
+        fast = self.review is not None or (self.trace.fast and not self.playback)
+        guide = self.review.current.guide if self.review else self.guide if fast and points and live else None
         body = bool(guide and len(guide)>=17 and self.body_view)
         swap = True if body else self.swap
         if body:
@@ -721,25 +771,33 @@ class TrackPanel:
                 guide=frame.guide(guide)
         elif guide:
             guide=guide[:14]
+        self._set_footer(58 if guide and self.playback else 51 if guide else 36)
         now = points[-1] if points and live else None
         tone = GOLD if self.playback else TEAL if live else GOLD if points else MUTED
-        title = ('OPS  ·  起步车头朝上' if body else
-                 '按方向键后车头朝上' if self.body_view else
-                 'OPS  ·  网页坐标' if swap else 'OPS  ·  协议坐标') if fast else 'OPS   位置轨迹'
-        text(top,13,16,title,size=11,bold=True)
-        if fast and now:
-            state = '在线  ·  序号 ' + str(now.seq)
-        text(top,w-14,16,'●  '+state,tone,9,'e',True)
-        x,y = now.xy(swap) if now else (None,None)
-        axes = ('Y','X') if self.swap else ('X','Y')
-        for col, (name, value, suffix) in enumerate((
-                (axes[0],x,' mm'),(axes[1],y,' mm'),('航向',now.heading_deg if now else None,'°'))):
-            at = (14,160,310)[col]
-            if body: name=('向右','向前','相对航向')[col]
-            elif fast and col<2: name=('X','Y')[col]
-            text(top,at,36,name+suffix,MUTED)
-            text(top,at,60,'—' if value is None else f'{value:+.2f}',
-                 GOLD if col==2 else FG,15 if fast else 12,'w',True,True)
+        offline=not self._connected and not self.playback
+        is_fast=fast or (offline and getattr(self,'preview_fused',False))
+        title=('起步车头朝上' if body else '起步后车头朝上' if fast and self.body_view else
+               '网页坐标' if fast and swap else '协议坐标' if fast else
+               '离线回放' if self.playback else '实时轨迹')
+        text(top,15,19,'OPS',TEAL,12,bold=True)
+        text(top,57,19,title,FG,11,bold=True)
+        if self.review:
+            state='历史回放  ·  '+self.review.key
+        elif fast and now:
+            state='在线  ·  序号 '+str(now.seq)
+        text(top,w-15,19,'●  '+state,tone,9,'e',True)
+        x,y=now.xy(swap) if now else (None,None)
+        axes=('Y','X') if self.swap else ('X','Y')
+        for col,(name,value,suffix) in enumerate((
+                (axes[0],x,'mm'),(axes[1],y,'mm'),('航向',now.heading_deg if now else None,'°'))):
+            at=16+col*(w-14)//3
+            if col:
+                top.create_line(at-13,41,at-13,78,fill='#2a4058')
+            if body:name=('向右','向前','相对航向')[col]
+            elif is_fast and col<2:name=('X','Y')[col]
+            text(top,at,45,name+'  '+suffix,MUTED,9)
+            text(top,at,69,'—' if value is None else f'{value:+.2f}',
+                 GOLD if col==2 else FG,16 if len(f'{value or 0:+.2f}')<=9 else 13,'w',True,True)
 
         is_history = self.playback and self.playback[1]=='历史实测'
         fit=points
@@ -775,12 +833,19 @@ class TrackPanel:
                               fill='#ff986d',width=2,dash=(3,3),tags='normal_error')
                 p.create_rectangle(footx-3,footy-3,footx+3,footy+3,fill='#84baff',outline=PLOT)
         if not points:
-            p.create_oval(w/2-19,h/2-48,w/2+19,h/2-10,outline='#3e6672',width=2)
-            p.create_line(w/2-8,h/2-21,w/2,h/2-39,w/2+8,h/2-21,w/2,h/2-25,w/2-8,h/2-21,
-                          fill=TEAL,width=2,joinstyle='round')
-            text(p,w/2,h/2+15,'等待 OPS 位置数据',FG,12,'center',True)
-            hint = '串口断开时可点下方“演示”或“回放”' if not self._connected else '车身保持静止，等待连续有效的补偿航向'
-            text(p,w/2,h/2+43,hint,MUTED,9,'center')
+            x0,y0=w/2,h/2-26
+            # Instrument reticle only. Never invent a track, a position or a live fix.
+            for radius,outline,fill in ((44,'#1b354e','#102439'),(32,'#244a66','#122d43'),
+                                        (22,'#32677d','#13364b')):
+                p.create_oval(x0-radius,y0-radius,x0+radius,y0+radius,
+                              outline=outline,fill=fill,width=1)
+            for dx,dy in ((-1,0),(1,0),(0,-1),(0,1)):
+                p.create_line(x0+dx*28,y0+dy*28,x0+dx*40,y0+dy*40,fill='#4a92ab',width=2)
+            p.create_polygon(x0,y0-15,x0-11,y0+11,x0,y0+6,x0+11,y0+11,
+                             fill=TEAL,outline='')
+            text(p,w/2,y0+67,'等待 OPS 定位',FG,12,'center',True)
+            hint='离线可查看实测轨迹，或选择演示' if not self._connected else '请保持静止，等待补偿航向有效'
+            text(p,w/2,y0+91,hint,MUTED,9,'center')
         else:
             # Only join consecutive fixes from the same segment. Bound drawing
             # work even for a CSV containing thousands of detached segments.
@@ -834,32 +899,39 @@ class TrackPanel:
             text(p,42,56,'目标',MUTED,8)
             p.create_line(79,56,100,56,fill=TEAL,width=2)
             text(p,105,56,'实测',MUTED,8)
-        text(p,9,12,'↑ 前    → 右' if body else '↑ Y    → X' if fast else '↑ '+axes[1]+'    → '+axes[0],MUTED,9)
-        text(p,w-10,12,f'{grid:g} mm / 格',MUTED,8,'e')
+        text(p,12,14,'↑ 前    → 右' if body or is_fast and not points and self.body_view else '↑ Y    → X' if fast else '↑ '+axes[1]+'    → '+axes[0],MUTED,9)
+        text(p,w-12,14,f'{grid:g} mm / 格',MUTED,8,'e')
         speed = math.hypot(now.vx_mm_s,now.vy_mm_s) if now else None
+        if not points:
+            text(bottom,14,17,'地速  —  mm/s',MUTED,9)
+            text(bottom,w/2,17,'偏线  —  mm',MUTED,9,'center')
+            text(bottom,w-15,17,'偏航  —  °',MUTED,9,'e')
+            return
         if self.playback:
             end=10+(w-20)*self._times[len(points)-1]/max(.001,self._times[-1])
-            bottom.create_line(10,31,w-10,31,fill=GRID,width=3)
-            bottom.create_line(10,31,end,31,fill=TEAL,width=3)
-            bottom.create_oval(end-3,28,end+3,34,fill=TEAL,outline='')
+            pos=self._footer_height-5
+            bottom.create_line(10,pos,w-10,pos,fill='#375571',width=3)
+            bottom.create_line(10,pos,end,pos,fill=TEAL,width=3)
+            bottom.create_oval(end-4,pos-4,end+4,pos+4,fill=TEAL,outline='')
         if guide:
-            text(bottom,11,17,f'沿线 {along:+.1f} mm',TEAL,10,bold=True)
-            text(bottom,161,17,f'偏线 {cross:+.1f} mm','#ff986d' if abs(cross)>2 else FG,10,bold=True)
-            text(bottom,w-12,17,f'偏航 {turn:+.2f}°',GOLD,10,'e',True)
+            deviation_meter(bottom,w,cross)
+            text(bottom,11,15,f'沿线 {along:+.1f} mm',TEAL,10,bold=True)
+            text(bottom,w//3+5,15,f'偏线 {cross:+.1f} mm','#ff986d' if abs(cross)>2 else FG,10,bold=True)
+            text(bottom,w-12,15,f'偏航 {turn:+.2f}°',GOLD,10,'e',True)
             return
         if fast:
             if now and self.trace.origin:
                 _,x0,y0 = self.trace.origin
                 if self.swap: x0,y0=y0,x0
                 text(bottom,12,17,f'ΔX {x-x0:+.2f}',TEAL,11,bold=True,mono=True)
-                text(bottom,151,17,f'ΔY {y-y0:+.2f}',TEAL,11,bold=True,mono=True)
+                text(bottom,w//3+5,17,f'ΔY {y-y0:+.2f}',TEAL,11,bold=True,mono=True)
                 text(bottom,w-12,17,f'{speed:.1f} mm/s',FG,10,'e',True,True)
             else:
                 text(bottom,12,17,'当前位姿不可用  ·  灰色轨迹仅供回看',GOLD,9)
             return
         text(bottom,12,17,f'{len(points)} 点',FG,9,bold=True)
         text(bottom,92,17,'速度 —' if speed is None else f'{speed:.1f} mm/s',MUTED,9)
-        text(bottom,238,17,'➜ +X',GOLD,9)
-        text(bottom,302,17,'➜ +Y',GREEN,9)
+        text(bottom,w*.55,17,'➜ +X',GOLD,9)
+        text(bottom,w*.7,17,'➜ +Y',GREEN,9)
         text(bottom,w-12,17,'换轴' if self.swap else '原轴',TEAL,9,'e')
 

@@ -3,6 +3,7 @@
 Frame layout (ZDT manual V1.0.5): extended CAN ID = (address << 8) | packet, data = command bytes,
 last byte is the fixed checksum 0x6B. All frames used here fit in one packet.
 """
+import logging
 import threading
 import time
 
@@ -10,6 +11,8 @@ import serial
 import serial.tools.list_ports
 from sensor_view import TelemetryStore
 import ops_display
+import can2_health
+import re
 from encoder_link import EncoderLink
 
 CHECK = 0x6B
@@ -32,6 +35,7 @@ class SlcanBridge:
         self.port_name = port
         self.ser = serial.Serial(port, baud, timeout=0.05, write_timeout=0.5)
         self._wlock = threading.Lock()
+        self._write_failure = None
         self._replies = []          # non-frame response lines (V..., E..., F...)
         self._reply_cv = threading.Condition()
         self.on_frame = None        # callback(ext_id: int, data: bytes)
@@ -48,6 +52,8 @@ class SlcanBridge:
         self.mechanism_ack = None
         self.mechanism_diagnostics = None
         self.axis_watch = None
+        self.can2_health = None
+        self._checking_ul = False
         self.mechanism_fault = None
         self.mechanism_config = None
         self.mechanism_info = None
@@ -68,6 +74,17 @@ class SlcanBridge:
             # A wheel refresh and a keyboard action can queue behind each
             # other. Reject stale intent here, after acquiring the writer.
             # Never stop recursively while the serial lock is held.
+            health=getattr(self,'can2_health',None)
+            problem=getattr(self, '_write_failure', None)
+            if not problem and health is not None:
+                problem=health.issue()
+            if getattr(self,'_running',True) is False:
+                problem=problem or '串口接收已中断'
+            if problem and not can2_health.allowed_when_faulted(text):
+                self._record('tx_blocked', {'ascii':text, 'reason':problem})
+                if check is not None:
+                    return problem
+                raise OSError(problem)
             if check is not None:
                 reason = check()
                 if reason:
@@ -78,6 +95,10 @@ class SlcanBridge:
                 if accepted != len(data):
                     raise OSError(f'串口写入不完整 {accepted}/{len(data)}')
             except (serial.SerialException, OSError) as exc:
+                # Publish before releasing the writer lock. Even a later successful
+                # stop cannot prove which bytes from a partial frame reached the MCU.
+                if not getattr(self, '_write_failure', None):
+                    self._write_failure = f'串口发送中断 · {exc}'
                 self._record('tx_error', {'ascii':text,'error':str(exc)})
                 raise
             self._record('tx_write', {'ascii':text,'accepted_bytes':accepted})
@@ -101,6 +122,18 @@ class SlcanBridge:
                 self.recording_errors = getattr(self, 'recording_errors', 0) + 1
 
     def _read_loop(self):
+        try:
+            self._read_frames()
+        except Exception as exc:
+            # A failed callback must not leave a dead reader advertising a
+            # live connection. Never send commands from the receive thread.
+            self._running = False
+            self._record('lifecycle', {'event':'serial_reader_failed','error':str(exc)})
+            logging.getLogger(__name__).exception('串口接收线程异常，已禁止新动作')
+        finally:
+            self._running = False
+
+    def _read_frames(self):
         buf = bytearray()
         overflow = False
         while self._running:
@@ -133,6 +166,9 @@ class SlcanBridge:
     def _handle_line(self, line):
         self._record('rx_line', {'line':line})
         line = line.strip()
+        if line.startswith('UL,') and getattr(self,'can2_health',None) is not None:
+            self.can2_health.accept(line)
+            return
         if line.startswith('UO,'):
             watch = getattr(self,'axis_watch',None)
             if watch is not None:
@@ -160,7 +196,7 @@ class SlcanBridge:
             if not self.telemetry.accept(line):
                 self.errors += 1
             return
-        if line.startswith('U,'):
+        if line.startswith('U,') and not getattr(self,'_checking_ul',False):
             self.mechanism_status = (time.monotonic(),line)
             if 'ok=0' in line.split(','):
                 self.mechanism_rejection = self.mechanism_status
@@ -180,7 +216,11 @@ class SlcanBridge:
         if name is not None:
             setattr(self, name, (time.monotonic(), line))
             # Also retain the existing command queue for synchronous bench tools.
-        if line[:1] == "T" and len(line) >= 10:
+        if line[:1] == "T":
+            if (not re.fullmatch(r'T[01][0-9A-Fa-f]{7}[0-8][0-9A-Fa-f]{0,16}',line)
+                    or len(line)!=10+2*int(line[9])):
+                self.errors+=1
+                return
             try:
                 ext_id = int(line[1:9], 16)
                 dlc = int(line[9])
@@ -232,8 +272,30 @@ class SlcanBridge:
                                           'L LEGACY_DISABLED OPS_USE_P?'),timeout=.3)
             if answer not in wanted:
                 raise BridgeError('需要带停车保护的四轮固件（'+' / '.join(wanted)+'），未打开 CAN')
-        if require_fused and (answer != 'LENC1G' or self._command('L3','L',timeout=.3) != 'LENC1OPS50'):
+        # An OPS50 controller can also be opened via the encoder-only launcher.
+        # Probe the board type in both protected EN1 paths without switching
+        # the caller's chosen drive mode or enabling OPS on an old controller.
+        fused_board=False
+        if protected and answer=='LENC1G':
+            capability=self._command('L3','L',timeout=.3)
+            if capability not in ('LENC1G','LENC1OPS50'):
+                raise BridgeError('EN1 能力回读异常，未打开 CAN')
+            fused_board=capability=='LENC1OPS50'
+        if require_fused and not fused_board:
             raise BridgeError('需要 EN1 + OPS 50 Hz 固件，未打开 CAN')
+        if fused_board:
+            # Probe only after the protected EN1 OPS50 capability. In particular
+            # never send C/S6/O to an already failed diagnostic controller.
+            self._checking_ul=True
+            try:
+                result=self._command('UL?',('UL,','U,'),timeout=.30)
+                self.can2_health=can2_health.identify(result)
+            except ValueError as exc:
+                raise BridgeError(str(exc)) from exc
+            finally:
+                self._checking_ul=False
+        if self.ops_trip or getattr(self, 'wheel_timeout', False):
+            raise BridgeError('主控已报停车保护，未打开 CAN')
         self._channel_started = True
         self._command("C", "")
         self._command("S6", "")
@@ -241,9 +303,10 @@ class SlcanBridge:
         self._command("O", "")
         if self.errors != errors_before:
             raise BridgeError("bridge refused to open CAN (HSE clock missing or bus stuck)")
-        # Prior connection's timeout is cleared only by the C/S6/O handshake.
-        self.wheel_timeout = False
-        self.ops_trip = False
+        # The receiver can publish W,ENC_LOCK or W,TIMEOUT during the
+        # handshake. Never clear it after O. A fresh bridge starts unlatched.
+        if self.ops_trip or getattr(self, 'wheel_timeout', False):
+            raise BridgeError('开桥期间主控触发停车保护，禁止驾驶')
         self.ops_v2 = self.ops_supported = False
         self.ops_sample = None
         self.ops_link = ops_display.OpsLink()
@@ -261,6 +324,8 @@ class SlcanBridge:
             self.ops_v2 = False
             raise BridgeError('四轮固件复核失败，禁止驾驶')
         self.encoder_v1 = reply == 'LENC1G'
+        if self.ops_trip or getattr(self, 'wheel_timeout', False):
+            raise BridgeError('复核期间主控触发停车保护，禁止驾驶')
         if require_fused:
             if self._command('LG','LG,',timeout=.3) != 'LG,OK':
                 raise BridgeError('主控拒绝绑定 OPS，禁止驾驶')
@@ -285,6 +350,9 @@ class SlcanBridge:
                 query = watch.request()
                 if query:
                     self._write(query)
+            health=getattr(self,'can2_health',None)
+            if health is not None and health.due():
+                self._write('UL?\r')
         elif self.ops_v2:
             query = self.ops_link.request(skip_pending=True)
             if query is not None:
@@ -315,7 +383,7 @@ class SlcanBridge:
 
     @property
     def alive(self):
-        return self._running
+        return self._running and not getattr(self, '_write_failure', None)
 
     def close(self):
         try:
@@ -430,6 +498,7 @@ class MotorController:
         self._lock = threading.Lock()
         self._running = True
         self.ops_guard = None
+        self.worker_fault = None
         self.feedback_session = None  # Unique to one armed EN1/sr session.
         self._feedback_batch = None  # Written only by the poll worker.
         self._deadman_timeout = None   # set by feed(); None = dead-man switch off
@@ -446,6 +515,8 @@ class MotorController:
 
     # ---------------------------------------------------------------- commands
     def _guard_ok_locked(self):
+        if getattr(self,'worker_fault',None):
+            return False
         if self.ops_guard is None:
             if getattr(self.bridge,'encoder_v1',False):
                 self._stop_all_locked()
@@ -478,6 +549,11 @@ class MotorController:
 
     def set_target(self, addr, rpm):
         with self._lock:
+            # This legacy per-wheel interface has no timestamp. EN1 uses
+            # set_targets(..., sampled_at=...) even for one wheel.
+            if rpm and getattr(self.bridge, 'encoder_v1', False):
+                self._stop_all_locked()
+                return False
             if rpm and not self._guard_ok_locked():
                 return False
             m = self.motors[addr]
@@ -495,27 +571,45 @@ class MotorController:
         one call instead of waiting up to PERIOD for the next refresh.
         """
         with self._lock:
-            # Pair the EN1 input time with its targets atomically. A periodic
-            # refresh that runs first must still check the OLD lease, even
-            # when Tk is about to publish a release or a different direction.
-            if sampled_at is not None:
-                moving = any(targets.get(a, m.target_rpm) for a, m in self.motors.items())
-                if self.ops_guard is None or not self.ops_guard.sample_input(sampled_at, moving):
+            try:
+                return self._set_targets_locked(targets, sampled_at)
+            except Exception as exc:
+                # A partly written batch cannot be retried as a valid command.
+                # Retire all targets before the periodic writer gets the lock.
+                self.worker_fault = self.worker_fault or f'四轮指令发送失败 · {exc}'
+                self._running = False
+                try:
                     self._stop_all_locked()
-                    return False
-            for addr, rpm in targets.items():
-                if rpm and not self._guard_ok_locked():
-                    return False
-                m = self.motors[addr]
-                rpm = int(rpm)
-                if rpm == m.target_rpm:
-                    continue
-                m.finish_after = None
-                if rpm == 0:
-                    m.zero_resends = 3
-                m.target_rpm = rpm
-                if not self._send_speed_locked(addr, frame_speed(rpm, self.acc)):
-                    return False
+                except Exception as stop_error:
+                    self.log(f'急停发送失败 · {stop_error}，请立即核对现场并断电。')
+                raise
+
+    def _set_targets_locked(self, targets, sampled_at):
+        if (sampled_at is None and getattr(self.bridge, 'encoder_v1', False)
+                and any(targets.values())):
+            self._stop_all_locked()
+            return False
+        # Pair the EN1 input time with its targets atomically. A periodic
+        # refresh that runs first must still check the OLD lease, even
+        # when Tk is about to publish a release or a different direction.
+        if sampled_at is not None:
+            moving = any(targets.get(a, m.target_rpm) for a, m in self.motors.items())
+            if self.ops_guard is None or not self.ops_guard.sample_input(sampled_at, moving):
+                self._stop_all_locked()
+                return False
+        for addr, rpm in targets.items():
+            if rpm and not self._guard_ok_locked():
+                return False
+            m = self.motors[addr]
+            rpm = int(rpm)
+            if rpm == m.target_rpm:
+                continue
+            m.finish_after = None
+            if rpm == 0:
+                m.zero_resends = 3
+            m.target_rpm = rpm
+            if not self._send_speed_locked(addr, frame_speed(rpm, self.acc)):
+                return False
 
     def feed(self, timeout=0.3):
         """Dead-man switch. Call this every UI tick; if the calls stop for longer
@@ -577,6 +671,8 @@ class MotorController:
         (calibrated/healthy); bit 7 is a power/marker flag and is ignored.
         status_m bit 0 must be enabled and the stall bits 0x0C must be clear.
         """
+        if getattr(self,'worker_fault',None):
+            return self.worker_fault
         if getattr(self.bridge, 'wheel_timeout', False):
             return "主控轮速指令超时，请确认停车后断开并重新连接"
         if now is None:
@@ -754,11 +850,24 @@ class MotorController:
                     request = getattr(self.bridge, 'request_telemetry', None)
                     if request:
                         request()
-            except (serial.SerialException, OSError) as e:
-                self.log(f"串口错误：{e}")
+            except Exception as exc:
+                self._fail_worker(f'四轮通信中断 · {exc}')
                 break
             cycle += 1
             time.sleep(max(0.0, self.PERIOD - (time.monotonic() - t0)))
+        if self._running and not self.bridge.alive:
+            self._fail_worker('串口接收已中断')
+
+    def _fail_worker(self, reason):
+        # Publish before attempting FE. A broken connection can make the
+        # physical stop unverifiable. Continue trying the other wheel IDs.
+        self.worker_fault=reason
+        self._running=False
+        try:
+            self.stop_all()
+        except Exception as stop_error:
+            self.log(f'急停发送失败 · {stop_error}，请立即核对现场并断电。')
+        self.log(reason)
 
     def close(self):
         """Stop the loop even when stopping/normal cleanup raises."""

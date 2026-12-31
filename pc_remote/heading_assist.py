@@ -19,6 +19,12 @@ def angle(a):
 
 
 def feedback(bridge, now):
+    sample = pose_sample(bridge, now)
+    return sample[:2] if sample is not None else None
+
+
+def pose_sample(bridge, now):
+    """Return segment, pose and conservative age in seconds from one link read."""
     fast = getattr(bridge, 'ops50', False)
     if not (fast or getattr(bridge, 'ops_v2', False)) or not bridge.alive:
         return None
@@ -31,7 +37,7 @@ def feedback(bridge, now):
         return None
     if abs(a[7]) > MAX_BIAS_UDPS or a[14] == 1:
         return None
-    return (breaks, a[15], a[17:]), a
+    return (breaks, a[15], a[17:]), a, age*.001
 
 
 def calibrated(cfg):

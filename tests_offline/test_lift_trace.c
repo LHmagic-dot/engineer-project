@@ -21,7 +21,51 @@ static void ask(const char *s){
  app_reply[0]=0;
  assert(Mechanism_Command(s,(unsigned)strlen(s)));
 }
-int main(void){
+static void verify_speed_decoder(void){
+ /* Both encodings of zero must stay zero. Exercise all magnitudes for
+  * both signs, including values beyond the manual's valid range. */
+ for(unsigned neg=0;neg<2;neg++)for(unsigned mag=0;mag<65536;mag++){
+  uint8_t raw[5]={0x35,(uint8_t)neg,(uint8_t)(mag>>8),(uint8_t)mag,0x6b};
+  int16_t value=31001;
+  bool ok=AF_ZdtXReadSpeed(raw,5,&value);
+  assert(ok==(mag<=30000u));
+  assert(value==(ok?(neg?-(int)mag:(int)mag):31001));
+ }
+ puts("PASS 131072 signed speed encodings");
+}
+
+static int replay_captured_speeds(void){
+ /* Replay the owner, age and bytes preserved by each RAM ring. An acknowledged
+  * speed request is the only synthesized input to the foreground receiver. */
+ now=1000;boot_idle();
+ unsigned owner,stamp,age,b[5],counts[2]={0};
+ int n;
+ while((n=scanf("%u %u %u %x %x %x %x %x",&owner,&stamp,&age,
+                &b[0],&b[1],&b[2],&b[3],&b[4]))==8){
+  if((owner!=5&&owner!=6)||age>=100)return 2;
+  unsigned i=owner-5u;
+  CanFrame_t f={.id=owner<<8,.ext=1,.dlc=5};
+  for(int j=0;j<5;j++){if(b[j]>255u)return 3;f.data[j]=(uint8_t)b[j];}
+  now=stamp;speed_request[i]=now-age;
+  speed_waiting[i]=speed_sent[i]=true;
+  diag_speed_at[i]=now-1u;
+  step_receive(&f,now);
+  if(speed_waiting[i]||diag_speed_at[i]!=now||diag_speed_rpm10[i]||moving_samples)return 4;
+  /* An unsolicited changed duplicate must never rewrite this sample. */
+  f.data[3]=1;
+  step_receive(&f,now+1u);
+  if(diag_speed_at[i]!=now||diag_speed_rpm10[i]||moving_samples)return 5;
+  counts[i]++;
+ }
+ if(n!=EOF||!counts[0]||!counts[1])return 6;
+ printf("PASS archived speed frames ID5=%u ID6=%u\n",counts[0],counts[1]);
+ return 0;
+}
+
+int main(int argc,char **argv){
+ if(argc==2&&!strcmp(argv[1],"--replay"))return replay_captured_speeds();
+ if(argc!=1)return 1;
+ verify_speed_decoder();
  now=1000;boot_idle();
  assert(mechanism_can2.Init.SyncJumpWidth==CAN_SJW_2TQ&&mechanism_can2.Init.TimeSeg1==CAN_BS1_11TQ&&mechanism_can2.Init.TimeSeg2==CAN_BS2_2TQ&&mechanism_can2.Init.Prescaler==3);
  unsigned initial=sends;

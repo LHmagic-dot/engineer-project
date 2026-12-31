@@ -28,11 +28,14 @@ class ManualHandshake(unittest.TestCase):
             b.errors=0;b._write=calls.append
             def answer(cmd,*a,**kw):
                 calls.append(cmd)
-                return next(replies) if cmd=='L?' else 'V1013' if cmd=='V' else ''
+                return next(replies) if cmd=='L?' else 'LENC1G' if cmd=='L3' else 'V1013' if cmd=='V' else ''
             b._command=answer
             if success:
                 b.open_channel(require_drive=True)
                 self.assertEqual(b.encoder_v1,first=='LENC1G')
+                if b.encoder_v1:
+                    self.assertLess(calls.index('L3'),calls.index('O'))
+                    self.assertNotIn('UL?',calls)
                 self.assertNotEqual(b.encoder_v1,b.ops_v2)
                 b.poll_ops();self.assertTrue(calls[-1].startswith('PE' if b.encoder_v1 else 'P2'))
             else:

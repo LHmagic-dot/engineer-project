@@ -154,43 +154,55 @@ class OpsPanel:
     """Device-native values, plus the axis mapping used by the supplied web app."""
     def __init__(self, notebook):
         from tkinter import ttk
-        self.notebook = notebook
-        self.frame = ttk.Frame(notebook, padding=(10,6))
-        notebook.add(self.frame, text=' OPS ')
-        self.rows = []
-        for name in ('链路状态','网页 X / Y   ·   mm','协议 X / Y   ·   mm',
-                     '原始 / 补偿航向   ·   °','网页 Vx / Vy   ·   mm/s',
-                     '网页 Ax / Ay   ·   mm/s²','帧数 / 断序 / CRC 错误','拒收 / 超时 / 接口错误'):
-            ttk.Label(self.frame,text=name,foreground='#526679').pack(anchor='w')
-            value = ttk.Label(self.frame,text='—',font=('Microsoft YaHei UI',10,'bold'),
-                              foreground='#104d54',width=24)
-            value.pack(anchor='w',pady=(0,4))
+        import console_theme as th
+        self.notebook=notebook
+        self.frame=ttk.Frame(notebook,padding=(15,4,15,3))
+        notebook.add(self.frame,text='定位')
+        self.rows=[]
+        for i,(label,unit) in enumerate((('定位链路',''),('网页 X / Y','mm'),('协议 X / Y','mm'),
+                           ('原始 / 补偿航向','°'),('网页 Vx / Vy','mm/s'),
+                           ('网页 Ax / Ay','mm/s²'),('帧数 / 断序 / CRC 错误',''),
+                           ('拒收 / 超时 / 接口错误',''))):
+            group=ttk.Frame(self.frame)
+            group.pack(fill='both',expand=True)
+            caption=ttk.Frame(group)
+            caption.pack(fill='x')
+            ttk.Label(caption,text=label,style='Hint.TLabel').pack(side='left')
+            if unit:
+                ttk.Label(caption,text=unit,style='Hint.TLabel').pack(side='right')
+            value=ttk.Label(group,text='—',font=th.font(13,True) if i==0 else th.font(16,True,th.MONO),
+                            foreground=th.INK,width=1,anchor='w')
+            value.pack(fill='x')
+            if i in (0,5):
+                th.rule(self.frame)
             self.rows.append(value)
-        ttk.Label(self.frame,text='网页 X = 协议 Y，网页 Y = 协议 X。\n导出保留协议轴，换轴不影响控制。',
-                  foreground='#526679',font=('Microsoft YaHei UI',9)).pack(anchor='w')
+        ttk.Label(self.frame,text='网页 X / Y 对应协议 Y / X。',style='Hint.TLabel').pack(anchor='w',pady=(3,0))
         self.refresh(None)
 
     def select(self):
         self.notebook.select(self.frame)
 
-    def refresh(self,bridge):
-        if self.notebook.select() != str(self.frame):
+    def refresh(self,bridge,*,recorded=None):
+        if bridge is not None and recorded is None and self.notebook.select() != str(self.frame):
             return
         link = getattr(bridge,'ops_link',None)
         sample = link.read()[1] if link and bridge.alive else None
         rows = ['等待连接' if not bridge else '等待有效数据'] + ['—']*7
-        if sample:
-            stamp,a = sample
-            age = ((a[0]-a[1])&0xffffffff) + (time.monotonic()-stamp)*1000
+        if sample or recorded is not None:
+            stamp,a = sample if recorded is None else (0.,recorded)
+            age = ((a[0]-a[1])&0xffffffff) + ((time.monotonic()-stamp)*1000 if recorded is None else 0.)
             rows[6:] = [' / '.join(str(n) for n in a[i:i+3]) for i in (16,19)]
             if a[12] and 0 <= age < (185 if getattr(bridge,'ops50',False) else 230):
                 def pair(i,j,scale):
                     return f'{a[i]/scale:+.2f}  /  {a[j]/scale:+.2f}'
-                rows[:6] = [f'在线  ·  {age:.0f} ms',pair(4,3,100),pair(3,4,100),
+                rows[:6] = [f'在线  ·  {age:.0f} ms' if recorded is None else f'历史帧  ·  {a[2]}',pair(4,3,100),pair(3,4,100),
                             f'{a[5]/1000:+.3f}  /  '+(f'{a[6]/1000:+.3f}' if a[13] else '校准中'),
                             pair(9,8,1000),pair(11,10,1000)]
             else:
                 rows[0]='数据过期或中断'
-        for widget,text in zip(self.rows,rows):
+        for i,(widget,text) in enumerate(zip(self.rows,rows)):
+            if i==0:
+                widget.configure(foreground=('#087965' if text.startswith('在线') else
+                                            '#bb3445' if '过期' in text else '#546c87'))
             if widget.cget('text')!=text:
                 widget.configure(text=text)

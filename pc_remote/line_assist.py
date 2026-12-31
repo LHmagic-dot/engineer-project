@@ -54,6 +54,8 @@ class LineAssist(ha.HeadingAssist):
         self.risk = {w:(None,0) for w in drive.WHEELS}
         self.tracking = False
         self.phase = '待起步'
+        self.pose_age = None
+        self.anchor = None
         self.flat = 0
         self.ready_steps = 0
         self.last_aux = 0
@@ -128,16 +130,18 @@ class LineAssist(ha.HeadingAssist):
                 return False
         return True
 
-    def _read(self, now, unit, bridge, *, max_mm_ms=.115):
-        reading = ha.feedback(bridge, now)
+    def _read(self, now, unit, bridge, *, max_mm_ms=.115, reading=None):
+        if reading is None:
+            reading = ha.pose_sample(bridge, now)
         if not reading:
             return self._fault('航向不可用')
-        segment,a = reading
+        segment,a,self.pose_age = reading
         if self.ref is None:
             self.started = self.last_new = now
             self.ref = a[6]
             self.segment = segment
             self.previous = a
+            self.anchor = (segment, a)
             self.origin = a[3:5]
             self.vector = world_vector(unit,a[5])
             self.unit = unit

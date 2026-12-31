@@ -28,6 +28,7 @@ import tkinter as tk
 from tkinter import ttk
 import serial
 import drive
+import console_theme
 import x42s
 from sensor_view import ImuPanel, SensorWindow
 import ops_display
@@ -35,6 +36,7 @@ import heading_assist
 import line_assist
 import race_line
 import manual_line
+from precision_line import PrecisionLine
 from race_session import RaceSession
 from line_monitor import Monitor
 import ops_guard
@@ -139,11 +141,13 @@ def disable_ime(root):
 
 class App:
 
-    def __init__(self, root):
+    def __init__(self, root, *, offline=False, fused=False):
+        self.offline=offline
+        self.require_fused=fused or offline
         self.root = root
         self.cfg = drive.DriveConfig.load(CONFIG_PATH)
         self.planner = drive.WheelTrajectory()
-        self.heading = manual_line.ManualLine()
+        self.heading = PrecisionLine()
         self.race = RaceSession()
         self.race_notice = ""
         self.lines = Monitor()
@@ -163,6 +167,7 @@ class App:
         root.bind('<Destroy>', self._release_timer, add='+')
         self._next_render = 0.0
         self.bridge = None
+        self._connection_problem = ''
         self.ctrl = None
         self.sensor_window = None
         self.recorder = None
@@ -186,7 +191,7 @@ class App:
         self._ready = False
         self.keys = KeyReader(root)
         root.title('键盘开车 · 麦克纳姆四轮（STM32 串口转 CAN）')
-        root.resizable(False, False)
+        console_theme.install(self)
         self._build_top()
         self._build_body()
         self._build_bottom()
@@ -197,57 +202,90 @@ class App:
         self.keys.panel_focus = self.mechanisms.drive_focus
         root.title('整车遥控  |  四轮同步与三轴联动')
         self._ready = True
-        root.bind_all('<space>', lambda e: self.emergency_stop())
-        root.bind_all('<Escape>', lambda e: self.emergency_stop())
-        root.bind_all('<Return>', self._return_press)
-        root.bind_all('<KeyRelease-Return>', self._return_release)
-        for i in range(3):
-            root.bind_all(str(i + 1), lambda e, i=i: self.set_gear(i))
+        console_theme.update_controls(self)
+        if not self.offline:
+            root.bind_all('<space>', lambda e: self.emergency_stop())
+            root.bind_all('<Escape>', lambda e: self.emergency_stop())
+            root.bind_all('<Return>', self._return_press)
+            root.bind_all('<KeyRelease-Return>', self._return_release)
+            for i in range(3):
+                root.bind_all(str(i + 1), lambda e, i=i: self.set_gear(i))
         root.protocol('WM_DELETE_WINDOW', self.on_close)
-        root.after(200, lambda: disable_ime(root))
-        self.log('连接后核对模式与速度，停稳松键后按 Enter 解锁四轮和三轴。松手缓停，空格 / Esc 急停。')
+        if self.offline:
+            from ops_review import Review
+            self.review=Review(self)
+            self.review.update()
+        else:
+            root.after(200, lambda: disable_ime(root))
+            self.log('连接后核对模式与速度。停稳松键后按 Enter 解锁，空格 / Esc 急停。')
         root.after(self.tick_ms, self.tick)
 
     def _build_top(self):
-        top = ttk.Frame(self.root, padding=(8, 8, 8, 0))
+        th=console_theme
+        top=tk.Frame(self.root,bg=th.CARD,height=56,padx=16)
         top.pack(fill='x')
-        ttk.Label(top, text='串口').pack(side='left')
-        ports = x42s.list_ports()
-        self.var_port = tk.StringVar(value='COM9' if 'COM9' in ports else ports[0] if ports else '')
-        ttk.Combobox(top, textvariable=self.var_port, values=ports, width=8).pack(side='left', padx=4)
-        self.btn_conn = ttk.Button(top, text='连接', takefocus=False, command=self.toggle_connect)
-        self.btn_conn.pack(side='left', padx=4)
-        self.lbl_conn = ttk.Label(top, text='未连接', foreground='gray')
-        self.lbl_conn.pack(side='left', padx=8)
-        self.btn_axes = ttk.Button(top, text='机构详情', takefocus=False, command=lambda: self.mechanisms.open())
-        self.btn_axes.pack(side='left', padx=4)
-        self.var_profile = tk.StringVar(value="")
-        self.profile_buttons = {}
-        self._race_display = False
-        for key, label in (("linked", "联动 20/30/40"), ("fine", "精细 12/8"), ("original", "原挡"), ("race", "赛速 800 mm")):
-            button = ttk.Radiobutton(top, text=label, value=key, variable=self.var_profile,
-                                     takefocus=False, state="disabled", command=self._change_speed_profile)
-            button.pack(side="left", padx=6)
-            self.profile_buttons[key] = button
-        self.shortcuts = ttk.Label(top, text='WASD / QE   JKL   1/2/3   Enter 解锁   空格/Esc 急停', foreground='#555')
+        top.pack_propagate(False)
+        tk.Label(top,image=self.logo,bg=th.CARD,bd=0).pack(side='left',padx=(0,11))
+        tk.Label(top,text='智能搬运',bg=th.CARD,fg=th.INK,font=th.font(21,True)).pack(side='left')
+        th.rule(top,True)
+        tk.Label(top,text='实测复盘' if self.offline else '整车遥控',bg=th.CARD,fg=th.SUB,font=th.font(15)).pack(side='left')
+        self.btn_conn=ttk.Button(top,text='连接',width=6,style='Main.TButton',
+                                 takefocus=False,command=self.toggle_connect)
+        self.btn_conn.pack(side='right')
+        ports=[] if self.offline else x42s.list_ports()
+        self.var_port=tk.StringVar(value='COM9' if 'COM9' in ports else ports[0] if ports else '')
+        self.port_select=ttk.Combobox(top,textvariable=self.var_port,values=ports,width=9,font=th.font(14,True,th.MONO))
+        if not self.offline:
+            self.port_select.pack(side='right',padx=(10,8))
+            ttk.Label(top,text='串口',style='Hint.TLabel').pack(side='right')
+        self.lbl_conn=ttk.Label(top,text='未连接',foreground=th.SUB)
+        self.lbl_conn.pack(side='right',padx=(0,20))
+        self.status_dot=tk.Label(top,text='●',font=th.font(12),fg='#92a2b4',bg=th.CARD)
+        self.status_dot.pack(side='right',padx=(18,3))
+        tk.Frame(top,width=1,bg=th.EDGE).pack(side='right',fill='y',pady=18)
+        self.btn_axes=ttk.Button(top,text='机构详情',style='Plain.TButton',takefocus=False,command=lambda:self.mechanisms.open())
+        self.btn_axes.pack(side='right',padx=(2,12))
+        self.btn_review=ttk.Button(top,text='轨迹复盘与路线',style='Plain.TButton',takefocus=False,command=self._open_race_review)
+        self.btn_review.pack(side='right')
+        th.rule(self.root)
+        modes=self.modes=tk.Frame(self.root,bg=th.PAGE,padx=16,height=48)
+        modes.pack(fill='x')
+        modes.pack_propagate(False)
+        tk.Label(modes,text='驾驶模式',bg=th.PAGE,fg=th.INK,font=th.font(14,True)).pack(side='left',padx=(0,12))
+        self.var_profile=tk.StringVar(value='')
+        self.profile_buttons={}
+        self._race_display=False
+        for key,label in (('fine','精细  12 / 8'),('linked','联动  20 / 30 / 40'),
+                          ('original','原挡'),('race','赛速  800 mm')):
+            button=ttk.Radiobutton(modes,text=label,value=key,variable=self.var_profile,
+                                   style='Mode.TRadiobutton',takefocus=False,state='disabled',
+                                   command=self._change_speed_profile)
+            button.pack(side='left',padx=(0,2))
+            self.profile_buttons[key]=button
+        self.shortcuts=tk.Label(modes,text=th.SHORTCUTS,bg=th.PAGE,fg=th.SUB,font=th.font(13))
         self.shortcuts.pack(side='right')
 
     def _build_body(self):
-        body = ttk.Frame(self.root, padding=8)
-        body.pack(fill='x')
-        self.canvas = tk.Canvas(body, width=460, height=420, bg='#12232c', highlightthickness=0, takefocus=True)
-        self.canvas.pack(side='left')
-        self._display = CanvasFrame(self.canvas)
-        self.canvas.bind('<Button-1>', lambda e: self.canvas.focus_set())
-        self.track = TrackPanel(body, self.log, RECORDING_ROOT / 'ops_tracks',
-                                self.canvas.focus_set)
-        self.track.on_clear = self.lines.clear
-        options = ttk.Notebook(body, takefocus=False)
-        options.pack(side='left', fill='y', padx=(10, 0))
-        side = ttk.Frame(options, padding=(5, 4, 5, 2))
-        options.add(side, text='  四轮调速  ')
-        cal = ttk.LabelFrame(side, text=' 方向校准（架空后逐个测试） ', padding=8)
+        th=console_theme
+        body=tk.Frame(self.root,bg=th.PAGE)
+        body.pack(fill='both',expand=True,padx=16)
+        self.canvas=tk.Canvas(body,width=388,height=430,bg=th.CARD,highlightthickness=0,takefocus=True)
+        self.canvas.pack(side='left',fill='y')
+        self._display=CanvasFrame(self.canvas)
+        self.canvas.bind('<Button-1>',lambda e:self.canvas.focus_set())
+        self.track=TrackPanel(body,self.log,RECORDING_ROOT / 'ops_tracks',self.canvas.focus_set)
+        self.track.plot.configure(height=240)
+        self.track.preview_fused=self.require_fused
+        self.track._key=None
+        self.track.on_clear=self.lines.clear
+        options=self.options=ttk.Notebook(body,takefocus=False,width=282,height=387,style="Rail.TNotebook")
+        options.pack(side='left',fill='y',padx=(12,0))
+        self.ops_tab=ops_display.OpsPanel(options)
+        side=ttk.Frame(options,padding=(10,5,10,2))
+        options.add(side,text='四轮')
+        cal=ttk.LabelFrame(side,text=' 轮向校准 · 仅限架空测试 ',padding=(8,4))
         cal.pack(fill='x')
+        cal.columnconfigure(0,weight=1)
         self.var_rev = {}
         self._single_buttons = []
         for r, w in enumerate(drive.WHEELS):
@@ -255,14 +293,15 @@ class App:
             v = self.var_rev[w] = tk.BooleanVar(value=self.cfg.reverse[w])
             v.trace_add('write', self._on_setting)
             ttk.Checkbutton(cal, text='反向', variable=v, takefocus=False).grid(row=r, column=1, padx=6)
-            test = ttk.Button(cal, text='测试', width=6, takefocus=False, command=lambda w=w: self.test_one(w))
-            test.grid(row=r,column=2,pady=1)
+            test = ttk.Button(cal, text='测试', style='Small.TButton', width=6, takefocus=False, command=lambda w=w: self.test_one(w))
+            test.grid(row=r,column=2,pady=0)
             self._single_buttons.append(test)
         self.var_swap = tk.BooleanVar(value=self.cfg.strafe_swap)
         self.var_swap.trace_add('write', self._on_setting)
         ttk.Checkbutton(cal, text='按 A 往右走时勾上（左右对调）', variable=self.var_swap, takefocus=False).grid(row=4, column=0, columnspan=3, sticky='w', pady=(6, 0))
-        spd = ttk.LabelFrame(side, text=' 原挡速度与上限 · RPM ', padding=8)
-        spd.pack(fill='x', pady=8)
+        spd = ttk.LabelFrame(side, text=' 原挡速度与上限 · RPM ', padding=(8,4))
+        spd.pack(fill='x', pady=3)
+        spd.columnconfigure(0,weight=1)
         rows = [(f'{i + 1} 档', self.cfg.gears[i], 1, 600, 5) for i in range(3)]
         rows += [('单轮上限', self.cfg.max_rpm, 5, 600, 10), ('加速度档', self.cfg.acc, 1, 255, 1)]
         spin_vars = []
@@ -270,26 +309,27 @@ class App:
             ttk.Label(spd, text=label).grid(row=r, column=0, sticky='w')
             v = tk.IntVar(value=value)
             v.trace_add('write', self._on_setting)
-            ttk.Spinbox(spd, from_=lo, to=hi, increment=step, textvariable=v, width=6).grid(row=r, column=1, padx=6, pady=1)
+            ttk.Spinbox(spd, from_=lo, to=hi, increment=step, textvariable=v, width=8,font=th.font(12)).grid(row=r, column=1, padx=6, pady=1)
             spin_vars.append(v)
         self.var_gear, (self.var_max, self.var_acc) = (spin_vars[:3], spin_vars[3:])
         ttk.Label(spd, text='转向力度').grid(row=5, column=0, sticky='w')
         self.var_rot = tk.DoubleVar(value=self.cfg.rot_ratio)
         self.var_rot.trace_add('write', self._on_setting)
         ttk.Scale(spd, from_=0.1, to=1.0, variable=self.var_rot, length=100, takefocus=False).grid(row=5, column=1, padx=6)
-        ttk.Button(side, text='使能四轮电机', takefocus=False, command=self.enable_all).pack(fill='x')
-        ttk.Button(side, text='保存设置', takefocus=False, command=self.save_config).pack(fill='x', pady=4)
+        self.btn_enable=ttk.Button(side,text='使能四轮电机',style='Small.TButton',takefocus=False,command=self.enable_all)
+        self.btn_enable.pack(side='left',anchor='n',fill='x',expand=True,padx=(0,6),pady=1)
+        ttk.Button(side,text='保存设置',style='Small.TButton',state='disabled' if self.offline else 'normal',takefocus=False,command=self.save_config).pack(side='right',anchor='n',fill='x',expand=True,pady=1)
         self.imu_panel = ImuPanel(body)
         self.imu_panel.refresh(None)
         model = ttk.Frame(options, padding=(5,4,5,2))
-        options.add(model, text='  横移与机构  ')
-        ttk.Label(model, text='V2 机构参考', font=(FONT, 11)).pack(anchor='w', pady=(4, 12))
+        options.add(model, text='横移')
+        ttk.Label(model, text='机构参考图', style='Hint.TLabel').pack(anchor='w')
         image_path = PROJECT_ROOT / 'assets' / 'v2_mechanism_reference.png'
         if image_path.is_file():
             self.model_image = tk.PhotoImage(file=str(image_path))
             ttk.Label(model, image=self.model_image).pack()
         lateral = ttk.LabelFrame(model, text=' 横移设置 · RPM / 微调百分比 ', padding=6)
-        lateral.pack(fill='x', pady=(8, 0))
+        lateral.pack(fill='x', pady=(3, 0))
         self.var_strafe = tk.IntVar(value=self.cfg.strafe_rpm)
         self.var_trim_a = tk.IntVar(value=self.cfg.strafe_a_pct)
         self.var_trim_d = tk.IntVar(value=self.cfg.strafe_d_pct)
@@ -299,56 +339,74 @@ class App:
                 ('D 右移微调 %', self.var_trim_d, -12, 12, 1))):
             ttk.Label(lateral, text=label).grid(row=row, column=0, sticky='w')
             ttk.Spinbox(lateral, textvariable=var, from_=lo, to=hi, increment=step,
-                        width=6).grid(row=row, column=1, padx=6, pady=1)
+                        width=6,font=th.font(12)).grid(row=row, column=1, padx=6, pady=1)
             var.trace_add('write', self._on_lateral)
         ttk.Label(lateral, text='偏前调负，偏后调正，0 为关闭').grid(
             row=3, column=0, columnspan=2, sticky='w', pady=(4, 0))
         self.profile_label = ttk.Label(model, text='连接后核对驾驶模式', foreground='#126459')
         self.profile_label.pack(anchor='w')
-        self.ops_tab = ops_display.OpsPanel(options)
 
     def _build_bottom(self):
-        bottom = ttk.Frame(self.root, padding=(8, 0, 8, 8))
-        bottom.pack(fill='x')
-        row = ttk.Frame(bottom)
+        th=console_theme
+        bottom=tk.Frame(self.root,bg=th.CARD)
+        bottom.pack(fill='x',padx=16,pady=(10,10))
+        row=self.action_row=tk.Frame(bottom,bg=th.CARD,padx=12,height=55)
         row.pack(fill='x')
-        self.btn_arm = tk.Button(row, text='解锁驾驶（Enter）', font=(FONT, 12, 'bold'), bg='#2e7d32', fg='white', takefocus=False, command=self.toggle_arm)
-        self.btn_arm.pack(side='left', ipadx=8, ipady=4)
-        tk.Button(row, text='急停（空格）', font=(FONT, 12, 'bold'), bg='#c62828', fg='white', takefocus=False, command=self.emergency_stop).pack(side='left', padx=10, ipadx=8, ipady=4)
-        self.btn_reset = ttk.Button(row, text='复位故障锁', takefocus=False,
-                                    command=self._reset_fault, state='disabled')
-        self.btn_reset.pack(side='left', padx=4)
-        self.btn_record = ttk.Button(row, text='开始记录', takefocus=False, command=self.toggle_recording)
-        self.btn_record.pack(side='left', padx=6)
-        self.lbl_record = ttk.Label(row, text='未记录', width=29, anchor='w')
-        self.lbl_record.pack(side='left', padx=6)
-        self.line_label = ttk.Label(row,text='',anchor='e',width=1,font=(FONT,10,'bold'))
-        self.line_label.pack(side='right',fill='x',expand=True,padx=5)
-        marks = ttk.Frame(bottom)
-        marks.pack(fill='x', pady=(5, 0))
-        self.var_case = tk.StringVar(value='静止')
-        self.var_phase = tk.StringVar(value='起点')
-        self.var_distance = tk.StringVar()
-        self.var_yaw = tk.StringVar()
-        self.var_note = tk.StringVar()
-        ttk.Combobox(marks, textvariable=self.var_case, values=list(EXPERIMENTS), state='readonly', width=7, takefocus=False).pack(side='left')
-        ttk.Combobox(marks, textvariable=self.var_phase, values=list(MARKER_PHASES), state='readonly', width=5, takefocus=False).pack(side='left', padx=4)
-        ttk.Label(marks, text='尺量 mm').pack(side='left', padx=(6, 2))
-        ttk.Entry(marks, textvariable=self.var_distance, width=8).pack(side='left')
-        ttk.Label(marks, text='转角 °').pack(side='left', padx=(6, 2))
-        ttk.Entry(marks, textvariable=self.var_yaw, width=7).pack(side='left')
-        ttk.Label(marks, text='备注').pack(side='left', padx=(6, 2))
-        ttk.Entry(marks, textvariable=self.var_note, width=22).pack(side='left')
-        ttk.Button(marks, text='打点', width=7, takefocus=False, command=self.add_marker).pack(side='left', padx=5)
-        self.btn_review = ttk.Button(marks,text='轨迹复盘与路线',takefocus=False,
-                                     command=self._open_race_review)
-        self.btn_review.pack(side='right',padx=5)
-        self.supply_label = ttk.Label(marks, anchor='e', width=1, font=(FONT, 9))
-        self.supply_label.pack(side='right', fill='x', expand=True, padx=5)
-        self.ops_label = ttk.Label(bottom,text='四轮反馈    未连接',anchor='w',width=1)
-        self.ops_label.pack(fill='x',pady=(6,0))
-        self.txt = tk.Text(bottom, height=3, state='disabled')
-        self.txt.pack(fill='x', pady=(8, 0))
+        row.pack_propagate(False)
+        self.btn_arm=th.action(row,'解锁驾驶   Enter',self.toggle_arm,th.BLUE)
+        self.btn_arm.pack(side='left',ipadx=14,ipady=6)
+        self.btn_stop=th.action(row,'急停   空格 / Esc',self.emergency_stop,th.RED)
+        self.btn_stop.pack(side='left',padx=(10,12),ipadx=14,ipady=6)
+        self.btn_reset=ttk.Button(row,text='复位故障锁',takefocus=False,command=self._reset_fault,state='disabled')
+        self.btn_reset.pack(side='left')
+        self.btn_record=ttk.Button(row,text='开始记录',style='Soft.TButton',takefocus=False,command=self.toggle_recording)
+        self.btn_record.pack(side='right')
+        self.lbl_record=ttk.Label(row,text='未记录',anchor='e',style='Hint.TLabel')
+        self.lbl_record.pack(side='right',padx=12)
+        self.line_label=ttk.Label(row,text='',anchor='center',width=1,font=th.font(13,True))
+        self.line_label.pack(side='left',fill='x',expand=True,padx=10)
+        th.rule(bottom)
+        marks=ttk.Frame(self.options,padding=(16,12))
+        self.options.add(marks,text='打点')
+        self.mark_tab=marks
+        self.var_case=tk.StringVar(value='静止')
+        self.var_phase=tk.StringVar(value='起点')
+        self.var_distance=tk.StringVar()
+        self.var_yaw=tk.StringVar()
+        self.var_note=tk.StringVar()
+        ttk.Label(marks,text='测量标记',font=th.font(16,True)).pack(anchor='w')
+        ttk.Label(marks,text='记录中可标记起点、终点或备注',style='Hint.TLabel').pack(anchor='w',pady=(4,14))
+        for name,var,values in (('方向',self.var_case,EXPERIMENTS),('阶段',self.var_phase,MARKER_PHASES),
+                                ('尺量 mm',self.var_distance,None),('转角 °',self.var_yaw,None),('备注',self.var_note,None)):
+            field=ttk.Frame(marks)
+            field.pack(fill='x',pady=6)
+            ttk.Label(field,text=name,width=9,style='Hint.TLabel').pack(side='left')
+            if values:
+                control=ttk.Combobox(field,textvariable=var,values=list(values),state='readonly',width=12,
+                                     font=th.font(),takefocus=False)
+            else:
+                control=ttk.Entry(field,textvariable=var,width=12,font=th.font())
+            control.pack(side='left',fill='x',expand=True)
+        self.btn_mark=ttk.Button(marks,text='保存标记',style='Main.TButton',takefocus=False,command=self.add_marker)
+        self.btn_mark.pack(fill='x',pady=(12,0))
+        ttk.Label(marks,text='输入数值前请先锁定底盘。',style='Hint.TLabel').pack(anchor='w',pady=10)
+        status=tk.Frame(bottom,bg=th.CARD,padx=12)
+        status.pack(fill='x',pady=(5,0))
+        ttk.Label(status,text='反馈',font=th.font(12,True)).pack(side='left',padx=(0,12))
+        self.ops_label=ttk.Label(status,text='待连接',anchor='w',width=1,font=th.font(12))
+        self.supply_label=ttk.Label(status,anchor='e',font=th.font(12))
+        self.supply_label.pack(side='right',padx=(8,0))
+        self.ops_label.pack(side='left',fill='x',expand=True)
+        log=tk.Frame(bottom,bg=th.CARD,padx=12,height=36)
+        log.pack_propagate(False)
+        log.pack(fill='x',pady=(2,8))
+        ttk.Label(log,text='日志',font=th.font(12,True)).pack(side='left',anchor='n',padx=(0,12))
+        self.txt=tk.Text(log,height=2,width=1,wrap='char',state='disabled',bg=th.CARD,fg=th.SUB,
+                         highlightthickness=0,bd=0,takefocus=False,font=th.font(12))
+        scroll=ttk.Scrollbar(log,command=self.txt.yview)
+        scroll.pack(side='right',fill='y')
+        self.txt.configure(yscrollcommand=scroll.set)
+        self.txt.pack(side='left',fill='both',expand=True)
 
     def _open_race_review(self):
         # Never transfer focus or launch another process during a live session.
@@ -608,6 +666,9 @@ class App:
             self.ctrl.acc = self.cfg.acc
 
     def save_config(self):
+        if getattr(self,'offline',False):
+            self.log('离线复盘不保存驾驶设置。')
+            return
         if not self._lateral_ready():
             return
         self._on_setting()
@@ -618,10 +679,14 @@ class App:
             self.log(f'保存失败：{e}')
 
     def toggle_connect(self):
+        if getattr(self,'offline',False):
+            self.log('本窗口仅离线复盘，串口已禁用。')
+            return
         if self.ctrl:
             self.disconnect()
             return
         self.track.exit_playback()
+        self._connection_problem = ''
         port = self.var_port.get().strip()
         try:
             self.bridge = x42s.SlcanBridge(port)
@@ -631,6 +696,7 @@ class App:
                 self.bridge.open_channel(require_drive=True)
             self.ctrl = x42s.MotorController(self.bridge, list(drive.WHEEL_ID.values()), acc=self.cfg.acc, log=self.log)
         except Exception as e:
+            self._connection_problem = str(e)
             self.log(f'连接失败：{e}')
             if self.bridge:
                 self.bridge.close()
@@ -651,7 +717,7 @@ class App:
         self.sent = {mid: 0 for mid in self.sent}
         self.btn_conn.configure(text='断开')
         self.btn_review.configure(state='disabled')
-        self.lbl_conn.configure(text=f'已连接 {port}', foreground='green')
+        console_theme.update_controls(self)
         if ops_guard.manual(self.bridge):
             self.profile_label.configure(text='EN1 + OPS 50 Hz' if getattr(self.bridge,'ops50',False) else 'EN1  ·  四轮与三轴')
             self.log(f'已连接 {port}，按 Enter 一起解锁四轮和三轴。当前{SPEED_LABELS[self.speed_profile]} {self._gear_rpm(self.gear)} RPM。' + ('OPS 精细挡、联动挡与原挡 20～80 RPM 支持八向纠偏，松键制动。' if getattr(self.bridge,'ops50',False) else '无 OPS 定位。'))
@@ -692,11 +758,14 @@ class App:
         self._reset_speed_profile()
         self.btn_conn.configure(text='连接')
         self.btn_review.configure(state='normal')
-        self.lbl_conn.configure(text='未连接', foreground='gray')
+        console_theme.update_controls(self)
         if was_connected:
-            self.log('已停止全部电机并断开')
+            self.log('遥控已断开，请以现场停稳情况为准。')
 
     def on_close(self):
+        if self.offline:
+            self.root.destroy()
+            return
         self.disconnect()
         self._on_setting()
         try:
@@ -786,9 +855,7 @@ class App:
         self._record_event('operator_action', {'action': 'arm' if on else 'lock'})
         if on:
             self._watch_translation()
-            self.btn_arm.configure(text='锁定（Enter）', bg='#ef6c00')
-        else:
-            self.btn_arm.configure(text='解锁驾驶（Enter）', bg='#2e7d32')
+        console_theme.update_controls(self)
 
     def _reset_planner(self, now=None):
         """Drop all shaping state so a lock/unlock gap never resumes old motion."""
@@ -869,7 +936,7 @@ class App:
         if self._race_display != race:
             self._race_display = race
             self.shortcuts.configure(text=('按住 WASD   仅底盘   Enter 解锁   空格/Esc 急停' if race
-                                           else 'WASD / QE   JKL   1/2/3   Enter 解锁   空格/Esc 急停'))
+                                           else console_theme.SHORTCUTS))
             for control in [self.btn_axes,*self._single_buttons]:
                 control.state(['disabled' if race else '!disabled'])
         for kind,button in self.profile_buttons.items():
@@ -972,6 +1039,8 @@ class App:
             self.log('已请求复位。等待主控确认，复位后仍需按 Enter 解锁。')
 
     def toggle_arm(self):
+        if getattr(self,'offline',False):
+            return
         if self.unlock.pending:
             self.unlock.cancel('已取消整车准备')
             return
@@ -1144,12 +1213,34 @@ class App:
             return
         self.log(f'测试{drive.WHEEL_NAME[wheel]}（ID{mid}）{TEST_SECONDS:g} 秒：轮子顶部应当往车头方向转，往车尾转就勾上它的“反向”再测一次。')
 
+    def _diagnostic_stop(self):
+        # Diagnostic latches also matter when locked or still preparing.
+        # Stop in the GUI owner, never in the serial reader or inside its lock.
+        health=getattr(self.bridge,'can2_health',None)
+        reason=getattr(self.ctrl,'worker_fault',None) or (health.issue() if health is not None else None)
+        if not reason:
+            return False
+        self._connection_problem=reason
+        if self.armed or self.unlock.pending or self.test_wheel or self.mechanisms.busy():
+            self.emergency_stop(reason)
+        if self.bridge:
+            self.disconnect()
+        self.log('通信异常，已断开。'+reason)
+        return True
+
     def tick(self):
+        if getattr(self,'offline',False):
+            self.review.update()
+            self._flush_log()
+            self.root.after(40,self.tick)
+            return
         started = time.monotonic()
         try:
             if self.bridge and (not self.bridge.alive):
                 self.log('串口断开了（调试器拔出？）。单片机的掉线保护会让电机停下。')
                 self.disconnect()
+            if self._diagnostic_stop():
+                return
             # A release can go to a different window after Alt+Tab.
             if self._return_down and self.keys.win and not self.keys.user32.GetAsyncKeyState(13) & 32768:
                 self._return_down = False
@@ -1165,7 +1256,8 @@ class App:
                 if self.heading.waiting or self._bias_hold:
                     running = set()  # retain the full braking tail of the last line
                 self.lines.update(self.bridge, self.ctrl.motors, running, self.armed,
-                                  self._record_event, self._line_mode(), self.heading.cross_applied)
+                                  self._record_event, self._line_mode(), self.heading.cross_applied,
+                                  anchor=self.heading.anchor if self.heading.tracking else None)
                 if self.race.keys and self.lines.current:
                     self.race.monitor_id = self.lines.current['run']
             # Poll keys and update targets independently of the heavier Tk plots.
@@ -1619,7 +1711,9 @@ class App:
 
     def _banner(self):
         if not self.ctrl:
-            return ('未连接：选好串口点“连接”', '#9e9e9e')
+            if getattr(self,'_connection_problem',''):
+                return ('连接受阻 · 请查看下方日志', '#a33023')
+            return ('未连接 · 离线试键', '#52667e')
         if self.test_wheel:
             return (f'单轮测试：{drive.WHEEL_NAME[self.test_wheel[0]]}', '#ffb300')
         if not self.armed:
@@ -1653,7 +1747,7 @@ class App:
     def _preview_keys(self):
         # The disconnected preview never mutates held keys or command state.
         # Use physical key names, including arrow aliases, to reveal rollover.
-        if (self.bridge is not None or self.ctrl is not None or not self.keys.win
+        if (getattr(self,'offline',False) or self.bridge is not None or self.ctrl is not None or not self.keys.win
                 or not self.keys.focused() or typing_focus(self.root)):
             return ()
         arrows = {"up": "↑", "down": "↓", "left": "←", "right": "→"}
@@ -1662,161 +1756,19 @@ class App:
         return tuple(label for label, vk in keys if self.mechanisms.key_down(vk))
 
     def _redraw(self):
-        c = self._display.begin()
-        preview = self.bridge is None and self.ctrl is None
-        detected = self._preview_keys() if preview else ()
-        cx, cy, bw, bh = (230, 190, 140, 200)
-        resettable = self.ctrl and not self.armed and not self.test_wheel and self.mechanisms.fault_locked()
-        self.btn_reset.configure(state='normal' if resettable and self.speed_profile!='race' else 'disabled')
-        if not self.mechanisms.busy():
-            self._last_block = None
-        text, color = self._banner()
-        c.create_text(cx, 20, text=text, fill=color, font=(FONT, 13, 'bold'))
-        if resettable:
-            c.create_text(cx, 48, text=self.mechanisms.fault_text or '正在读取首发故障',
-                          fill='#ffccbc', font=(FONT, 10), width=440)
-        elif ops_guard.manual(self.bridge):
-            notice = self.unlock.supply_notice if not self.armed else ""
-            detail = self.unlock.message if self.unlock.pending else notice or self.mechanisms.main_status()
-            if self.speed_profile=='race' and not self.unlock.pending and not notice:
-                detail = self.race.note or self.race_notice or '单段目标 800 mm  ·  换向请松键停稳  ·  机构控制关闭'
-            c.create_text(cx, 48, text=detail, fill='#ffccbc' if notice else '#c5e7fa', font=(FONT, 10), width=440)
-        c.create_text(cx, cy - bh / 2 - 14, text='▲ 车头', fill='#bdbdbd', font=(FONT, 10))
-        c.create_rectangle(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2, outline='#90a4ae', width=2, fill='#263238')
-        for w, (sx, sy) in {'LF': (-1, -1), 'RF': (1, -1), 'LR': (-1, 1), 'RR': (1, 1)}.items():
-            self._draw_wheel(w, cx + sx * (bw / 2 + 20), cy + sy * (bh / 2 - 42), sx)
-        if getattr(self.bridge,'ops50',False):
-            age = self.lines.zero_age
-            warn = age is not None and age>=42
-            words = ('已制动 · 松方向键' if self._bias_hold else '松键等零偏更新' if warn else
-                     '赛速 · 底盘纠偏' if self.speed_profile=='race' else
-                     '换向 · 等待停稳' if self.heading.waiting else
-                     '遥控 · 八向纠偏' if self.heading.manual_active else
-                     '遥控 · 纠偏待命' if not self.active and self._manual_range(self.gear)
-                     and heading_assist.calibrated(self.cfg) and not self.cfg.strafe_a_pct
-                     and not self.cfg.strafe_d_pct else
-                     '精细 · 八向纠偏' if self.speed_profile=='fine' and not self.cfg.strafe_swap
-                     and not self.cfg.strafe_a_pct and not self.cfg.strafe_d_pct
-                     and heading_assist.calibrated(self.cfg) and 8<=self._gear_rpm(self.gear)<=12
-                     else 'OPS · 轨迹监测')
-            c.create_text(cx,114,text=words,font=(FONT,10,'bold'),
-                          fill='#ff996d' if warn else '#7adacf')
-            if age is not None:
-                detail = f'零偏更新后 {int(age)} s' if age else '零偏已更新'
-                c.create_text(cx,135,text=detail,fill='#ffa279' if warn else '#abc4ca',font=(FONT,9))
-            if self.heading.engaged and not warn:
-                c.create_text(cx,228,text=f'纠偏 {self.heading.cross_applied:+d}  保向 {self.heading.applied:+d}',
-                              fill='#8cd8ff',font=(FONT,9))
-        vx, vy, wz = drive.axes_from_actions(self.active) if self.armed else (0, 0, 0)
-        if vx or vy:
-            c.create_line(cx, cy, cx - vy * 45, cy - vx * 45, fill='#ffd54f', width=6, arrow='last', arrowshape=(14, 18, 7))
-        if wz:
-            c.create_arc(cx - 34, cy - 34, cx + 34, cy + 34, start=40, extent=280, style='arc', outline='#ffd54f', width=4)
-            c.create_text(cx, cy, text='逆时针' if wz > 0 else '顺时针', fill='#ffd54f', font=(FONT, 10, 'bold'))
-        caps = [('Q', 'ccw', 0, 0), ('W', 'forward', 1, 0), ('E', 'cw', 2, 0), ('A', 'left', 0, 1), ('S', 'back', 1, 1), ('D', 'right', 2, 1)]
-        for label, act, col, row in caps:
-            x0, y0 = (24 + col * 40, 330 + row * 40)
-            if self.speed_profile=='race' and act in ('cw','ccw'):
-                continue
-            on = act in self.active
-            c.create_rectangle(x0, y0, x0 + 34, y0 + 34, fill='#ffd54f' if on else '#37474f', outline='#90a4ae')
-            c.create_text(x0 + 17, y0 + 17, text=label, fill='#212121' if on else '#cfd8dc', font=('Consolas', 13, 'bold'))
-        self._refresh_profiles()
-        gear_name = f"{self.gear + 1} 档"
-        if preview or ops_guard.manual(self.bridge):
-            if preview or self.speed_profile!='race':
-                self._draw_axis_keys(c, detected)
-            else:
-                c.create_text(219,368,text="仅底盘",font=(FONT,11,'bold'),fill="#ffcf73")
-            if preview:
-                from mechanism_panel import LINK_AXIS_EFFORTS
-                yaw, lift, extend = LINK_AXIS_EFFORTS
-                line = " + ".join(detected) or "J 回转    K 升降    L 伸缩    ·    Enter 一起解锁"
-                c.create_text(cx, 48, text=line, fill='#c5e7fa', font=(FONT, 10))
-                if self.keys.win:
-                    c.create_text(cx, cy - 43, text=f"识别到 {len(detected)} 键" if detected else "离线试键",
-                                  fill="#8cd8ff", font=(FONT, 11, "bold"))
-                    c.create_text(cx, cy - 18, text="不发指令" if detected else "试按 W Shift J K L",
-                                  fill="#c5e7fa", font=(FONT, 9))
-                c.create_text(cx, cy + 39, text='EN1 连接预设', font=(FONT, 10, 'bold'), fill='#7adacf')
-            else:
-                yaw, lift, extend = self.mechanisms.parallel.axis_efforts
-            if not preview and self.speed_profile=='race':
-                speed = f"{self.heading.velocity:.0f} mm/s" if self.race.keys else "—"
-                c.create_text(cx,cy+62,text='地速 '+speed,font=(FONT,10,'bold'),fill="#83ebd8")
-                c.create_text(cx,cy+84,text='目标 800 mm',font=(FONT,10),fill="#c5e7fa")
-            else:
-                c.create_text(cx, cy + 62, text=f"J  {yaw / 10000:g} rad/s", font=(FONT, 10), fill="#e0e0e0")
-                c.create_text(cx, cy + 84, text=f"K/L  {lift / 100:g} RPM", font=(FONT, 10), fill="#c5e7fa")
-            if preview:
-                gear_name = "联动"
-            elif self.speed_profile == "race":
-                gear_name = "赛速"
-            elif self.speed_profile == "fine":
-                gear_name = "精细"
-            elif self.speed_profile == "linked":
-                gear_name = f"联动 {self.gear + 1}"
-            else:
-                gear_name = f"原挡 {self.gear + 1}"
-        rpm = min(self.cfg.gears[2], LINK_SPEEDS[2]) if preview else self._gear_rpm(self.gear, turn=bool(wz))
-        lateral = min(self.cfg.strafe_rpm, rpm if preview else self._gear_rpm(self.gear))
-        c.create_text(440, 352, anchor='e', text=f'{gear_name}  {rpm} RPM', fill='#e0e0e0', font=(FONT, 14, 'bold'))
-        if self.speed_profile=='race' or self._manual_range(self.gear) and rpm>72:
-            caption = '横移 / 斜向 ≤ 72 RPM' if lateral>=72 else f'横移 ≤ {lateral} · 斜向 ≤ 72'
-        else:
-            caption = f'横移 ≤ {lateral} RPM'
-        c.create_text(440, 384, anchor='e', text=caption, fill='#9e9e9e', font=(FONT, 10))
+        console_theme.redraw(self)
 
-        c.finish()
-
-    def _draw_axis_keys(self, canvas, detected=()):
-        # Blue is raw input while disconnected. Signed labels are requests,
-        # never inferred velocity.
-        panel = self.mechanisms
-        for i, key in enumerate("JKL"):
-            x = 160 + i * 40
-            value = panel.parallel.values[i] if self.armed else 0
-            fill = "#4fd1c5" if value > 0 else "#ffbe67" if value < 0 else "#37474f"
-            if key in detected:
-                fill = "#8cd8ff"
-            canvas.create_rectangle(x, 330, x + 34, 364, fill=fill, outline="#90a4ae", tags="axis_key")
-            sign = "+" if value > 0 else "−" if value < 0 else ""
-            canvas.create_text(x + 17, 347, text=key + sign, fill="#12232c" if value or key in detected else "#cfd8dc",
-                               font=("Consolas", 12, "bold"), tags="axis_key_label")
-        canvas.create_text(217, 387, text="Shift + 新按键反向",
-                           fill="#b0bec5", font=(FONT, 9))
-
-    def _draw_wheel(self, wheel, x, y, side):
-        c = self._display
-        v = self.speeds[wheel]
-        fill = '#43a047' if v > 0 else '#e53935' if v < 0 else '#455a64'
-        c.create_rectangle(x - 16, y - 36, x + 16, y + 36, fill=fill, outline='#cfd8dc', width=2)
-        if v:
-            d = 1 if v > 0 else -1
-            c.create_line(x, y + 22 * d, x, y - 22 * d, fill='white', width=3, arrow='last')
-        mid = drive.WHEEL_ID[wheel]
-        lines = [f'{drive.WHEEL_NAME[wheel]} ID{mid}', f'目标 {v:+d}']
-        color = '#e0e0e0'
-        if self.ctrl:
-            m = self.ctrl.motors[mid]
-            if not m.online:
-                lines.append('离线')
-                color = '#ef5350'
-            elif m.rpm is not None:
-                actual = -m.rpm if self.cfg.reverse[wheel] else m.rpm
-                lines.append(f'实测 {actual:+d}')
-            if m.fault_text:
-                lines.append(m.fault_text)
-                color = '#ef5350'
-        c.create_text(x + side * 68, y, text='\n'.join(lines), fill=color, font=(FONT, 10), justify='center')
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='键盘开车：用键盘控制四轮麦克纳姆小车')
     parser.add_argument('--ops50',action='store_true',help='要求 EN1 和 50 Hz OPS 双重保护')
+    parser.add_argument('--offline',action='store_true',help='只读历史复盘，不枚举或打开串口')
     args = parser.parse_args(argv)
     root = tk.Tk()
-    app = App(root)
-    app.require_fused = args.ops50
+    app = App(root, offline=args.offline, fused=args.ops50)
+    if args.offline:
+        root.mainloop()
+        return
     if args.ops50:
         root.title('智能搬运  |  整车遥控与 OPS 实时轨迹  ·  EN1 + OPS 50 Hz')
         app.log('默认精细挡。连接自动记录，可点结束记录。蓝色虚线为目标，青色为实际轨迹，偏线正值表示向行进方向左侧偏。')

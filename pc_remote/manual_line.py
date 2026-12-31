@@ -110,11 +110,11 @@ class ManualLine(RaceLine):
             return self._fault('遥控周期异常')
         self.last_call=now
         unit=course(active)
+        reading=ha.pose_sample(bridge,now)
+        if not reading:
+            return self._fault('航向不可用')
         if not self.tracking:
-            reading=ha.feedback(bridge,now)
-            if not reading:
-                return self._fault('航向不可用')
-            segment,row=reading
+            segment,row,_=reading
             if self.wait_segment is not None and segment!=self.wait_segment:
                 return self._fault('数据中断')
             self.wait_segment=segment
@@ -137,7 +137,7 @@ class ManualLine(RaceLine):
             self.limit=0.
             elapsed=0.
         prior_s,prior_n=self.along,self.cross_mm
-        dt=self._read(now,unit,bridge,max_mm_ms=.43)
+        dt=self._read(now,unit,bridge,max_mm_ms=.43,reading=reading)
         if self.line_fault:
             return ZERO.copy()
         if dt:

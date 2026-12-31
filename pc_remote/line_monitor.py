@@ -61,7 +61,7 @@ class Monitor:
         self._finish(record, '断开')
         self.keys = frozenset()
 
-    def update(self, bridge, motors, actions, armed, record, mode, trim=0):
+    def update(self, bridge, motors, actions, armed, record, mode, trim=0, *, anchor=None):
         reading = ha.feedback(bridge, time.monotonic())
         keys = frozenset(actions) if armed else frozenset()
         unit = course(keys)
@@ -83,14 +83,23 @@ class Monitor:
         if self.current and (self.segment != segment or not armed or (keys and keys != self.keys)):
             self._finish(record, '数据中断' if self.segment != segment else '已锁定' if not armed else '换向')
         if unit and keys != self.keys:
+            # A new pose may arrive between the control tick and this read.
+            # Keep the exact control origin and score the latest observation.
+            start = a
+            if anchor is not None:
+                source, start = anchor
+                if source != segment or ((a[1]-start[1]) & 0xffffffff) >= 0x80000000:
+                    self.keys = keys
+                    self.signature = None
+                    return
             self.index += 1
             self.segment = segment
             self.release = None
             self.last = None
-            self.current = dict(run=self.index, keys=name(keys), origin=a[3:5],
-                                vector=world_vector(unit, a[5]), raw=a[5], heading=a[6],
-                                seq0=a[2], tick0=a[1], peak=0., phase='行驶', peak_yaw=0.,
-                                launch_still=a[14] == 2 and all(m.rpm == 0 for m in motors.values()))
+            self.current = dict(run=self.index, keys=name(keys), origin=start[3:5],
+                                vector=world_vector(unit, start[5]), raw=start[5], heading=start[6],
+                                seq0=start[2], tick0=start[1], peak=0., phase='行驶', peak_yaw=0.,
+                                launch_still=start[14] == 2 and all(m.rpm == 0 for m in motors.values()))
         elif keys and not unit:
             self.last = None
         self.keys = keys

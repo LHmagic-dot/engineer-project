@@ -15,9 +15,10 @@ INPUT_EXPIRED = "控制按键采样超时，松键后重新解锁"
 def wheel_issue(motors, *, at_rest=False):
     if set(motors) != {1,2,3,4}:
         return '轮组不完整'
+    samples=[(m,m.speed_at) for m in motors.values()]
     now = time.monotonic()
-    for motor in motors.values():
-        if motor.speed_at is None or now - motor.speed_at >= .240:
+    for motor,stamp in samples:
+        if stamp is None or not 0 <= now - stamp < .240:
             return '四轮转速反馈延迟'
         if at_rest and (motor.rpm != 0 or motor.target_rpm):
             return '等待四轮实际停稳'
@@ -49,6 +50,11 @@ def manual(bridge):
 
 
 def _manual_check(bridge, **kw):
+    health=getattr(bridge,'can2_health',None)
+    if health is not None:
+        issue=health.issue()
+        if issue:
+            return issue,None
     if (not bridge.alive or getattr(bridge,'ops_v2',False)
             or getattr(bridge,'wheel_timeout',False) or getattr(bridge,'ops_trip',False)):
         return '四轮保护已触发，请停稳后断开重连', None
@@ -146,6 +152,10 @@ class DriveBinding:
         with self._lock:
             now = time.monotonic()
             if self._expire_input(now) or self._session is None:
+                return False
+            if moving and (type(at) not in (int,float) or not 0 <= now-at < INPUT_MAX_AGE):
+                self._fault = INPUT_EXPIRED
+                self._session = self._input_at = None
                 return False
             self._input_at = at if moving else None
             return not self._expire_input(now)

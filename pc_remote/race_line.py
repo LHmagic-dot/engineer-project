@@ -215,23 +215,28 @@ class RaceLine(LineAssist):
         implied = min(row[2] for row in window) * k * span * .001
         return implied>=9. and self.along-along < max(.85,implied*.08)
 
+    AXIAL_FEED = .80
+
+    def _response(self, lateral, diag):
+        """Error, normal speed, diagonal gate and quiet band in mm and mm/s."""
+        return dead(self.cross_mm,.65), self.side_rate if lateral else self.cross_rate, 1.2, .7
+
     def _advance_race(self, dt, rate):
         f,l=self.unit
         lateral=not f
         diag=bool(f and l)
         # Cross-track is measured in mm. Account for the limited time available
         # to recover before turn-in. The rate term uses only fresh pose deltas.
-        err=dead(self.cross_mm,.65)
+        err,normal_rate,diag_gate,quiet_gate=self._response(lateral,diag)
         response=2./MM_PER_RPM_S if not diag else math.sqrt(2.)/MM_PER_RPM_S
         # Strafe traction can change within one 200 ms wheel sweep. The
         # short OPS derivative handles the onset. Update feedforward only
         # from paired encoder sweeps, never extrapolate a missing sweep.
         kd,kp,ki = (.60,3.6,1.25) if lateral else (.24,2.75,.95)
-        normal_rate=self.side_rate if lateral else self.cross_rate
         correction=(kp*err+kd*clamp(normal_rate,125))*response
         feed=self._pair_feed(rate,err,normal_rate) if lateral else 0.
         if self._axial() and abs(self.error)<1.:
-            feed=.80*self.axial_bias*rate
+            feed=self.AXIAL_FEED*self.axial_bias*rate
             if feed*err<0 and abs(err)>1.:
                 feed=0.
         cap=max(0,min(rate-2,int(rate*(.66 if lateral else .24))))
@@ -243,9 +248,9 @@ class RaceLine(LineAssist):
         if err*self.integral<0:
             self.integral*=max(0.,1-dt/400.)
         self.integral=clamp(self.integral,cap*.46)
-        if diag and (self.along<12 or abs(self.cross_mm)<1.2):
+        if diag and (self.along<12 or abs(self.cross_mm)<diag_gate):
             raw=0.
-        if abs(self.cross_mm)<.7 and abs(normal_rate)<2.5:
+        if abs(self.cross_mm)<quiet_gate and abs(normal_rate)<2.5:
             raw=feed+self.integral if not diag else 0.
         # A wheel pair may recover faster than the overlapping position
         # windows. Once OPS has crossed the line and is rapidly departing
@@ -415,17 +420,14 @@ class RaceLine(LineAssist):
             return self._fault('编码器不同步')
         if not sync.tracking and (sync.samples or sync.fault):
             return self._fault('编码器不同步')
-        # Include MCU snapshot age and host request-to-loop delay.
-        stamp,fix=bridge.ops_link.read()[1] or (None,None)
-        if stamp is None:
-            return self._fault('定位过期')
-        age=now-self.last_new+.025
-        if fix[1:3]==self.previous[1:3]:
-            age=max(0.,now-stamp)+((fix[0]-fix[1])&0xffffffff)*.001
-        peak=self._motion(now,elapsed,age,dt,prior_s)
+        # Never pair the last position with the timestamp of a newer RX frame.
+        peak=self._motion(now,elapsed,self.pose_age,dt,prior_s)
         if self.finished:
             return ZERO.copy()
         return self._apply_translation(now,active,cfg,requested,planned,motors,sync,stopped,dt,peak)
+
+    def _allow_hold(self, dt):
+        return True
 
     def _apply_translation(self,now,active,cfg,requested,planned,motors,sync,stopped,dt,peak):
         self.traction.update(tick=self.previous[1],dt=dt,s=self.along,e=self.cross_mm,
@@ -453,7 +455,7 @@ class RaceLine(LineAssist):
         # Check every input/feedback tick, coalesce nonzero target changes.
         # At 115200 the slow UT read must not pile up behind four ACKs at
         # every Tk tick. Never coalesce release, brake-to-zero or faults.
-        if (now-self.last_issue<.036 and self.held_out and any(self.held_out.values())
+        if (now-self.last_issue<.036 and self._allow_hold(dt) and self.held_out and any(self.held_out.values())
                 and (not launching or max(map(abs,shaped.values()))<
                      max(map(abs,self.held_base.values()))+2)
                 and ((self.traction.cap is None and not (self.braking and self._axial()))

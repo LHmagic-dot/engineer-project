@@ -53,5 +53,8 @@ class CanvasFrame:
     def create_rectangle(self, *coords, **style):
         return self._draw("rectangle", coords, style)
 
+    def create_image(self, *coords, **style):
+        return self._draw("image", coords, style)
+
     def create_arc(self, *coords, **style):
         return self._draw("arc", coords, style)

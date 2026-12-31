@@ -160,8 +160,11 @@ class RaceSession:
             raise ValueError('轮转与地面推进不符')
         if heading.finished:
             return self._release(now,keys,'到距制动，松键后才可再次起步')
-        if any(abs(v)>peak or (v and goal[w]*v<=0 and not
-               (len(keys)==2 and not goal[w] and abs(v)<=19 and heading.along>=12))
-               for w,v in output.items()):
+        # Check the current braking and traction bound even for a held command.
+        peak = min(peak, heading.traction.bound(round(heading.limit)))
+        if (output.keys() != goal.keys()
+                or any(type(v) is not int or abs(v)>peak or (v and goal[w]*v<=0 and not
+                       (len(keys)==2 and not goal[w] and abs(v)<=19 and heading.along>=12))
+                       for w,v in output.items())):
             raise ValueError('轮组方向或限幅异常')
         return goal,output
