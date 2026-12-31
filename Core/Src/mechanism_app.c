@@ -1,6 +1,9 @@
 #include "mechanism_app.h"
 #if defined(RC_EN1_OPS) && RC_EN1_OPS
 #include "ops.h"
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+#include "lift_trace.h"
+#endif
 #endif
 #include "mechanism_remote.h"
 #include "mechanism_parallel.h"
@@ -207,6 +210,10 @@ static void report_observation(uint32_t query){
    wheel_stop_pending||d.port_fault||d.can2_fault||d.step_stopping||d.yaw_fault||
    d.fault_reason||d.can_fault_code||d.yaw_command_mrad_s||d.yaw_holding||
    d.yaw_trial_window_active||d.command_rpm10[0]||d.command_rpm10[1]||MP_Busy();
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+ MP_LiftTracePoll(t);
+ unsafe|=MP_LiftTraceUnsafe();
+#endif
  char out[224];
  int n=snprintf(out,sizeof out,"UO,%04X,%lu,%u,%u,%u,%lu,%d,%lu,%u,%lu,%lu,%d,%lu,%u,%lu,%lu,%u,%u,%ld,%ld,%lu",
    (unsigned)query,(unsigned long)t,unsafe,(unsigned)d.speed_valid,(unsigned)d.pos_valid,
@@ -222,9 +229,38 @@ static void report_observation(uint32_t query){
  if(snprintf(out+n,7,",%04X\r",crc)==6)Uart1_Puts(out);
 }
 #endif
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+static bool lift_request(const char *s,unsigned n){
+ uint32_t now=HAL_GetTick();
+ bool ok=false;
+ if(n==3&&!memcmp(s,"UL?",3))ok=true;
+ else if(n==4&&!memcmp(s,"ULOG",4))
+  ok=!state.armed&&!parallel.armed&&!state.fault&&!parallel.fault&&!state.stop_pending_mask&&
+     !parallel.pending_stop&&!wheel_stop_pending&&MP_LiftTraceStart(now);
+ else if(n==5&&!memcmp(s,"ULEND",5)){
+  if(!state.armed&&!parallel.armed&&MP_ChassisStill(now)&&!CanBridge_RecentWheelMask(now)){
+   MP_LiftTraceEnd(now);ok=true;
+  }
+ }else{Uart1_Puts("UL,ERR\r");return true;}
+ const LT_Info *v=MP_LiftTraceInfo();
+ char out[220];
+ int len=snprintf(out,sizeof out,"UL,ok=%u,id=%lu,run=%lu,why=%lu,total=%lu,event=%lu,tx=%lu,rx=%lu,esr=%08lX,at=%lu",
+  (unsigned)ok,(unsigned long)v->id,(unsigned long)v->active,(unsigned long)v->reason,
+  (unsigned long)v->total,(unsigned long)v->trigger,(unsigned long)v->requested,(unsigned long)v->received,
+  (unsigned long)v->esr,(unsigned long)now);
+ if(len>0&&(unsigned)len<=sizeof out-7u){
+  unsigned crc=Ops_Crc16((const uint8_t*)out,(unsigned)len);
+  if(snprintf(out+len,7,",%04X\r",crc)==6)Uart1_Puts(out);
+ }
+ return true;
+}
+#endif
 bool Mechanism_Command(const char *s,unsigned n){
  if(!n||s[0]!='U')return false;
 #if defined(RC_EN1_OPS) && RC_EN1_OPS
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+ if(n>=2&&s[1]=='L')return lift_request(s,n);
+#endif
  /* UO2 remains the existing mode command. This longer prefix is disjoint. */
  if(n>=3&&s[1]=='O'&&s[2]=='?'){
   uint32_t query;
@@ -420,6 +456,11 @@ bool Mechanism_AllowRaw(const CanFrame_t *f){
  bool enable=(f->dlc==5&&c==0xf3&&f->data[1]==0xab&&f->data[2]<=1&&f->data[3]==0&&f->data[4]==0x6b);
  if(read||heartbeat||stop||(speed&&f->data[2]==0&&f->data[3]==0))return true;
  if(!speed&&!enable)return false;
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+ /* The chassis bridge is independent of CAN2. Refuse a new run even when
+  * the observation failed before the first trace could be armed. */
+ if((speed||(enable&&f->data[2]))&&MP_LiftTraceUnsafe())return false;
+#endif
  if(state.armed||state.fault||state.stop_pending_mask||wheel_stop_pending||MP_Fault()||
     parallel.fault||parallel.pending_stop)return false;
  if((parallel.armed||MP_Busy())&&(!linked||!speed||!MP_ChassisLinked(HAL_GetTick())))return false;

@@ -182,6 +182,13 @@ static void can_fault(unsigned code){
  if(!can2_fault){can_fault_code=(uint8_t)code;can_fault_tick=HAL_GetTick();can_fault_esr=mechanism_can2.Instance->ESR;can_fault_tsr=mechanism_can2.Instance->TSR;}
  can2_fault=true;
 }
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+#include "lift_trace.h"
+static void lt_tx(unsigned axis,uint8_t command);
+static bool lt_free(uint32_t now);
+static void lt_mark(uint32_t now);
+static bool lt_is_chassis(void);
+#endif
 static void collect_tx_completions(void){
  uint32_t snapshot=mechanism_can2.Instance->TSR,clear=0;
  for(unsigned i=0;i<3;i++){
@@ -191,6 +198,9 @@ static void collect_tx_completions(void){
   if(pending[i]){
    pending[i]=false;if(!(snapshot&ok))can_fault(5);
    else for(unsigned a=0;a<2;a++)if(pending_owner[i]==step_id[a]){
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+    lt_tx(a,pending_command[i]);
+#endif
     if(pending_command[i]==0x3c){status_sent[a]=true;step_diag[a].tx_ok++;}
     if(pending_command[i]==0x35)speed_sent[a]=true;
     if(pending_command[i]==0x36)pos_sent[a]=true;
@@ -233,6 +243,9 @@ static bool can2_send(const CanFrame_t *f,uint8_t owner,bool stop){
  CAN_TxHeaderTypeDef h={0};h.StdId=f->id;h.ExtId=f->id;h.IDE=f->ext?CAN_ID_EXT:CAN_ID_STD;h.RTR=CAN_RTR_DATA;h.DLC=f->dlc;
  uint32_t box;
  if(HAL_CAN_AddTxMessage(&mechanism_can2,&h,f->data,&box)!=HAL_OK)return false;
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+ lt_mark(HAL_GetTick());
+#endif
  if(stop){last_priority_tx=HAL_GetTick();have_priority_tx=true;}
  for(unsigned i=0;i<3;i++)if(box==(1u<<i)){pending[i]=true;pending_owner[i]=owner;pending_command[i]=f->data[0];pending_at[i]=HAL_GetTick();}
  return true;
@@ -296,7 +309,14 @@ static bool init_can2(void){
  GPIO_InitTypeDef g={0};g.Pin=GPIO_PIN_12|GPIO_PIN_13;g.Mode=GPIO_MODE_AF_PP;g.Speed=GPIO_SPEED_FREQ_VERY_HIGH;g.Alternate=GPIO_AF9_CAN2;HAL_GPIO_Init(GPIOB,&g);
  memset(&mechanism_can2,0,sizeof mechanism_can2);
  mechanism_can2.Instance=CAN2;mechanism_can2.Init.Prescaler=RC_CAN2_COMMON_BITRATE==500000u?6u:3u;mechanism_can2.Init.Mode=CAN_MODE_NORMAL;
- mechanism_can2.Init.SyncJumpWidth=CAN_SJW_1TQ;mechanism_can2.Init.TimeSeg1=CAN_BS1_11TQ;mechanism_can2.Init.TimeSeg2=CAN_BS2_2TQ;
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+ /* Keep PCLK1/3/14 and TS1/TS2. Allow up to two time quanta of
+  * resynchronization on the 1 Mbps CAN2 evaluation build only. */
+ mechanism_can2.Init.SyncJumpWidth=RC_CAN2_COMMON_BITRATE==1000000u?CAN_SJW_2TQ:CAN_SJW_1TQ;
+#else
+ mechanism_can2.Init.SyncJumpWidth=CAN_SJW_1TQ;
+#endif
+ mechanism_can2.Init.TimeSeg1=CAN_BS1_11TQ;mechanism_can2.Init.TimeSeg2=CAN_BS2_2TQ;
  mechanism_can2.Init.ReceiveFifoLocked=ENABLE;mechanism_can2.Init.TransmitFifoPriority=ENABLE;
  mechanism_can2.Init.AutoRetransmission=ENABLE; /* NART=0; CAN1 does the same. */
  if(HAL_CAN_Init(&mechanism_can2)!=HAL_OK)return false;
@@ -635,6 +655,9 @@ bool MP_GetPidWriteAck(void){return pid_write_ack;}
 static bool query_settings(unsigned axis,uint32_t now,uint8_t opcode){
  if(calibration_active||mode_waiting||axis<1||axis>2||pid_write_waiting||DM_Active(&yaw)||step_stopping||step_enabling||servo_stopping||step_moving||MP_Fault()||!MP_ChassisStill(now))return false;
  if(pid_waiting&&(uint32_t)(now-pid_requested)<500u)return false;
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+ if(MP_LiftTraceInfo()->active||(opcode==0x43&&lt_is_chassis()&&!lt_free(now)))return false;
+#endif
  CanFrame_t f={.id=(uint32_t)step_id[axis-1]<<8,.ext=1,.dlc=(opcode==0x42||opcode==0x43)?3:2,.data={opcode,0x6b,0x6b}};
  if(opcode==0x42)f.data[1]=0x6c;
  if(opcode==0x43)f.data[1]=0x7a;
@@ -713,6 +736,9 @@ static void step_speed_fault(unsigned i,int16_t rpm10){
  if(!port_fault){fault_reason=1;fault_axis=(uint8_t)(i+1);fault_speed=rpm10;fault_command=step_command_rpm10[i];}
  port_fault=true;(void)MP_Output(0,i+1,0);
 }
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+#include "lift_trace.inc"
+#endif
 static void step_receive(const CanFrame_t *f,uint32_t now){
  if(!f->ext||f->rtr||(f->id&255u)||!f->dlc||f->dlc>8||f->data[f->dlc-1]!=0x6b)return;
  for(unsigned i=0;i<2;i++)if(step_addressed(i)&&f->id==((uint32_t)step_id[i]<<8)){
@@ -744,6 +770,10 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
   /* 0x36 position: sign 0/1, 32-bit big-endian magnitude in 0.1 deg, 6B checksum, length 7.
    * Unsolicited, stale, wrong-sign, wrong-length and bad-checksum frames never update the cache. */
   if(f->dlc==7&&f->data[0]==0x36&&f->data[1]<=1&&pos_waiting[i]&&pos_sent[i]&&(uint32_t)(now-pos_request[i])<100u){
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+   lt_store(f,pos_request[i],now);
+   lt_schedule(i==0?0x27:0x37,now);
+#endif
    pos_waiting[i]=false;
    uint32_t mag=((uint32_t)f->data[2]<<24)|((uint32_t)f->data[3]<<16)|((uint32_t)f->data[4]<<8)|(uint32_t)f->data[5];
    uint8_t bit=(uint8_t)(1u<<i);
@@ -762,6 +792,9 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
   }
   int16_t rpm10;
   if(speed_waiting[i]&&speed_sent[i]&&(uint32_t)(now-speed_request[i])<100u&&AF_ZdtXReadSpeed(f->data,f->dlc,&rpm10)){
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+   lt_speed(f,speed_request[i],now,rpm10);
+#endif
    speed_waiting[i]=false;
    /* Live speed diagnostics update outside stopping; they are not stop proof. */
    if(rpm10){stationary_samples[i]=0;moving_samples++;}
@@ -992,6 +1025,10 @@ void MP_Service(uint32_t now){
   }
   if(can2_fault||delayed||h.RTR!=CAN_RTR_DATA||h.DLC>8)continue;
   f.id=h.IDE==CAN_ID_EXT?h.ExtId:h.StdId;f.ext=h.IDE==CAN_ID_EXT;f.dlc=(uint8_t)h.DLC;
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+  lt_mark(now);
+  if(f.ext)lt_receive(&f,now);
+#endif
   if(f.ext){pid_receive(&f,now);step_receive(&f,now);}
   else if(yaw_configured()&&f.id==RC_YAW_MASTER_ID&&f.dlc==8){
    if(yaw_probe_waiting&&(uint32_t)(now-yaw_probe_tx)<100u&&f.data[0]==RC_YAW_CAN_ID&&f.data[1]==0&&f.data[2]==0x33&&f.data[3]==0x0a&&f.data[4]>=1&&f.data[4]<=4&&f.data[5]==0&&f.data[6]==0&&f.data[7]==0){yaw_probe_seen=true;yaw_probe_at=now;yaw_probe_waiting=false;}
@@ -1040,6 +1077,9 @@ void MP_Service(uint32_t now){
  bool monitor=calibration_active||parallel_monitor||step_prepared||step_stopping||step_enabling||(int32_t)(pid_proof_until-now)>0;
  if(!can2_fault&&!mode_waiting&&!pid_waiting&&!pid_write_waiting&&
     (!have_priority_tx||(uint32_t)(now-last_priority_tx)>=2u)&&
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+    (!lt_is_chassis()||lt_free(now))&&
+#endif
     (uint32_t)(now-last_query)>=(monitor?10u:25u)){
   last_query=now;
   if(yaw_configured()&&!yaw_read_waiting&&!DM_Active(&yaw)&&yaw.state!=DM_FAULT&&(uint32_t)(now-yaw_probe_tx)>=200u&&HAL_CAN_GetTxMailboxesFreeLevel(&mechanism_can2)>1u){
@@ -1061,6 +1101,10 @@ void MP_Service(uint32_t now){
   }
  }
 
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+ lt_drain(now);
+ lt_service(now);
+#endif
 }
 static int32_t milli(float v){return (int32_t)(v*1000.0f);}
 void MP_GetYawPointStatus(MP_YawPointStatus *s,uint32_t now){
@@ -1138,6 +1182,12 @@ void MP_GetDiagnostics(MP_Diagnostics *d,uint32_t now){
  /* One extra read-only query per call, rotating 0x35/0x36 per axis at >=25 ms.
   * Boot emits none; every query still leaves one mailbox free for motion/stop. */
  if(can2_ready&&!can2_fault&&!calibration_active&&!parallel_monitor&&!step_prepared&&!step_stopping&&!step_enabling&&!mode_waiting&&!pid_waiting&&!pid_write_waiting&&(int32_t)(pid_proof_until-now)<=0&&(!have_diag_query||(uint32_t)(now-diag_query_at)>=25u)){
+#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
+  if(lt_is_chassis()){
+   lt_deferred=true;lt_deferred_at=diag_query_at=now;have_diag_query=true;
+   lt_drain(now);return;
+  }
+#endif
   unsigned slot=diag_query_slot++%5u;
   unsigned axis=slot==4?1u:slot>>1u;
   uint8_t command=slot==4?0x27:((slot&1u)?0x36:0x35);
