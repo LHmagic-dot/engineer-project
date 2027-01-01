@@ -97,7 +97,7 @@ class FakeVehicleSerial:
             self._rx_queue.append(f"UNR,ok=1,valid=0,reg=60,raw=00000000,at={self._tick}\r".encode("ascii"))
         elif cmd == "UNR?":
             self._rx_queue.append(
-                f"UNR,ok=1,valid=1,reg=60,raw={_float_hex(self.vbus_v)},at={self._tick}\r".encode("ascii")
+                f"UNR,ok=1,valid=1,reg=60,raw={_float_hex(self.vbus_v)},at={self._tick - 97}\r".encode("ascii")
             )
         elif cmd.startswith("UO?"):
             tok = cmd[3:]
@@ -178,6 +178,9 @@ class TestCheckAllMotorsReadonly(unittest.TestCase):
         for m in res["motors"].values():
             self.assertTrue(m["ok"], m)
         self.assertTrue(res["ops50"]["ok"])
+        i = fake.sent.index("UNR3C")
+        self.assertLess(fake.sent.index("O"), i)
+        self.assertEqual(fake.sent[i-4:i], [f"T00000{j}002356B" for j in range(1,5)])
         # Ensure zero motion/enable/reset commands were ever transmitted
         forbidden_prefixes = ("UA", "UB", "UH", "UJ", "UW", "UR", "ULOG")
         for cmd in fake.sent:
@@ -192,6 +195,7 @@ class TestCheckAllMotorsReadonly(unittest.TestCase):
         self.assertTrue(fake.closed_can1)
         self.assertFalse(res["motors"]["ID3"]["ok"])
         self.assertTrue(res["motors"]["ID1"]["ok"])
+        self.assertNotIn("UNR3C", fake.sent)
 
     def test_can2_esr_error_skips_can1_open_and_fails(self):
         fake = FakeVehicleSerial(can2_esr=0x09000020)
@@ -199,13 +203,69 @@ class TestCheckAllMotorsReadonly(unittest.TestCase):
         self.assertFalse(res["overall_ok"])
         self.assertNotIn("O", fake.sent)
         self.assertEqual(res["can2_esr"], "09000020")
+        self.assertEqual(fake.sent, ["V","L3","E","U?","UF?","UL?","C","E"])
+        self.assertTrue(res["mcu"]["can1_closed"])
+        self.assertIsNone(res["vbus_v"])
+        self.assertEqual(chk.format_report(res).count("SKIP"), 8)
 
-    def test_low_vbus_and_nonzero_lift_fail(self):
-        fake = FakeVehicleSerial(vbus_v=19.4, lift_rpm10=1)
+    def test_lost_open_ack_still_closes_and_verifies(self):
+        class LostOpenAck(FakeVehicleSerial):
+            def _respond(self, cmd):
+                super()._respond(cmd)
+                if cmd == "O":
+                    self._rx_queue.clear()
+        fake = LostOpenAck()
+        with self.assertRaises(TimeoutError):
+            chk.run_readonly_check(fake, sleep_fn=lambda _: None)
+        self.assertTrue(fake.closed_can1)
+        self.assertEqual(fake.sent[-3:], ["C","E","UL?"])
+
+    def test_close_ack_without_closed_flag_fails(self):
+        class StillOpen(FakeVehicleSerial):
+            def _respond(self, cmd):
+                super()._respond(cmd)
+                if cmd == "E" and self.sent[-2:] == ["C","E"]:
+                    self._rx_queue[-1] = self._rx_queue[-1].replace(b"FLAGS=00000001", b"FLAGS=00000003")
+        res = chk.run_readonly_check(StillOpen(), sleep_fn=lambda _: None)
+        self.assertFalse(res["overall_ok"])
+        self.assertFalse(res["mcu"]["can1_closed"])
+
+    def test_low_or_invalid_vbus_fails(self):
+        for voltage in (19.4, 19.9999, float("nan"), float("inf")):
+            with self.subTest(voltage=voltage):
+                fake = FakeVehicleSerial(vbus_v=voltage)
+                res = chk.run_readonly_check(fake, sleep_fn=lambda _: None)
+                self.assertFalse(res["overall_ok"])
+                self.assertFalse(res["motors"]["DM_J4310"]["ok"])
+                self.assertTrue(fake.closed_can1)
+
+    def test_vbus_needs_fresh_zero_wheels_and_time_matched_reply(self):
+        class InvalidProof(FakeVehicleSerial):
+            def _respond(self, cmd):
+                super()._respond(cmd)
+                if case == "moving" and cmd == "T000002002356B" and self.sent.count(cmd) == 2:
+                    self._rx_queue[-1] = b"T000002005350000016B\r"
+                elif case == "stale" and cmd == "UNR?":
+                    self._rx_queue[-1] = f"UNR,ok=1,valid=1,reg=60,raw=41C00000,at={self._tick}\r".encode()
+                elif case == "refused" and cmd == "UNR3C":
+                    self._rx_queue[-1] = b"UNR,ok=0,valid=0,reg=0,raw=00000000,at=0\r"
+        for case in ("moving", "stale", "refused"):
+            with self.subTest(case=case):
+                fake = InvalidProof()
+                res = chk.run_readonly_check(fake, sleep_fn=lambda _: None)
+                self.assertFalse(res["overall_ok"])
+                self.assertIsNone(res["vbus_v"])
+                self.assertTrue(fake.closed_can1)
+                if case == "moving":
+                    self.assertNotIn("UNR3C", fake.sent)
+
+    def test_nonzero_lift_stops_before_voltage_query(self):
+        fake = FakeVehicleSerial(lift_rpm10=1)
         res = chk.run_readonly_check(fake, sleep_fn=lambda _: None)
         self.assertFalse(res["overall_ok"])
-        self.assertFalse(res["motors"]["DM_J4310"]["ok"])
         self.assertFalse(res["motors"]["ID5"]["ok"])
+        self.assertNotIn("UNR3C", fake.sent)
+        self.assertNotIn("O", fake.sent)
         self.assertTrue(fake.closed_can1)
 
 

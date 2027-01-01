@@ -9,6 +9,7 @@ import argparse
 import binascii
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import re
 import struct
@@ -170,6 +171,33 @@ class SerialLineClient:
             raise TimeoutError(f"指令 {cmd} 无应答")
         if b"\x07" in raw:
             raise RuntimeError(f"指令 {cmd} 被主控拒绝（收到 BEL 0x07）")
+        if raw != b"\r":
+            raise ValueError(f"指令 {cmd} 应答异常：{raw!r}")
+
+
+def _read_vbus(cli, sleep_fn):
+    # MP_QueryYawReadback requires MP_ChassisStill: open bridge, four
+    # zero-speed reports younger than 300 ms. Refresh after the OPS survey.
+    start = time.monotonic()
+    for wid, _, _ in WHEELS:
+        line = cli.query(f"T00000{wid}002356B", (f"T00000{wid}00535",))
+        if _parse_wheel_speed_frame(line, wid) != 0:
+            raise ValueError(f"未确认 ID{wid} 零速：{line}")
+    if not 0 <= time.monotonic() - start < .150:
+        raise ValueError("四轮零速回读耗时过长")
+    req = _parse_kv_line(cli.query("UNR3C", ("UNR,",)), "UNR")
+    if (req.get("ok"), req.get("valid"), req.get("reg")) != ("1", "0", "60"):
+        raise ValueError(f"电压读取未受理：{req}")
+    sleep_fn(.04)
+    rep = _parse_kv_line(cli.query("UNR?", ("UNR,",)), "UNR")
+    if ((rep.get("ok"), rep.get("valid"), rep.get("reg")) != ("1", "1", "60")
+            or not re.fullmatch("[0-9A-F]{8}", rep.get("raw", ""))
+            or ((int(rep.get("at", "")) - int(req.get("at", ""))) & 0xffffffff) >= 100):
+        raise ValueError(f"电压回包无效或过期：{rep}")
+    value = _decode_ieee_float_u32(rep["raw"])
+    if not math.isfinite(value):
+        raise ValueError(f"电压数值无效：{rep}")
+    return value
 
 
 def run_readonly_check(ser, *, sleep_fn=time.sleep) -> dict:
@@ -189,11 +217,12 @@ def run_readonly_check(ser, *, sleep_fn=time.sleep) -> dict:
         "errors": [],
     }
 
-    bridge_opened = False
+    identified = False
     try:
         # --- 1. STM32 handshake & latched fault check ---
         ver = cli.query("V", ("V",))
         cap = cli.query("L3", ("L",))
+        identified = ver == "V1013" and cap in ("LENC1OPS50", "LENC1G")
         e_line = cli.query("E", ("E,",))
         e_kv = _parse_kv_line(e_line, "E")
         u_line = cli.query("U?", ("U,",))
@@ -224,14 +253,14 @@ def run_readonly_check(ser, *, sleep_fn=time.sleep) -> dict:
             report["errors"].append(
                 f"CAN1 初始状态异常：ESR={e_kv.get('ESR')} FAILSAFE={e_kv.get('FAILSAFE')}"
             )
-        if u_stat["fault"] or u_stat["armed"] or u_stat["busy"]:
+        if e_kv.get("FLAGS") != "00000001" or e_kv.get("WEXP", "00000000") != "00000000":
+            report["errors"].append(f"CAN1 未确认关桥或存在超时：{e_line}")
+        if not u_stat["ok"] or u_stat["fault"] or u_stat["armed"] or u_stat["busy"] or u_stat["va"]:
             report["errors"].append(
-                f"机构状态异常：fault={u_stat['fault']} armed={u_stat['armed']} busy={u_stat['busy']}"
+                f"机构状态异常：{u_line}"
             )
-        if uf_kv.get("source") != "NONE" or uf_kv.get("reason") != "NONE":
-            report["errors"].append(
-                f"主控存在历史故障锁存：source={uf_kv.get('source')} reason={uf_kv.get('reason')}"
-            )
+        if any(uf_kv.get(k) != "NONE" for k in ("source", "reason", "why")):
+            report["errors"].append(f"主控存在历史故障锁存：{uf_line}")
 
         # UL? CAN2 RAM diagnostic (present on LENC1OPS50 diagnostic build)
         has_ul_diag = False
@@ -247,10 +276,28 @@ def run_readonly_check(ser, *, sleep_fn=time.sleep) -> dict:
                     tec = (esr_val >> 16) & 0xFF
                     lec = (esr_val >> 4) & 0x7
                     report["errors"].append(
-                        f"CAN2 存在总线错误：ESR={esr_val:08X} (REC={rec}, TEC={tec}, LEC={lec})"
+                        f"CAN2 首次错误锁存：ESR={esr_val:08X} (REC={rec}, TEC={tec}, LEC={lec})"
                     )
+                else:
+                    try:
+                        can2_health.confirm_gate(ul_d)
+                    except ValueError as exc:
+                        report["errors"].append(str(exc))
             else:
+                can2_health.identify(ul_line)
                 report["can2_esr"] = "N/A (non-diag)"
+
+        # UT and UO? can schedule additional CAN2 reads in MP_GetDiagnostics.
+        # A latched fault must stop the check before any such request.
+        if report["errors"]:
+            reason = "总线或主控预检未通过，未执行设备轮询"
+            report["ops50"].update(skipped=True, detail=reason)
+            devices = [(f"ID{i}", f"底盘 {cn} {code} (ID{i})", "CAN1 500k") for i, code, cn in WHEELS]
+            devices.extend([("ID5", "升降 ID5", "CAN2 1M"), ("ID6", "伸缩 ID6", "CAN2 1M"),
+                            ("DM_J4310", "回转 DM-J4310", "CAN2 1M")])
+            for key, name, bus in devices:
+                report["motors"][key] = dict(bus=bus, name=name, ok=False, skipped=True, detail=reason)
+            return report
 
         # --- 2. CAN2 Mechanism Motors (DM-J4310 yaw, ID5 lift, ID6 extend) ---
         ut_line = cli.query("UT", ("UT,",))
@@ -261,31 +308,8 @@ def run_readonly_check(ser, *, sleep_fn=time.sleep) -> dict:
         ymv = int(ut_kv.get("ymv", "0"))
         ymode = int(ut_kv.get("ymode", "0"))
         yf = int(ut_kv.get("yf", "1"))
-        vbus_v = None
-        vbus_note = "未回读"
-        try:
-            unr_req = cli.query("UNR3C", ("UNR,",))
-            unr_req_kv = _parse_kv_line(unr_req, "UNR")
-            if unr_req_kv.get("ok") == "1":
-                sleep_fn(0.08)
-                unr_rep = cli.query("UNR?", ("UNR,",))
-                unr_rep_kv = _parse_kv_line(unr_rep, "UNR")
-                if unr_rep_kv.get("valid") == "1" and unr_rep_kv.get("reg") == "60":
-                    vbus_v = round(_decode_ieee_float_u32(unr_rep_kv["raw"]), 3)
-                    report["vbus_v"] = vbus_v
-                    vbus_note = f"{vbus_v:.2f} V"
-                else:
-                    vbus_note = f"valid={unr_rep_kv.get('valid')}"
-            else:
-                vbus_note = "UNR3C 未受理（可能不在冷启动/停机窗）"
-        except (TimeoutError, ValueError) as exc:
-            vbus_note = f"读取失败：{exc}"
-
         yaw_ok = yaw_ready and (ymv == 1) and (ymode == 3) and (yf == 0)
-        if vbus_v is not None and vbus_v < 20.0:
-            yaw_ok = False
-            report["errors"].append(f"母线电压过低：{vbus_v:.2f} V（需 ≥ 20.0 V）")
-        if not yaw_ok and (vbus_v is None or vbus_v >= 20.0):
+        if not yaw_ok:
             report["errors"].append(
                 f"回转 DM-J4310 通信/状态异常：ready={int(yaw_ready)} ymv={ymv} ymode={ymode} yf={yf}"
             )
@@ -293,7 +317,7 @@ def run_readonly_check(ser, *, sleep_fn=time.sleep) -> dict:
             "bus": "CAN2 1M",
             "name": "回转 DM-J4310",
             "ok": yaw_ok,
-            "detail": f"ready={int(yaw_ready)} mode={ymode}(verified={ymv}) fault={yf} VBUS={vbus_note}",
+            "detail": f"ready={int(yaw_ready)} mode={ymode}(verified={ymv}) fault={yf}",
         }
 
         # 2b. ID5 (Lift X35) & ID6 (Extend X28) via 3x UO? (or UT fallback)
@@ -333,6 +357,8 @@ def run_readonly_check(ser, *, sleep_fn=time.sleep) -> dict:
                 if idx < 2:
                     sleep_fn(0.11)
 
+        if any(s["unsafe"] or s.get("moving") != uo_samples[0].get("moving") for s in uo_samples):
+            report["errors"].append("机构观察异常或出现过非零测速")
         for bit_idx, key_id, name in ((0, "ID5", "升降 ID5 (X35)"), (1, "ID6", "伸缩 ID6 (X28)")):
             bit = 1 << bit_idx
             ready_bit = bool(u_stat["ready"] & (1 << (bit_idx + 1)))
@@ -378,7 +404,7 @@ def run_readonly_check(ser, *, sleep_fn=time.sleep) -> dict:
 
         # --- 3. CAN1 4 Chassis Mecanum Wheels (read-only 0x35 + 0x36) ---
         can_safe_to_open = (
-            e_kv.get("ESR") == "00000000"
+            not report["errors"] and e_kv.get("ESR") == "00000000"
             and e_kv.get("FAILSAFE") == "00000000"
             and (report["can2_esr"] in (None, "00000000", "N/A (non-diag)"))
         )
@@ -388,13 +414,13 @@ def run_readonly_check(ser, *, sleep_fn=time.sleep) -> dict:
                     "bus": "CAN1 500k",
                     "name": f"底盘 {wcn} {wcode} (ID{wid})",
                     "ok": False,
-                    "detail": "因总线初始报错，已跳过 CAN1 开桥",
+                    "skipped": True,
+                    "detail": "机构或总线预检失败，已跳过 CAN1 开桥",
                 }
         else:
             cli.query_empty_ack("C")
             cli.query_empty_ack("S6")
             cli.query_empty_ack("O")
-            bridge_opened = True
 
             l_reply = cli.query("L?", ("L",))
             report["mcu"]["l_reply"] = l_reply
@@ -476,13 +502,40 @@ def run_readonly_check(ser, *, sleep_fn=time.sleep) -> dict:
             else:
                 report["ops50"] = {"ok": True, "detail": "当前固件无 OPS50（LENC1G）"}
 
+            if not report["errors"]:
+                dm = report["motors"]["DM_J4310"]
+                try:
+                    if has_ul_diag:
+                        can2_health.confirm_gate(can2_health.trace(cli.query("UL?", ("UL,",))))
+                    vbus = _read_vbus(cli, sleep_fn)
+                    report["vbus_v"] = vbus
+                    if vbus < 20.0:
+                        raise ValueError(f"母线电压过低：{vbus:.5f} V（需 ≥ 20.0 V）")
+                except (TimeoutError, ValueError) as exc:
+                    dm["ok"] = False
+                    report["errors"].append(f"VBUS 核验失败：{exc}")
+
     finally:
-        if bridge_opened:
+        # An open command may have succeeded even when its ACK was lost.
+        if identified:
+            report["mcu"]["can1_closed"] = False
             try:
-                cli.send_raw("C")
-                cli.read_line(64)
-            except Exception:
-                pass
+                cli.query_empty_ack("C")
+            except (OSError, ValueError, RuntimeError) as exc:
+                report["errors"].append(f"CAN1 关桥应答异常：{exc}")
+            closed = _parse_kv_line(cli.query("E", ("E,",)), "E")
+            report["mcu"]["can1_closed"] = closed.get("FLAGS") == "00000001"
+            if not report["mcu"]["can1_closed"]:
+                report["errors"].append(f"CAN1 关桥未确认：FLAGS={closed.get('FLAGS')}")
+            if closed.get("ESR") != "00000000" or closed.get("FAILSAFE") != "00000000":
+                report["errors"].append(f"CAN1 关桥后状态异常：{closed}")
+            if report.get("can2_esr") == "00000000":
+                final = can2_health.trace(cli.query("UL?", ("UL,",)))
+                report["can2_esr"] = f"{final['esr']:08X}"
+                try:
+                    can2_health.confirm_gate(final)
+                except ValueError as exc:
+                    report["errors"].append(str(exc))
 
     all_motors_ok = len(report["motors"]) == 7 and all(m["ok"] for m in report["motors"].values())
     report["overall_ok"] = all_motors_ok and report["ops50"]["ok"] and not report["errors"]
@@ -495,6 +548,7 @@ def format_report(report: dict) -> str:
         f"主控固件: {report['mcu'].get('version')} / {report['mcu'].get('capability')} | "
         f"CAN1 ESR={report['can1_esr']} | CAN2 ESR={report['can2_esr']} | "
         f"母线电压={report['vbus_v'] if report['vbus_v'] is not None else 'N/A'} V",
+        f"CAN1 关桥确认: {report['mcu'].get('can1_closed', False)}",
         "",
         f"{'设备':<20} {'总线':<10} {'状态':<6} {'详情'}",
         "-" * 78,
@@ -504,11 +558,12 @@ def format_report(report: dict) -> str:
         m = report["motors"].get(k)
         if not m:
             continue
-        badge = "PASS" if m["ok"] else "FAIL"
+        badge = "SKIP" if m.get("skipped") else "PASS" if m["ok"] else "FAIL"
         lines.append(f"{m['name']:<18} {m['bus']:<10} {badge:<6} {m['detail']}")
     ops = report["ops50"]
+    badge = "SKIP" if ops.get("skipped") else "PASS" if ops["ok"] else "FAIL"
     lines.append(
-        f"{'OPS50 定位':<18} {'USART3':<10} {'PASS' if ops['ok'] else 'FAIL':<6} {ops['detail']}"
+        f"{'OPS50 定位':<18} {'USART3':<10} {badge:<6} {ops['detail']}"
     )
     if report["errors"]:
         lines.append("")
@@ -538,9 +593,10 @@ def main(argv: list[str] | None = None) -> int:
 
     import serial  # Imported only AFTER hardware gate passes
 
-    with serial.Serial(args.port, args.baud, timeout=0.30, write_timeout=0.20) as ser:
-        ser.dtr = False
-        ser.rts = False
+    ser = serial.Serial(None, args.baud, timeout=0.30, write_timeout=0.20)
+    ser.dtr = ser.rts = False
+    ser.port = args.port
+    with ser:
         time.sleep(0.15)
         result = run_readonly_check(ser)
 

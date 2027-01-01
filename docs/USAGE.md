@@ -37,6 +37,12 @@
   ```powershell
   & D:\python\python.exe -I -B -X utf8 .\tests_offline\test_check_all_motors_readonly.py -v
   ```
+- **仅运行自主 OPS 位姿与分段控制单测（`pc_remote/ops_navigator.py`）**：
+  ```powershell
+  & D:\python\python.exe -I -B -X utf8 .\tests_offline\test_ops_navigator.py -v
+  ```
+  - `SegmentRunner(direction, distance_mm)`：无按键自主单段控制，复用 `PrecisionLine.translate()` 与 200 ms OPS + 四轮编码器停稳确认；
+  - `PoseNavigator(forward_mm, left_mm, prefer_cardinal=True)`：默认采用高抓地正交分解（避开弱推进 2 轮斜行）并在段间用实测 OPS 位姿重投影消除前段过冲/偏线残差。
 - **比赛任务码两批 24 条逻辑转移预演**：
   ```powershell
   .\Preview_Task_NO_HARDWARE.ps1 -Code '452+321+254+312'
