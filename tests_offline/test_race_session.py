@@ -43,6 +43,29 @@ class Watch(unittest.TestCase):
         self.assertIsNone(ob.issue(ob.decode(response(7,3,st0=0xfffffff0),7)))
         self.assertTrue(ob.issue(ob.decode(response(7,405,st0=25),7)))
 
+    def test_zs02_id6_speed_age_includes_request_time(self):
+        # ZS02 completed under the old MCU-only check. The current upper
+        # bound includes the entire request interval, even before the next poll.
+        sample = dict(st1=544880)
+        d = ob.decode(response(7,545239,**sample),7)
+        reason = '升降或伸缩反馈延迟'
+        self.assertIsNone(ob.issue(d))
+        self.assertIsNone(ob.sample_age_issue(d,.020999))
+        self.assertEqual(ob.sample_age_issue(d,.021),reason)
+        with fake_monotonic(FakeClock()) as t:
+            w=ob.AxisWatch()
+            observe(w,545189)
+            self.assertIsNone(w.bind())
+            t.advance(.05)
+            self.assertTrue(w.request())
+            t.advance(.0316218)
+            w.accept(response(w.token,545239,**sample))
+            self.assertEqual(w.fault,reason)
+            t.advance(.02)
+            observe(w,545289)
+            self.assertEqual(w.check(),reason)
+            self.assertEqual(w.first_event()['axes'],d)
+
     def test_initial_probe_cannot_hide_a_brief_motion_or_cached_counter_change(self):
         for change in (dict(s0=1),dict(s1=-1),dict(moving=8),dict(yp=1),
                        dict(unsafe=1),dict(yvel=2),dict(ys=9),dict(yv=1)):
