@@ -137,6 +137,44 @@ int main(void){
    {CanFrame_t b=q;b.ext=0;assert(!Mechanism_AllowRaw(&b));}      /* standard frame */
   }
  }
+ /* With the mechanism armed, a read must not grant a control frame. */
+ {
+  const CanFrame_t queries[]={
+   {.ext=1,.dlc=2,.data={0x27,0x6b}}, {.ext=1,.dlc=2,.data={0x33,0x6b}},
+   {.ext=1,.dlc=3,.data={0x42,0x6c,0x6b}}, {.ext=1,.dlc=3,.data={0x43,0x7a,0x6b}}
+  };
+  state.armed=true;
+  for(unsigned addr=1;addr<=4;addr++){
+   for(unsigned i=0;i<sizeof queries/sizeof queries[0];i++){
+    CanFrame_t q=queries[i];q.id=addr<<8;
+    assert(Mechanism_AllowRaw(&q));
+    for(unsigned dlc=0;dlc<=8;dlc++){
+     CanFrame_t b=q;b.dlc=dlc;
+     assert(Mechanism_AllowRaw(&b)==(dlc==q.dlc));
+    }
+    for(unsigned j=1;j<q.dlc;j++){
+     CanFrame_t b=q;
+     for(unsigned v=0;v<256;v++){
+      b.data[j]=(uint8_t)v;
+      assert(Mechanism_AllowRaw(&b)==(v==q.data[j]));
+     }
+    }
+    CanFrame_t b=q;b.rtr=1;assert(!Mechanism_AllowRaw(&b));
+    b=q;b.ext=0;assert(!Mechanism_AllowRaw(&b));
+    b=q;b.id++;assert(!Mechanism_AllowRaw(&b));
+    b=q;b.id=0x500;assert(!Mechanism_AllowRaw(&b));
+   }
+   CanFrame_t enable={.id=addr<<8,.ext=1,.dlc=5,.data={0xf3,0xab,1,0,0x6b}};
+   CanFrame_t speed={.id=addr<<8,.ext=1,.dlc=7,.data={0xf6,0,0,1,10,0,0x6b}};
+   assert(!Mechanism_AllowRaw(&enable)&&!Mechanism_AllowRaw(&speed));
+  }
+  state.armed=false;
+  CanFrame_t write={.id=0x200,.ext=1,.dlc=8,.data={0x48,0xd1,1,0,0,0,0,0x6b}};
+  assert(!Mechanism_AllowRaw(&write));
+  write.data[0]=0x4a;write.data[1]=0xc3;assert(!Mechanism_AllowRaw(&write));
+  write.data[0]=0xfd;assert(!Mechanism_AllowRaw(&write));
+  write.dlc=2;write.data[0]=0x26;write.data[1]=0x6b;assert(!Mechanism_AllowRaw(&write));
+ }
  assert(output_calls==0&&wheel_stops==0); /* queries stay read-like */
  command("U?");assert(strstr(reply,"ready=3F"));
  /* UT is a distinct diagnostics view; the U? schema and state machine stay unchanged. */

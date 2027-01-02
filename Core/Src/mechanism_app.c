@@ -445,10 +445,14 @@ bool Mechanism_Command(const char *s,unsigned n){
 bool Mechanism_AllowRaw(const CanFrame_t *f){
  /* PC raw motor control remains confined to the four wheels; no bypass to new axes. */
  if(!f->ext||f->rtr||(f->id&255u)||f->id<0x100u||f->id>0x400u||!f->dlc)return false;
- unsigned c=f->data[0];bool read=(f->dlc==2&&f->data[1]==0x6b&&(c==0x1f||c==0x21||c==0x24||c==0x35||c==0x36||c==0x3c));
- /* X42S read-only queries (manual V1.0.5 p67/68/83/84): 1F 6B version, 21 6B Emm PID,
-    24 6B bus voltage; plus 35/36/3C status reads. No parameter writes.
-    X42S volatile 500 ms communication timeout only: 68 38 00 00 00 01 F4 6B.
+ unsigned c=f->data[0];
+ /* X42S V1.0.5: 27 phase current, 33 target position (not bus current),
+  * 42 6C configuration and 43 7A system status. Only complete read requests. */
+ bool read=(f->dlc==2&&f->data[1]==0x6b&&
+            (c==0x1f||c==0x21||c==0x24||c==0x27||c==0x33||c==0x35||c==0x36||c==0x3c))||
+           (f->dlc==3&&f->data[2]==0x6b&&
+            ((c==0x42&&f->data[1]==0x6c)||(c==0x43&&f->data[1]==0x7a)));
+ /* X42S volatile 500 ms communication timeout only: 68 38 00 00 00 01 F4 6B.
     Save-to-flash, 0 ms disable and every other payload stay rejected. */
  bool heartbeat=(f->dlc==8&&c==0x68&&f->data[1]==0x38&&f->data[2]==0&&f->data[3]==0&&f->data[4]==0&&f->data[5]==1&&f->data[6]==0xF4&&f->data[7]==0x6b);
  bool stop=(f->dlc==4&&c==0xfe&&f->data[1]==0x98&&f->data[2]==0&&f->data[3]==0x6b);

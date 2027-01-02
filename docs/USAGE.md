@@ -98,3 +98,9 @@
 脚本先检查诊断锁存，遇到非零 ESR 即退出。四轮模式运行期间不监控机构。使能前须取得四轮 20–28 V 电压、零速、同步编码器和 OPS 静止证明。主控需要约 3 秒静止学习，主机继续观察 400 ms，静止等待上限 9 秒。每段结束后复核停稳，任一保护触发即中止整套试验，不自动返航。轮端电压越界在本次连接内锁存，后续正常读数不能解锁。重复越界须停用并排查供电与驱动器。Ctrl+C 中止时程序尝试发零速、急停、失能并关桥。串口异常或未确认停车时，现场立即急停并核查车辆。
 
 原始串口和逐帧数据保存在 `recordings/<会话>/events.jsonl`。查看 `trial_sample` 的四轮转速、位置、偏线和对角线推进比，查看 `trial_result` 的停稳误差与耗时，故障见 `trial_abort`。推进比由同一时间窗内的 OPS 沿线位移与出力轮推算位移相除得到，低速或样本不足时不据此判定打滑。
+
+## 6. 树莓派视觉通信桥与对位滤波（离线模块）
+
+- `pc_remote/pi_vision_bridge.py` 提供与 `Core/Src/pi_link.c`、`Core/Src/app.c` 逐字节一致的 18 字节 USART2 任务帧编解码（`encode_pi_task_frame` / `PiStreamDecoder` 滑动窗口重同步、5 字节 `OK` ACK 识别与 `Q?` 应答解析），以及像素到车体坐标映射（`camera_pixel_to_body_mm`）和多帧中值/跳变剔除/抖动锁定滤波器（`VisualOffsetFilter`）。
+- 离线验证命令：`D:\python\python.exe -I -B -X utf8 tests_offline\test_pi_vision_bridge.py -v`（已纳入 `Run_Offline_Tests_NO_HARDWARE.ps1`）。
+
