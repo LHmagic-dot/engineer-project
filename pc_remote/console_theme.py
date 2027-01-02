@@ -125,6 +125,8 @@ def update_controls(a):
     reconfigure(a.lbl_conn,text=name,foreground=color)
     reconfigure(a.status_dot,fg=color if connected or problem else '#92a2b4')
     reconfigure(a.port_select,state='disabled' if connected else 'normal')
+    if hasattr(a,'easy_mode_select'):
+        reconfigure(a.easy_mode_select,state='disabled' if connected else 'readonly')
     reconfigure(a.btn_conn,text='断开' if connected else '连接',
                 style='Soft.TButton' if connected else 'Main.TButton')
     reconfigure(a.btn_arm,text='锁定驾驶   Enter' if a.armed else
@@ -132,7 +134,7 @@ def update_controls(a):
                 state='normal' if connected else 'disabled',
                 bg='#ab5802' if a.armed or a.unlock.pending else BLUE if connected else '#dce5ef')
     for btn in (a.btn_enable,*a._single_buttons):
-        reconfigure(btn,state='disabled' if not connected or live or a.speed_profile=='race' else 'normal')
+        reconfigure(btn,state='disabled' if not connected or live or a.speed_profile=='race' or getattr(a,'ignore_can2',False) else 'normal')
     reconfigure(a.btn_mark,state='normal' if a.recorder and a.recorder.snapshot()['accepting'] else 'disabled')
 
 SHORTCUTS='WASD 移动      Q / E 旋转      J K L 机构      1 / 2 / 3 换挡'
@@ -237,6 +239,8 @@ def render(a,detail,gear,rpm,caption,banner,tone,detected,axis_rates,mode,bias,c
     elif race:
         c.create_text(188,y+19,text='仅底盘',font=font(13,True),fill=INK)
         c.create_text(188,y+49,text='目标 800 mm',font=font(12),fill=SUB)
+    elif getattr(a,'ignore_can2',False):
+        c.create_text(188,y+25,text='仅底盘',font=font(13,True),fill=INK)
     elif preview or ops_guard.manual(a.bridge):
         for i,name in enumerate("JKL"):
             value=a.mechanisms.parallel.values[i] if a.armed else 0
@@ -282,13 +286,15 @@ def redraw(a):
             detail=a.race.note or a.race_notice or banner
         if not a.armed and ('等待' in banner or '准备' in banner):
             tone='#a45608'
-        if a.armed and a.speed_profile!='race':
+        if a.armed and a.speed_profile!='race' and not getattr(a,'ignore_can2',False):
             detail=a.mechanisms.main_status()
     if not preview and ops_guard.manual(a.bridge):
         yaw,lift,extend=a.mechanisms.parallel.axis_efforts
     if a.speed_profile=='race':
         if a.race.keys:axis_rates=f'地速 {a.heading.velocity:.0f} mm/s'
         else:axis_rates='机构控制关闭'
+    elif getattr(a,'ignore_can2',False):
+        axis_rates='仅底盘 · 机构控制关闭'
     elif preview or ops_guard.manual(a.bridge):
         axis_rates=f'J  {yaw / 10000:g} rad/s      K  {lift / 100:g} RPM      L  {extend / 100:g} RPM'
     if getattr(a.bridge,'ops50',False):

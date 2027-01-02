@@ -61,7 +61,8 @@ class MechanismPanel:
         self.fault_text=''
         self.wheel_snapshot={}
         self.fault_source=None;self.last_fault_detail=None
-        app.root.after(20,self.tick)
+        if not getattr(app, 'ignore_can2', False):
+            app.root.after(20,self.tick)
     def apply_speed_profile(self):
         limited = manual(self.app.bridge) and getattr(self.app, "speed_profile", "linked") != "original"
         self.parallel.axis_efforts = LINK_AXIS_EFFORTS if limited else KEYBOARD_AXIS_EFFORTS
@@ -77,6 +78,8 @@ class MechanismPanel:
                 "空格 / Esc 全停 · 鼠标单轴松手停 · 无外接行程限位")
 
     def write(self,text):
+        if getattr(self.app, 'ignore_can2', False):
+            raise OSError('仅底盘模式禁用机构')
         if self.app.bridge is None or not self.app.bridge.alive or not hasattr(self.app.bridge,'_write'):
             raise OSError('串口未连接')
         bridge = self.app.bridge
@@ -116,6 +119,8 @@ class MechanismPanel:
         self.app.emergency_stop(str(exc), chassis_only=(str(exc) == INPUT_EXPIRED))
 
     def stop(self):
+        if getattr(self.app, 'ignore_can2', False):
+            return
         if self.preparing_joint():
             self.app.unlock.cancel(stop=False)
         self._lift_request=None
@@ -248,6 +253,8 @@ class MechanismPanel:
         except (OSError,AttributeError,tk.TclError):return False
     def check_keyboard(self,now):
         self.release_required=False
+        if getattr(self.app, 'easy_chassis_only', False):
+            return
         if self.mouse_session:
             if self.key_down(32) or self.key_down(27):
                 self.app.emergency_stop('键盘全停，松开鼠标后重新操作')
@@ -275,6 +282,8 @@ class MechanismPanel:
             return self.app.reverse_hint.sample(c.values,now,
                 waiting=status.get('zw',0) if same else 0,received=c.status_at)
     def open(self):
+        if getattr(self.app, 'ignore_can2', False):
+            return
         if getattr(self.app,"speed_profile","")=="race":
             self.app.log("赛速已锁定三轴，先锁车并切回精细挡再打开机构详情。")
             return
@@ -724,6 +733,8 @@ class MechanismPanel:
                 self._record_receipt('query', now, self._queried_vector)
 
     def tick(self):
+        if getattr(self.app, 'ignore_can2', False):
+            return
         started=time.monotonic()
         try:
             bridge=self.app.bridge

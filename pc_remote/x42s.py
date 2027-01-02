@@ -271,7 +271,7 @@ class SlcanBridge:
         finally:
             self._checking_ul = False
 
-    def open_channel(self, *, require_ops=False, require_drive=False, require_fused=False, ignore_can2=False):
+    def open_channel(self, *, require_ops=False, require_drive=False, require_fused=False, ignore_can2=False, optional_ops50=False):
         if ignore_can2 and (not require_fused or require_ops or getattr(self,'axis_watch',None) is not None
                             or getattr(self,'can2_health',None) is not None):
             raise BridgeError('仅底盘模式需要独立的 EN1 + OPS50 连接')
@@ -279,6 +279,7 @@ class SlcanBridge:
             raise BridgeError('切换底盘模式需断开重连')
         self.ignore_can2 = ignore_can2
         self.ops50 = False
+        self._optional_ops50 = False
         if require_fused:
             require_drive = True
         self._write("\r\r")
@@ -355,6 +356,12 @@ class SlcanBridge:
             self.ops_link = ops_display.OpsLink(fast=True)
             self.ops50 = self.ops_supported = True
             self._pose_due = 0.0
+        elif optional_ops50 and fused_board:
+            # Non-blocking OP1 display on EN1 + OPS50 firmware: never bind LG
+            # so OPS gyro warm-up never blocks manual unlocking.
+            self.ops_supported = True
+            self._optional_ops50 = True
+            self._pose_due = 0.0
 
     def poll_ops(self):
         if self.encoder_v1:
@@ -369,6 +376,9 @@ class SlcanBridge:
                 if query is not None:
                     self._pose_due = time.monotonic() + (.034 if watch is not None or getattr(self,'ignore_can2',False) else .080)
                     self._write(query)
+            elif getattr(self, '_optional_ops50', False) and time.monotonic() >= self._pose_due:
+                self._pose_due = time.monotonic() + .080
+                self._write('P?\r')
             if watch is not None and self.ops50:
                 query = watch.request()
                 if query:

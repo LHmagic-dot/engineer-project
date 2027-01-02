@@ -192,6 +192,30 @@ class TestOpsNavigator(unittest.TestCase):
         self.assertLess(abs(sim.x_mm - 600.0), 10.0)
         self.assertLess(abs((-sim.y_mm) - 400.0), 10.0)
 
+    def test_pose_navigator_pre_align_translate_and_post_turn(self):
+        sim = PlantSim(bias=0.0)
+        sim.yaw_deg = 5.2
+        sim._publish_sensors(first=True)
+        navigator = nav.PoseNavigator(
+            500.0,
+            0.0,
+            align_start_yaw_deg=0.0,
+            target_yaw_deg=90.0,
+        )
+        with patch("ops_guard.time.monotonic", side_effect=lambda: sim.now):
+            for _ in range(1800):
+                _, out = navigator.step(sim.now, sim.cfg, sim.bridge, sim.motors, sim.stopped)
+                sim.cmd = out
+                if navigator.phase in ("done", "fault"):
+                    break
+                sim.advance(0.02)
+        self.assertEqual(navigator.phase, "done", f"fault={navigator.fault}")
+        self.assertEqual(len(navigator.completed_turns), 2)
+        self.assertEqual(len(navigator.completed_segments), 1)
+        self.assertLess(abs(sim.x_mm - 500.0), 10.0)
+        self.assertLess(abs(sim.y_mm), 6.0)
+        self.assertLess(abs(sim.yaw_deg - 90.0), 1.0)
+
     def test_cancel_stops_and_settles_cleanly(self):
         sim = PlantSim(bias=0.0)
         runner = nav.SegmentRunner("forward", 800.0)
@@ -229,6 +253,43 @@ class TestOpsNavigator(unittest.TestCase):
         self.assertEqual(runner.phase, "fault")
         self.assertEqual(out, ZERO)
         self.assertEqual(goal, ZERO)
+
+    def test_regen_vbus_guard_softens_braking_deceleration(self):
+        sim = PlantSim(bias=0.0)
+        runner = nav.SegmentRunner("forward", 600.0)
+        with patch("ops_guard.time.monotonic", side_effect=lambda: sim.now):
+            for _ in range(900):
+                # Inject elevated regenerative VBUS (26.8 V) on ID2 once approaching stop.
+                for mid, m in sim.motors.items():
+                    m.bus_sample = (sim.now, 26800 if (mid == 2 and sim.x_mm > 350.0) else 22400)
+                _, out = runner.step(sim.now, sim.cfg, sim.bridge, sim.motors, sim.stopped)
+                sim.cmd = out
+                if runner.phase in ("done", "fault"):
+                    break
+                sim.advance(0.02)
+        self.assertEqual(runner.phase, "done", f"fault={runner.fault}")
+        self.assertGreater(runner.regen_braking_events, 0)
+        self.assertLess(abs(sim.x_mm - 600.0), 10.0)
+
+    def test_arm_posture_derates_peak_wheel_speed(self):
+        from v59_kinematics import ArmPosture
+
+        sim = PlantSim(bias=0.0)
+        posture = ArmPosture(lift_mm=180.0, extend_mm=160.0, yaw_deg=90.0, carrying_payload=True)
+        runner = nav.SegmentRunner("forward", 500.0, arm_posture=posture)
+        max_seen = 0
+        with patch("ops_guard.time.monotonic", side_effect=lambda: sim.now):
+            for _ in range(900):
+                _, out = runner.step(sim.now, sim.cfg, sim.bridge, sim.motors, sim.stopped)
+                max_seen = max(max_seen, *(abs(v) for v in out.values()))
+                sim.cmd = out
+                if runner.phase in ("done", "fault"):
+                    break
+                sim.advance(0.02)
+        self.assertEqual(runner.phase, "done", f"fault={runner.fault}")
+        self.assertLessEqual(max_seen, runner.dynamics.max_translate_rpm)
+        self.assertLess(max_seen, 80)
+        self.assertLess(abs(sim.x_mm - 500.0), 10.0)
 
 
 if __name__ == "__main__":

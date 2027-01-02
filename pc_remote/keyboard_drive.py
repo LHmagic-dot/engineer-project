@@ -140,8 +140,17 @@ def disable_ime(root):
         pass
 
 class App:
+    ignore_can2 = False
+    easy = False
+    easy_chassis_only = False
 
-    def __init__(self, root, *, offline=False, fused=False):
+    def __init__(self, root, *, offline=False, fused=False, ignore_can2=False, easy=False):
+        if ignore_can2 and (not fused or offline):
+            raise ValueError('仅底盘模式需要 --ops50 且不能与 --offline 同用')
+        self.ignore_can2 = ignore_can2
+        self.easy = bool(easy)
+        self.easy_chassis_only = False
+        self._easy_arm_deadline = 0.0
         self.offline=offline
         self.require_fused=fused or offline
         self.root = root
@@ -202,6 +211,10 @@ class App:
         self.keys.panel_focus = self.mechanisms.drive_focus
         root.title('整车遥控  |  四轮同步与三轴联动')
         self._ready = True
+        if self.ignore_can2:
+            self.btn_axes.state(['disabled'])
+            self.shortcuts.configure(text='仅底盘 · WASD / QE   J K L 禁用   空格 / Esc 急停')
+            self._next_gate_check = 0.
         console_theme.update_controls(self)
         if not self.offline:
             root.bind_all('<space>', lambda e: self.emergency_stop())
@@ -238,6 +251,14 @@ class App:
         if not self.offline:
             self.port_select.pack(side='right',padx=(10,8))
             ttk.Label(top,text='串口',style='Hint.TLabel').pack(side='right')
+            if self.easy:
+                self.var_easy_mode=tk.StringVar(value='整车控制（四轮+机械臂）')
+                self.easy_mode_select=ttk.Combobox(
+                    top,textvariable=self.var_easy_mode,
+                    values=('整车控制（四轮+机械臂）','仅底盘控制','严格OPS50门禁'),
+                    state='readonly',width=19,font=th.font(12),takefocus=False)
+                self.easy_mode_select.pack(side='right',padx=(6,10))
+                ttk.Label(top,text='模式',style='Hint.TLabel').pack(side='right')
         self.lbl_conn=ttk.Label(top,text='未连接',foreground=th.SUB)
         self.lbl_conn.pack(side='right',padx=(0,20))
         self.status_dot=tk.Label(top,text='●',font=th.font(12),fg='#92a2b4',bg=th.CARD)
@@ -436,6 +457,8 @@ class App:
         try:
             metadata = session_metadata(PROJECT_ROOT, self.bridge.port_name, asdict(self.cfg), self.bridge.sensor_supported)
             metadata['profile'] = 'EN1' if ops_guard.manual(self.bridge) else 'OP2'
+            if self.ignore_can2:
+                metadata['ignore_can2'] = True
             if getattr(self.bridge,'ops50',False):
                 metadata.update(ops50=True, scope='EN1 + OPS50 manual keyboard drive',
                                 ops_axes='wire X forward, Y right at power-up. web X=wire Y, web Y=wire X',
@@ -530,6 +553,8 @@ class App:
             state['gear_limit_rpm'] = self._gear_rpm(self.gear)
             parallel = self.mechanisms.parallel
             state['axis_efforts'] = list(parallel.axis_efforts)
+            if self.ignore_can2:
+                state['axis_efforts'] = [0,0,0]
             if self.speed_profile == 'race':
                 state['race_segment'] = dict(keys=sorted(self.race.keys),goal_mm=self.race.LENGTH_MM,
                                              blocked=self.race.blocked,note=self.race.note,
@@ -678,6 +703,15 @@ class App:
         except OSError as e:
             self.log(f'保存失败：{e}')
 
+    def _check_chassis_gate(self):
+        # Use the same, user-owned gate as the read-only checker.
+        tools = str(PROJECT_ROOT / 'tools')
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        from check_all_motors_readonly import check_hardware_gate
+        check_hardware_gate()
+        self._next_gate_check = time.monotonic() + .25
+
     def toggle_connect(self):
         if getattr(self,'offline',False):
             self.log('本窗口仅离线复盘，串口已禁用。')
@@ -689,9 +723,19 @@ class App:
         self._connection_problem = ''
         port = self.var_port.get().strip()
         try:
+            if self.easy:
+                easy_mode = self.var_easy_mode.get() if hasattr(self, 'var_easy_mode') else '整车控制（四轮+机械臂）'
+                self.easy_chassis_only = (easy_mode == '仅底盘控制')
+                self.require_fused = (easy_mode == '严格OPS50门禁')
+            if self.ignore_can2:
+                self._check_chassis_gate()
             self.bridge = x42s.SlcanBridge(port)
-            if getattr(self,'require_fused',False):
+            if self.ignore_can2:
+                self.bridge.open_channel(require_drive=True,require_fused=True,ignore_can2=True)
+            elif getattr(self,'require_fused',False):
                 self.bridge.open_channel(require_drive=True,require_fused=True)
+            elif self.easy:
+                self.bridge.open_channel(require_drive=True,optional_ops50=True)
             else:
                 self.bridge.open_channel(require_drive=True)
             self.ctrl = x42s.MotorController(self.bridge, list(drive.WHEEL_ID.values()), acc=self.cfg.acc, log=self.log)
@@ -718,7 +762,10 @@ class App:
         self.btn_conn.configure(text='断开')
         self.btn_review.configure(state='disabled')
         console_theme.update_controls(self)
-        if ops_guard.manual(self.bridge):
+        if self.ignore_can2:
+            self.profile_label.configure(text='仅底盘 · OPS50 · 忽略 CAN2')
+            self.log('只允许四轮与 OPS50。机构未监测，请确认已机械固定。主控故障锁止仍有效。')
+        elif ops_guard.manual(self.bridge):
             self.profile_label.configure(text='EN1 + OPS 50 Hz' if getattr(self.bridge,'ops50',False) else 'EN1  ·  四轮与三轴')
             self.log(f'已连接 {port}，按 Enter 一起解锁四轮和三轴。当前{SPEED_LABELS[self.speed_profile]} {self._gear_rpm(self.gear)} RPM。' + ('OPS 精细挡、联动挡与原挡 20～80 RPM 支持八向纠偏，松键制动。' if getattr(self.bridge,'ops50',False) else '无 OPS 定位。'))
         else:
@@ -782,6 +829,8 @@ class App:
             self.root.destroy()
 
     def enable_all(self):
+        if self.ignore_can2:
+            return
         if self.unlock.pending:
             return
         if not self.ctrl:
@@ -800,7 +849,7 @@ class App:
     def _ops_ready(self, *, bind=False, linked=False):
         if bind:
             issue = (ops_guard.wheel_issue(self.ctrl.motors, at_rest=True)
-                     or self.binding.begin(self.bridge, linked=linked, chassis_only=self.speed_profile=='race'))
+                     or self.binding.begin(self.bridge, linked=linked, chassis_only=self.ignore_can2 or self.speed_profile=='race'))
             if not issue:
                 self.ctrl.ops_guard = self.binding
         else:
@@ -835,9 +884,9 @@ class App:
         # period alone can align repeated releases with a delayed UV reply.
         recent = bool(on and ops_guard.manual(self.bridge)
                       and (self.mechanisms.client.status or {}).get('sr'))
-        self._control_timer(recent)
+        self._control_timer(recent or (on and self.ignore_can2))
         if self.ctrl is not None:
-            self.ctrl.feedback_session = object() if recent else None
+            self.ctrl.feedback_session = object() if recent or (on and self.ignore_can2) else None
         from mechanism_panel import LINK_AXIS_EFFORTS
         measured = bool(recent and self.mechanisms.client.status.get("jh") == 1
                         and self.speed_profile in ("linked", "fine")
@@ -890,6 +939,13 @@ class App:
         if not 0 <= now - sampled_at < ops_guard.INPUT_MAX_AGE:
             self.emergency_stop(ops_guard.INPUT_EXPIRED, chassis_only=True)
             return False
+        if self.ignore_can2:
+            issue = ops_guard.wheel_supply_issue(self.ctrl.motors)
+            if (issue or not getattr(self.bridge,'ignore_can2',False)
+                    or any(self.mechanisms.key_down(k) for k in (27,32,74,75,76))):
+                self.emergency_stop(issue or '仅底盘模式已停车，机构按键禁用', chassis_only=True)
+                return False
+            return self._enforce_drive_feedback(now)
         if self.speed_profile == 'race':
             if any(self.mechanisms.key_down(k) for k in (27,32,74,75,76)):
                 self.emergency_stop('赛速底盘已停，机构键无效')
@@ -904,6 +960,8 @@ class App:
             if any(abs(m.rpm or 0)>race_line.WHEEL_TRIP_RPM for m in self.ctrl.motors.values()):
                 self.emergency_stop('赛速轮速超限')
                 return False
+            return self._enforce_drive_feedback(now)
+        if self.easy and self.easy_chassis_only:
             return self._enforce_drive_feedback(now)
         if not self.mechanisms.joint_feedback_ok():
             self.emergency_stop('整车联动反馈异常')
@@ -921,8 +979,12 @@ class App:
         if self.bridge:
             self.unlock.last_supply = None
         self._show_supply()
-        self.speed_profile = ("fine" if getattr(self.bridge,"ops50",False) else "linked") if manual else "original"
-        self.gear = 2 if manual else 1
+        if self.easy and manual and not getattr(self.bridge, "ops50", False):
+            self.speed_profile = "original" if self.easy_chassis_only else "linked"
+            self.gear = 1 if self.easy_chassis_only else 2
+        else:
+            self.speed_profile = ("fine" if getattr(self.bridge,"ops50",False) else "linked") if manual else "original"
+            self.gear = 2 if manual else 1
         self.race = RaceSession()
         self.race_notice = ""
         self.var_profile.set(self.speed_profile if manual else "")
@@ -938,9 +1000,11 @@ class App:
             self.shortcuts.configure(text=('按住 WASD   仅底盘   Enter 解锁   空格/Esc 急停' if race
                                            else console_theme.SHORTCUTS))
             for control in [self.btn_axes,*self._single_buttons]:
-                control.state(['disabled' if race else '!disabled'])
+                control.state(['disabled' if race or self.ignore_can2 else '!disabled'])
+        if self.ignore_can2:
+            self.shortcuts.configure(text='仅底盘 · J K L 禁用   Enter 解锁   空格 / Esc 急停')
         for kind,button in self.profile_buttons.items():
-            allow = enabled and (kind != 'race' or getattr(self.bridge,'ops50',False))
+            allow = enabled and (kind != 'race' or getattr(self.bridge,'ops50',False)) and not (self.ignore_can2 and kind=='linked')
             button.state(["!disabled" if allow else "disabled"])
 
     def _change_speed_profile(self):
@@ -949,8 +1013,9 @@ class App:
         panel = self.mechanisms
         if (not manual or not self.ctrl or selection not in SPEED_LABELS
                 or self.armed or self.test_wheel or self.unlock.pending
-                or panel.busy() or panel.bridge is not self.bridge or not panel.linked_available()
-                or not panel.parallel.status["ok"] or panel.parallel.status["vm"]
+                or panel.busy() or (self.ignore_can2 and selection=='linked')
+                or (not self.ignore_can2 and (panel.bridge is not self.bridge or not panel.linked_available()
+                    or not panel.parallel.status["ok"] or panel.parallel.status["vm"]))
                 or not self._joint_neutral()):
             self.var_profile.set(self.speed_profile if manual else "")
             self.log("切换模式需要 EN1，先锁定整车、松开所有控制键，等待四轮和三轴停稳。")
@@ -978,6 +1043,8 @@ class App:
             if selection == "race":
                 self.log("仅底盘验证，按住 WASD 最长 800 mm，松手立即发零速。直行上限 80，横移与斜向 72 RPM。")
                 self.log("横移和左前、右后曾推进不足。请先确认升降可靠固定、四周有净空且能随时断电。")
+            elif self.ignore_can2:
+                self.log(f"仅底盘 · {SPEED_LABELS[selection]} · 上限 {self._gear_rpm(self.gear)} RPM")
             else:
                 yaw, lift, extend = panel.parallel.axis_efforts
                 self.log(f"{SPEED_LABELS[selection]} · 底盘 {self._gear_rpm(self.gear)} RPM · "
@@ -986,6 +1053,8 @@ class App:
 
     def _gear_rpm(self, i, *, turn=False):
         rpm = self.cfg.gears[i]
+        if self.ignore_can2:
+            rpm = min(rpm, race_line.LIMIT)
         if ops_guard.manual(self.bridge):
             if self.speed_profile == "race":
                 return 0 if turn else min(self.cfg.max_rpm,race_line.request_rpm(self.active))
@@ -999,6 +1068,8 @@ class App:
 
     def _manual_range(self,i):
         rpm = self.cfg.gears[i]
+        if self.ignore_can2:
+            rpm = min(rpm, race_line.LIMIT)
         if self.speed_profile == 'linked':
             rpm = min(rpm, LINK_SPEEDS[i])
         return (ops_guard.manual(self.bridge) and getattr(self.bridge,'ops50',False)
@@ -1006,7 +1077,7 @@ class App:
 
     def _watch_translation(self):
         if self.ctrl:
-            self.binding.watch_translation(self.ctrl.motors,self._manual_range(self.gear))
+            self.binding.watch_translation(self.ctrl.motors,self.ignore_can2 or self._manual_range(self.gear))
 
     def _joint_neutral(self):
         return (self.keys.focused() and not typing_focus(self.root) and not self.keys.actions()
@@ -1024,6 +1095,13 @@ class App:
         if self._return_down:
             return
         self._return_down = True
+        if self.easy:
+            try:
+                self.canvas.focus_set()
+            except Exception:
+                pass
+            self.toggle_arm()
+            return
         if not typing_focus(self.root) and (event.widget.winfo_toplevel() is self.root or self.mechanisms.drive_focus()):
             self.toggle_arm()
 
@@ -1031,6 +1109,8 @@ class App:
         self._return_down = False
 
     def _reset_fault(self):
+        if self.ignore_can2:
+            return
         if self.speed_profile == 'race':
             self.log('赛速不复位故障，请停稳、核对现场并断开重连。')
             return
@@ -1060,9 +1140,33 @@ class App:
                 self._last_block = reason
             return
         self._last_block = None
+        if self.easy:
+            try:
+                self.canvas.focus_set()
+            except Exception:
+                pass
         if not self._drive_input_ready():
             return
-        if ops_guard.manual(self.bridge):
+        if self.easy and self.easy_chassis_only and ops_guard.manual(self.bridge):
+            self._easy_arm_deadline = time.monotonic() + 1.8
+            self._easy_chassis_unlock()
+            return
+        if self.ignore_can2:
+            try:
+                self._check_chassis_gate()
+            except (OSError, RuntimeError) as exc:
+                self.log(str(exc))
+                return
+            if (not getattr(self.bridge,'ignore_can2',False) or not self._joint_neutral()
+                    or self.bridge.errors or not heading_assist.calibrated(self.cfg)):
+                self.log('仅底盘保持锁定，请检查按键、轮向配置与串口拒绝记录。')
+                return
+            issue = (self.unlock.rest.issue(time.monotonic(),self.bridge,self.ctrl.motors)
+                     or ops_guard.wheel_supply_issue(self.ctrl.motors))
+            if issue:
+                self.log(issue)
+                return
+        elif ops_guard.manual(self.bridge):
             self.unlock.start()
             return
         if not self._ops_ready():
@@ -1103,7 +1207,7 @@ class App:
             except Exception as exc:
                 stop_error = exc
         self.unlock.cancel(stop=False)
-        if (not chassis_only or joint) and hasattr(self, 'mechanisms'):
+        if not self.ignore_can2 and (not chassis_only or joint) and hasattr(self, 'mechanisms'):
             try:
                 if chassis_only or reason and reason.startswith('切换到机构'):
                     self.mechanisms.stop()
@@ -1156,8 +1260,9 @@ class App:
         if typing_focus(self.root):
             return
         if self.unlock.pending:
-            self.unlock.cancel("准备期间更换挡位，请松键后再按 Enter")
-            return
+            if not self.easy:
+                self.unlock.cancel("准备期间更换挡位，请松键后再按 Enter")
+                return
         if self.speed_profile=='race':
             return
         if self.armed and self._manual_range(i)!=self._manual_range(self.gear):
@@ -1170,6 +1275,8 @@ class App:
         self.log(f'{i + 1} 档：{self._gear_rpm(i)} RPM')
 
     def test_one(self, wheel):
+        if self.ignore_can2:
+            return
         if self.speed_profile=='race':
             if self.armed:
                 self.emergency_stop('赛速不允许单轮测试')
@@ -1218,6 +1325,11 @@ class App:
         # Stop in the GUI owner, never in the serial reader or inside its lock.
         health=getattr(self.bridge,'can2_health',None)
         reason=getattr(self.ctrl,'worker_fault',None) or (health.issue() if health is not None else None)
+        if getattr(self,'ignore_can2',False) and self.bridge and time.monotonic() >= self._next_gate_check:
+            try:
+                self._check_chassis_gate()
+            except (OSError, RuntimeError) as exc:
+                reason = str(exc)
         if not reason:
             return False
         self._connection_problem=reason
@@ -1332,6 +1444,13 @@ class App:
         return False
 
     def _show_supply(self):
+        if self.ignore_can2:
+            samples = [m.bus_sample for m in self.ctrl.motors.values()] if self.ctrl else []
+            issue = ops_guard.wheel_supply_issue(self.ctrl.motors) if self.ctrl else None
+            value = (f"四轮最低 {min(s[1] for s in samples)/1000:.3f} V" if samples and all(samples)
+                     else '四轮电压 · 未测')
+            self.supply_label.configure(text=issue or value,foreground='#a33724' if issue else '#506070')
+            return
         check = self.unlock.last_supply
         text, color = '', '#506070'
         if self.unlock.phase.startswith('power_'):
@@ -1571,6 +1690,15 @@ class App:
         zero = {w: 0 for w in drive.WHEELS}
         if (self.armed or self.test_wheel) and (
                 not self.keys.focused() or typing_focus(self.root)):
+            if self.easy and self.armed and not self.test_wheel and self.speed_profile != 'race':
+                self.active = set()
+                self._reset_planner(now)
+                self.requested_speeds = zero
+                self.speeds = zero
+                if self.ctrl:
+                    timed = ops_guard.manual(self.bridge)
+                    self._send(zero, sampled_at=sampled_at if timed else None)
+                return
             self.emergency_stop('驾驶窗口失焦或正在输入', chassis_only=True)
             return
         if self.test_wheel and now >= self.test_wheel[1]:
@@ -1728,6 +1856,8 @@ class App:
             if issue:
                 return ('已锁定 · ' + issue, '#ffb85e')
             if ops_guard.manual(self.bridge):
+                if self.ignore_can2:
+                    return ('已锁定 · Enter 仅解锁四轮', '#ffcf73')
                 if self.unlock.supply_notice:
                     return ('供电预检未通过 · 整车保持锁定', '#ffb85e')
                 if self.speed_profile == "race":
@@ -1741,6 +1871,8 @@ class App:
         if ops_guard.manual(self.bridge):
             if self.speed_profile == 'race':
                 return ('按住 WASD 平移 · 松键制动 · 空格急停', '#ffcf73')
+            if self.ignore_can2:
+                return ('仅底盘 · WASD / QE · 空格急停', '#ffcf73')
             return ('整车已解锁 · WASD / QE + JKL · 空格急停', '#66bb6a')
         return ('驾驶中：按住走，松手缓停，空格/Esc 立即停', '#66bb6a')
 
@@ -1755,22 +1887,56 @@ class App:
         keys.extend((("Shift", 16), ("J", 74), ("K", 75), ("L", 76)))
         return tuple(label for label, vk in keys if self.mechanisms.key_down(vk))
 
+    def _easy_chassis_unlock(self):
+        """One-press EN1 chassis-only unlock in --easy mode without touching CAN2."""
+        if not self.ctrl or not self.bridge or self.armed or not self.easy_chassis_only:
+            return
+        issue, _ = self.bridge.encoder_link.check(start=True, allow_disabled=True)
+        issue = issue or ops_guard.wheel_issue(self.ctrl.motors, at_rest=True)
+        if issue:
+            self.log(f'仅底盘暂未解锁：{issue}')
+            return
+        off = [mid for mid, m in self.ctrl.motors.items() if m.enabled is not True]
+        for mid in off:
+            self.ctrl.enable(mid, True)
+        if off or self.bridge.encoder_link.check(start=True)[0] is not None:
+            if time.monotonic() < self._easy_arm_deadline:
+                self.root.after(120, self._easy_chassis_unlock)
+            else:
+                self.log('仅底盘使能等待超时，请再按一次 Enter。')
+            return
+        if not self._ops_ready(bind=True):
+            return
+        self._set_armed(True)
+        self.canvas.focus_set()
+        self.log(f'仅底盘已解锁：按住 WASD / QE 开车（{self.gear + 1} 档 {self._gear_rpm(self.gear)} RPM），空格 / Esc 急停。')
+
     def _redraw(self):
         console_theme.redraw(self)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='键盘开车：用键盘控制四轮麦克纳姆小车')
+    parser = argparse.ArgumentParser(description='键盘开车：用键盘控制四轮麦克纳姆小车', allow_abbrev=False)
+    parser.add_argument('--easy',action='store_true',help='统一顺畅控制界面（单入口整合整车/仅底盘/严格OPS50/复盘）')
+    parser.add_argument('--ignore-can2',action='store_true',help='仅 OPS50 底盘，禁用全部机构控制')
     parser.add_argument('--ops50',action='store_true',help='要求 EN1 和 50 Hz OPS 双重保护')
     parser.add_argument('--offline',action='store_true',help='只读历史复盘，不枚举或打开串口')
     args = parser.parse_args(argv)
+    if args.ignore_can2 and (not args.ops50 or args.offline):
+        parser.error('--ignore-can2 必须搭配 --ops50，不能搭配 --offline')
     root = tk.Tk()
-    app = App(root, offline=args.offline, fused=args.ops50)
+    app = App(root, offline=args.offline, fused=args.ops50, ignore_can2=args.ignore_can2, easy=args.easy)
     if args.offline:
         root.mainloop()
         return
-    if args.ops50:
+    if args.easy:
+        root.title('智能搬运  |  统一控制界面（四轮 + 机械臂 + OPS 定位）')
+        app.log('统一控制界面已就绪：顶部可切换【整车控制 / 仅底盘控制 / 严格OPS50门禁】，点【连接】后直接按 Enter 解锁，空格 / Esc 急停。')
+        app.track.update(None,False)
+    elif args.ops50:
         root.title('智能搬运  |  整车遥控与 OPS 实时轨迹  ·  EN1 + OPS 50 Hz')
+        if args.ignore_can2:
+            root.title('智能搬运  |  仅底盘 OPS50 · 忽略 CAN2 · 机构控制禁用')
         app.log('默认精细挡。连接自动记录，可点结束记录。蓝色虚线为目标，青色为实际轨迹，偏线正值表示向行进方向左侧偏。')
         app.track.update(None,False)
         app.ops_tab.select()

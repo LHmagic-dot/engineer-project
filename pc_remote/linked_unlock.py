@@ -263,10 +263,20 @@ class LinkedUnlock:
             or getattr(br, "errors", 0) != self.errors
         ):
             return self.cancel("连接或控制状态已变化")
-        if now - self.started >= 12 or not 0 <= now - self.last_tick < 0.25:
+        tick_limit = 1.5 if getattr(app, "easy", False) else 0.25
+        if now - self.started >= 12 or not 0 <= now - self.last_tick < tick_limit:
             return self.cancel("准备超时，请检查反馈后重试")
         self.last_tick = now
-        if not app._joint_neutral():
+        if getattr(app, "easy", False):
+            try:
+                app.canvas.focus_set()
+            except Exception:
+                pass
+            if app.keys.actions() or any(
+                app.mechanisms.key_down(vk) for vk in (ord('J'), ord('K'), ord('L'), 27, 32)
+            ):
+                return self.cancel("请松开方向键和 J/K/L 后再按 Enter")
+        elif not app._joint_neutral():
             return self.cancel("先松开方向键和 J/K/L，回到控制页再按 Enter")
         if not heading_assist.calibrated(app.cfg):
             return self.cancel("需要原轮向、加速度 10 和单轮上限不超过 120 RPM")

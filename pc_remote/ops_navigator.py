@@ -23,8 +23,15 @@ from heading_assist import angle, feedback
 from line_assist import ZERO
 from line_monitor import course, name, project, world_vector
 from ops_display import cadence
+from ops_turn import TurnRunner
 from precision_line import PrecisionLine
 from race_line import MM_PER_RPM_S, request_rpm, valid as race_valid
+from v59_kinematics import (
+    ArmPosture,
+    ChassisDynamicsLimits,
+    compute_arm_coupled_limits,
+    regen_braking_scale,
+)
 from wheel_sync import WheelSync
 
 MIN_SEGMENT_MM = 100.0
@@ -150,6 +157,8 @@ class SegmentRunner:
         max_cross_mm: float = 26.0,
         max_yaw_deg: float = 2.45,
         settle_timeout_s: float = 2.1,
+        arm_posture: ArmPosture | None = None,
+        dynamics: ChassisDynamicsLimits | None = None,
     ):
         self.direction, self.keys = normalize_direction(direction)
         if not math.isfinite(distance_mm) or not (MIN_SEGMENT_MM <= distance_mm <= MAX_SEGMENT_MM):
@@ -161,8 +170,13 @@ class SegmentRunner:
         self.max_cross_mm = max_cross_mm
         self.max_yaw_deg = max_yaw_deg
         self.settle_timeout_s = settle_timeout_s
+        self.arm_posture = arm_posture
+        base_dyn = dynamics if dynamics is not None else ChassisDynamicsLimits()
+        self.dynamics = (
+            compute_arm_coupled_limits(arm_posture, base_dyn) if arm_posture is not None else base_dyn
+        )
 
-        peak_rpm = request_rpm(self.keys)
+        peak_rpm = self._effective_peak_rpm()
         diag_scale = math.sqrt(0.5) if len(self.keys) == 2 else 1.0
         cruise_mm_s = max(60.0, peak_rpm * MM_PER_RPM_S * diag_scale)
         self.time_limit_s = min(MAX_SEGMENT_TIME_S, max(3.5, self.distance_mm / cruise_mm_s * 2.4 + 2.5))
@@ -177,6 +191,67 @@ class SegmentRunner:
         self.tail_poses: deque = deque(maxlen=16)
         self.settled: dict | None = None
         self._cancelled = False
+        self._last_out: dict[str, int] = ZERO.copy()
+        self._last_step_at: float | None = None
+        self.regen_braking_events: int = 0
+
+    def _effective_peak_rpm(self) -> int:
+        base_peak = request_rpm(self.keys)
+        if self.arm_posture is None:
+            return base_peak
+        cap = (
+            self.dynamics.max_translate_rpm
+            if self.keys <= {"forward", "back"}
+            else self.dynamics.max_strafe_rpm
+        )
+        return min(base_peak, cap)
+
+    def _apply_regen_braking_guard(
+        self, now: float, output: dict[str, int], motors: dict
+    ) -> dict[str, int]:
+        """Soften braking deceleration rate when live wheel VBUS climbs toward 28 V."""
+        if self._last_step_at is None:
+            self._last_step_at = now
+            self._last_out = output.copy()
+            return output
+        dt = max(0.005, min(0.10, now - self._last_step_at))
+        self._last_step_at = now
+
+        v_samples = [
+            m.bus_sample[1]
+            for m in motors.values()
+            if getattr(m, "bus_sample", None) is not None
+        ]
+        max_v_mv = max(v_samples) if v_samples else None
+        scale = regen_braking_scale(
+            max_v_mv,
+            soft_v=self.dynamics.regen_soft_v,
+            hard_v=self.dynamics.regen_hard_v,
+        )
+        if scale >= 0.999 and self.arm_posture is None:
+            self._last_out = output.copy()
+            return output
+
+        max_drop = max(1, int(round(self.dynamics.decel_rpm_s * scale * dt)))
+        guarded: dict[str, int] = {}
+        clamped_any = False
+        for w, target in output.items():
+            prev = self._last_out.get(w, 0)
+            # Only soften magnitude reductions (braking); never delay acceleration or sign reversal stops.
+            if prev != 0 and abs(target) < abs(prev) and (target == 0 or prev * target > 0):
+                drop = abs(prev) - abs(target)
+                if drop > max_drop:
+                    new_mag = max(0, abs(prev) - max_drop)
+                    guarded[w] = int(math.copysign(new_mag, prev)) if new_mag else 0
+                    clamped_any = True
+                else:
+                    guarded[w] = target
+            else:
+                guarded[w] = target
+        if clamped_any and scale < 0.999:
+            self.regen_braking_events += 1
+        self._last_out = guarded.copy()
+        return guarded
 
     def cancel(self, now: float, reason: str = "外部中止") -> tuple[dict[str, int], dict[str, int]]:
         self._cancelled = True
@@ -312,6 +387,8 @@ class SegmentRunner:
             self.heading.reset()
             self.sync.reset()
             self.planner.reset(now)
+            self._last_out = ZERO.copy()
+            self._last_step_at = None
             self.origin_counts = {w: x for w, (_, x) in batch.items()}
             self.start_at = now
             self.phase = "running"
@@ -321,6 +398,7 @@ class SegmentRunner:
             return self._fail("自主赛段超时")
 
         peak = request_rpm(self.keys)
+        eff_peak = self._effective_peak_rpm()
         goal = drive.wheel_speeds(*drive.axes_from_actions(self.keys), peak, cfg)
         planned = self.planner.update(goal, now)
         output = self.heading.translate(
@@ -337,6 +415,13 @@ class SegmentRunner:
         )
         if self.heading.reason or self.sync.fault:
             return self._fail(self.heading.reason or self.sync.fault)
+
+        if self.arm_posture is not None:
+            output = {
+                w: max(-eff_peak, min(eff_peak, v))
+                for w, v in output.items()
+            }
+        output = self._apply_regen_braking_guard(now, output, motors)
 
         if (
             abs(self.heading.cross_mm) >= self.max_cross_mm
@@ -380,7 +465,7 @@ class SegmentRunner:
 
 
 class PoseNavigator:
-    """Multi-segment body-frame navigator with inter-segment OPS residual feedback."""
+    """Multi-segment body-frame navigator with optional pre/post OPS yaw alignment."""
 
     def __init__(
         self,
@@ -389,20 +474,30 @@ class PoseNavigator:
         *,
         prefer_cardinal: bool = True,
         replan_between_segments: bool = True,
+        align_start_yaw_deg: float | None = None,
+        target_yaw_deg: float | None = None,
+        arm_posture: ArmPosture | None = None,
+        dynamics: ChassisDynamicsLimits | None = None,
     ):
         self.target_forward_mm = float(forward_mm)
         self.target_left_mm = float(left_mm)
         self.prefer_cardinal = prefer_cardinal
         self.replan_between_segments = replan_between_segments
+        self.align_start_yaw_deg = None if align_start_yaw_deg is None else float(align_start_yaw_deg)
+        self.target_yaw_deg = None if target_yaw_deg is None else float(target_yaw_deg)
+        self.arm_posture = arm_posture
+        self.dynamics = dynamics
 
-        self.phase = "idle"  # idle | running | done | fault | cancelled
+        self.phase = "idle"  # idle | pre_turn | running | post_turn | done | fault | cancelled
         self.fault: str | None = None
         self.start_origin: tuple[int, int] | None = None
         self.start_raw_yaw_mdeg: int | None = None
         self.queue: deque[PlannedSegment] = deque()
         self.residual_mm: tuple[float, float] = (0.0, 0.0)
         self.active: SegmentRunner | None = None
+        self.turner: TurnRunner | None = None
         self.completed_segments: list[dict] = []
+        self.completed_turns: list[dict] = []
 
     def _project_from_start(self, pose) -> tuple[float, float]:
         """Return (forward_mm, left_mm) of `pose` in the mission start body frame."""
@@ -412,6 +507,11 @@ class PoseNavigator:
 
     def cancel(self, now: float, reason: str = "外部中止") -> tuple[dict[str, int], dict[str, int]]:
         self.queue.clear()
+        if self.turner is not None:
+            res = self.turner.cancel(now, reason)
+            if self.turner.phase == "cancelled":
+                self.phase = "cancelled"
+            return res
         if self.active is not None:
             res = self.active.cancel(now, reason)
             if self.active.phase == "cancelled":
@@ -428,6 +528,18 @@ class PoseNavigator:
         )
         self.queue = deque(segs)
         self.residual_mm = res
+
+    def _begin_translations(self, pose) -> None:
+        self.start_origin = pose[3:5]
+        self.start_raw_yaw_mdeg = pose[5]
+        self._load_plan(self.target_forward_mm, self.target_left_mm)
+        if self.queue:
+            self.phase = "running"
+        elif self.target_yaw_deg is not None:
+            self.turner = TurnRunner(self.target_yaw_deg)
+            self.phase = "post_turn"
+        else:
+            self.phase = "done"
 
     def step(
         self,
@@ -451,21 +563,51 @@ class PoseNavigator:
                 self.phase = "fault"
                 self.fault = "起步缺少有效 OPS 位姿"
                 return ZERO.copy(), ZERO.copy()
-            pose = sample[1]
-            self.start_origin = pose[3:5]
-            self.start_raw_yaw_mdeg = pose[5]
-            self._load_plan(self.target_forward_mm, self.target_left_mm)
-            if not self.queue:
-                self.phase = "done"
+            if self.align_start_yaw_deg is not None:
+                self.turner = TurnRunner(self.align_start_yaw_deg)
+                self.phase = "pre_turn"
+            else:
+                self._begin_translations(sample[1])
+                if self.phase == "done":
+                    return ZERO.copy(), ZERO.copy()
+
+        if self.phase in ("pre_turn", "post_turn"):
+            goal, out = self.turner.step(now, cfg, bridge, motors, stopped)
+            if self.turner.phase == "fault":
+                self.phase = "fault"
+                self.fault = self.turner.fault
                 return ZERO.copy(), ZERO.copy()
-            self.phase = "running"
+            if self.turner.phase == "cancelled":
+                if self.turner.settled:
+                    self.completed_turns.append(self.turner.settled)
+                self.phase = "cancelled"
+                return ZERO.copy(), ZERO.copy()
+            if self.turner.phase == "done":
+                settled = self.turner.settled
+                self.completed_turns.append(settled)
+                self.turner = None
+                if self.phase == "pre_turn":
+                    self._begin_translations(settled["end_pose"])
+                else:
+                    self.phase = "done"
+                return ZERO.copy(), ZERO.copy()
+            return goal, out
 
         if self.active is None:
             if not self.queue:
-                self.phase = "done"
+                if self.target_yaw_deg is not None:
+                    self.turner = TurnRunner(self.target_yaw_deg)
+                    self.phase = "post_turn"
+                else:
+                    self.phase = "done"
                 return ZERO.copy(), ZERO.copy()
             nxt = self.queue.popleft()
-            self.active = SegmentRunner(nxt.direction, nxt.distance_mm)
+            self.active = SegmentRunner(
+                nxt.direction,
+                nxt.distance_mm,
+                arm_posture=self.arm_posture,
+                dynamics=self.dynamics,
+            )
 
         goal, out = self.active.step(now, cfg, bridge, motors, stopped)
 
@@ -490,7 +632,11 @@ class PoseNavigator:
                 rem_l = self.target_left_mm - done_l
                 self._load_plan(rem_f, rem_l)
             if not self.queue:
-                self.phase = "done"
+                if self.target_yaw_deg is not None:
+                    self.turner = TurnRunner(self.target_yaw_deg)
+                    self.phase = "post_turn"
+                else:
+                    self.phase = "done"
             return ZERO.copy(), ZERO.copy()
 
         return goal, out

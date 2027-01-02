@@ -268,6 +268,97 @@ class TestCheckAllMotorsReadonly(unittest.TestCase):
         self.assertNotIn("O", fake.sent)
         self.assertTrue(fake.closed_can1)
 
+    def test_cold_boot_yaw_and_uncalibrated_ops50_pass_with_warnings(self):
+        class ColdBootVehicle(FakeVehicleSerial):
+            def _respond(self, cmd: str) -> None:
+                if cmd == "U?":
+                    self._rx_queue.append(
+                        b"U,ok=1,ready=01,armed=0,fault=0,axis=255,token=00000000,seq=0000,"
+                        b"neg=00,pos=00,busy=0,hold=07,vec=07,va=0,vs=0000,vm=00,xhost=1,"
+                        b"yprobe=0,yctrl=3,ymax=5000,uack=1,mix=1,vd=0,jh=1,vp=1,sr=1,js=0,zw=0\r"
+                    )
+                elif cmd == "UT":
+                    self._rx_queue.append(
+                        f"UT,pf=0,cf=0,stop=00,z0=2,z1=2,sv=03,pv=03,s0=0,s1=0,"
+                        f"st0={self._tick - 20},st1={self._tick - 25},pm0=0,pn0=0,pt0={self._tick - 20},"
+                        f"pm1=0,pn1=0,pt1={self._tick - 25},ys=0,yf=0,yv=0,yp=0,yvel=0,yt=0,yrx=0,"
+                        f"ymode=0,ymv=0\r".encode("ascii")
+                    )
+                elif cmd.startswith("P2"):
+                    tok = cmd[2:]
+                    self._ops_seq = (self._ops_seq + 3) & 0xFFFF
+                    self._ops_frames += 3
+                    ops_tick = self._ops_frames * 20
+                    body = (
+                        f"OP2,{tok},{ops_tick + 10},{ops_tick},{self._ops_seq},"
+                        f"0,0,0,0,9500,0,0,0,0,1,0,0,1,{self._ops_frames},0,0,0,0,0"
+                    )
+                    self._rx_queue.append(_crc_frame(body))
+                else:
+                    super()._respond(cmd)
+
+        fake = ColdBootVehicle(vbus_v=23.2)
+        res = chk.run_readonly_check(fake, sleep_fn=lambda _: None)
+        self.assertTrue(res["overall_ok"], res["errors"])
+        self.assertTrue(res["motors"]["DM_J4310"]["ok"])
+        self.assertTrue(res["ops50"]["ok"])
+        self.assertFalse(res["ops50"]["cal"])
+        self.assertTrue(any("冷启动" in w for w in res["warnings"]))
+        self.assertTrue(any("尚未校准" in w for w in res["warnings"]))
+
+
+class ChassisSurvey(unittest.TestCase):
+    class Vehicle(FakeVehicleSerial):
+        def _respond(self, cmd):
+            if cmd.startswith("T") and cmd.endswith("002246B"):
+                self._rx_queue.append(f"T00000{cmd[6]}004245DC06B\r".encode())
+            else:
+                super()._respond(cmd)
+
+    def run_check(self, fake):
+        now = [0.]
+        def sleep(dt):
+            now[0] += dt
+        with patch.object(chk.time, "monotonic", lambda: now[0]):
+            report = chk.run_readonly_check(fake, ignore_can2=True, sleep_fn=sleep)
+        self.assertTrue(report["mcu"]["can1_closed"])
+        self.assertEqual(fake.sent[-2:], ["C","E"])
+        for cmd in fake.sent:
+            self.assertRegex(cmd, r"^(?:V|L3|E|U\?|UF\?|UL\?|C|S6|O|L\?|LG|P2[0-9A-F]{4}|T00000[1-4]002(?:24|35|36)6B)$")
+        return report
+
+    def test_scoped_survey(self):
+        res = self.run_check(self.Vehicle(can2_esr=0x09000020))
+        self.assertTrue(res["overall_ok"], res)
+        self.assertTrue(res["warnings"])
+        for key in ("ID5","ID6","DM_J4310"):
+            self.assertTrue(res["motors"][key]["skipped"])
+        self.assertEqual(res["motors"]["ID1"]["mv"], 24000)
+        self.assertGreaterEqual(res["ops50"]["frames"], 500)
+
+    def test_no_pass_for_missing_wheel_or_ops_gap(self):
+        self.assertFalse(self.run_check(self.Vehicle(missing_wheel=2))["overall_ok"])
+        class Gap(self.Vehicle):
+            def _respond(self, cmd):
+                if cmd.startswith("P2") and self._ops_seq == 130:
+                    self._ops_seq += 1
+                super()._respond(cmd)
+        self.assertFalse(self.run_check(Gap())["overall_ok"])
+
+    def test_optional_voltage_cannot_mask_low_voltage(self):
+        class Supply(self.Vehicle):
+            def _respond(self, cmd):
+                if cmd == "T000003002246B":
+                    if low:
+                        self._rx_queue.append(b"T000003004244E1F6B\r")
+                else:
+                    super()._respond(cmd)
+        for low in (False, True):
+            with self.subTest(low=low):
+                report = self.run_check(Supply())
+                self.assertEqual(report["overall_ok"], not low)
+                self.assertEqual(bool(report["warnings"]), not low)
+
 
 if __name__ == "__main__":
     unittest.main()
