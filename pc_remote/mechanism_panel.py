@@ -12,6 +12,11 @@ from linked_unlock import bus_voltage, supply_problem
 
 KEYBOARD_AXIS_EFFORTS=(3500,150,150)
 LINK_AXIS_EFFORTS=(650,130,130)
+COMPETITION_EFFORTS = {
+    'fine': (3000, 200, 200),
+    'linked': (8500, 600, 600),
+    'original': (14000, 1000, 1000),
+}
 
 def keyboard_client(write,before_start,on_link_timeout=None):
     client=ParallelClient(write,before_start,axis_efforts=KEYBOARD_AXIS_EFFORTS,keyboard_hold=True)
@@ -64,21 +69,28 @@ class MechanismPanel:
         if not getattr(app, 'ignore_can2', False):
             app.root.after(20,self.tick)
     def apply_speed_profile(self):
-        limited = manual(self.app.bridge) and getattr(self.app, "speed_profile", "linked") != "original"
-        self.parallel.axis_efforts = LINK_AXIS_EFFORTS if limited else KEYBOARD_AXIS_EFFORTS
+        profile = getattr(self.app, "speed_profile", "linked")
+        limited = manual(self.app.bridge) and profile != "original"
+        if (self.parallel.status or {}).get('ymax') == 15000:
+            self.parallel.axis_efforts = COMPETITION_EFFORTS.get(profile, COMPETITION_EFFORTS['fine'])
+        else:
+            self.parallel.axis_efforts = LINK_AXIS_EFFORTS if limited else KEYBOARD_AXIS_EFFORTS
         if self.window is not None and self.window.winfo_exists():
             self.speed_text.set(self._speed_hint())
 
     def _speed_hint(self):
         yaw, lift, extend = self.parallel.axis_efforts
+        competition = (self.parallel.status or {}).get('ymax') == 15000
+        lift_rpm = lift * 240 / 1000 if competition else lift / 100
+        extend_rpm = extend * 80 / 1000 if competition else extend / 100
         note = "Enter 解锁整车，主页可直接按键" if manual(self.app.bridge) else "Enter 解锁底盘后联动"
-        return (f"回转目标 {yaw / 10000:g} rad/s · 升降 {lift / 100:g} RPM · 伸缩 {extend / 100:g} RPM · {note}\n"
+        return (f"回转目标 {yaw / 10000:g} rad/s · 升降 {lift_rpm:g} RPM · 伸缩 {extend_rpm:g} RPM · {note}\n"
                 "J 回转 / K 升降 / L 伸缩，可同时按住 · Shift + 新按键反向，按住期间方向不变\n"
                 "松开 J 后减速并保持位置 · 切出两个窗口或关闭详情会释放保持\n"
                 "空格 / Esc 全停 · 鼠标单轴松手停 · 无外接行程限位")
 
     def write(self,text):
-        if getattr(self.app, 'ignore_can2', False):
+        if getattr(self.app, 'ignore_can2', False) or getattr(self.app, 'easy_chassis_only', False):
             raise OSError('仅底盘模式禁用机构')
         if self.app.bridge is None or not self.app.bridge.alive or not hasattr(self.app.bridge,'_write'):
             raise OSError('串口未连接')
@@ -119,7 +131,7 @@ class MechanismPanel:
         self.app.emergency_stop(str(exc), chassis_only=(str(exc) == INPUT_EXPIRED))
 
     def stop(self):
-        if getattr(self.app, 'ignore_can2', False):
+        if getattr(self.app, 'ignore_can2', False) or getattr(self.app, 'easy_chassis_only', False):
             return
         if self.preparing_joint():
             self.app.unlock.cancel(stop=False)
@@ -255,6 +267,9 @@ class MechanismPanel:
         self.release_required=False
         if getattr(self.app, 'easy_chassis_only', False):
             return
+        if getattr(self.app,'easy',False) and self.app._manual_pause():
+            self.parallel.sample(set(), False, now)
+            return
         if self.mouse_session:
             if self.key_down(32) or self.key_down(27):
                 self.app.emergency_stop('键盘全停，松开鼠标后重新操作')
@@ -282,7 +297,7 @@ class MechanismPanel:
             return self.app.reverse_hint.sample(c.values,now,
                 waiting=status.get('zw',0) if same else 0,received=c.status_at)
     def open(self):
-        if getattr(self.app, 'ignore_can2', False):
+        if getattr(self.app, 'ignore_can2', False) or getattr(self.app, 'easy_chassis_only', False):
             return
         if getattr(self.app,"speed_profile","")=="race":
             self.app.log("赛速已锁定三轴，先锁车并切回精细挡再打开机构详情。")
@@ -393,6 +408,9 @@ class MechanismPanel:
         except (OSError,AttributeError,tk.TclError):safe=False
         if not safe:self.stop()
     def check_focus(self):
+        if (getattr(self.app,'easy',False) and self.app._manual_pause()
+                and not self.mouse_session and self.client.intent is None):
+            return
         if self.preparing_joint() and self.app._joint_neutral():
             return
         if self.window is not None and self.window.winfo_exists():
@@ -686,7 +704,10 @@ class MechanismPanel:
             self.last_status = entry
             self.client.receive(entry[1], entry[0])
             same_poll = manual(bridge) and self.app.armed and not self.mouse_session
+            previous = (self.parallel.status or {}).get('ymax')
             self._receive_axis(entry, status=True, same_poll=same_poll)
+            if previous != (self.parallel.status or {}).get('ymax'):
+                self.apply_speed_profile()
         if ack_new:
             self.last_ack = ack
             self.client.receive(ack[1], ack[0])
@@ -737,7 +758,7 @@ class MechanismPanel:
             return
         started=time.monotonic()
         try:
-            bridge=self.app.bridge
+            bridge=None if getattr(self.app,'easy_chassis_only',False) else self.app.bridge
             if bridge is not self.bridge:
                 self._save_fault(time.monotonic(),force=True)
                 self._lift_request=None

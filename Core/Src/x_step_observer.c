@@ -1,4 +1,5 @@
 #include "x_step_observer.h"
+#include "competition_arm.h"
 
 void XO_Reset(XO_State *state) {
     *state = (XO_State){0};
@@ -25,7 +26,9 @@ void XO_Update(XO_State *state, uint32_t magnitude, bool negative, uint32_t at) 
     unsigned closest = 0u;
     for (unsigned i = 0; i < state->count; ++i) {
         const uint32_t age = (uint32_t)(at - state->at[i]);
-        if (age >= 250u && age < closest_age) {
+        /* A 250 ms window can retain 17.5 RPM of obsolete speed on a
+         * 140 RPM/s braking ramp. Use the latest separated encoder pair. */
+        if (age >= (RC_COMPETITION_ARM ? 50u : 250u) && age < closest_age) {
             closest_age = age;
             closest = i;
         }

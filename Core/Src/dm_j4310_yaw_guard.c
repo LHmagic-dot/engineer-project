@@ -262,7 +262,7 @@ static bool plan_writes(DM_Controller *m){
   /* On a retry the discovery pass used this slot for the raw register. */
   uint32_t observed=m->wanted[i];
   switch(writes[i]){
- case 0x16:m->wanted[i]=bits(1);break;
+ case 0x16:m->wanted[i]=bits(DM_FEEDBACK_RANGE_RAD_S);break;
  case 3:m->wanted[i]=bits(fminf(m->current_limit,m->config.current_fraction));break;
  case 9:m->wanted[i]=DM_TIMEOUT_COUNTS;break;
  case 4:m->wanted[i]=bits(DM_HIGH_SPEED_ENABLED?DM_NATIVE_ACCEL_SETTING:fminf(m->native_accel,DM_NATIVE_ACCEL_SETTING));break;

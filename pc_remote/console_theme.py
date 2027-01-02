@@ -129,12 +129,13 @@ def update_controls(a):
         reconfigure(a.easy_mode_select,state='disabled' if connected else 'readonly')
     reconfigure(a.btn_conn,text='断开' if connected else '连接',
                 style='Soft.TButton' if connected else 'Main.TButton')
+    pending = a.unlock.pending or bool(getattr(a,'_easy_pending',None))
     reconfigure(a.btn_arm,text='锁定驾驶   Enter' if a.armed else
-                '取消准备   Enter' if a.unlock.pending else '解锁驾驶   Enter',
+                '取消准备   Enter' if pending else '解锁驾驶   Enter',
                 state='normal' if connected else 'disabled',
-                bg='#ab5802' if a.armed or a.unlock.pending else BLUE if connected else '#dce5ef')
+                bg='#ab5802' if a.armed or pending else BLUE if connected else '#dce5ef')
     for btn in (a.btn_enable,*a._single_buttons):
-        reconfigure(btn,state='disabled' if not connected or live or a.speed_profile=='race' or getattr(a,'ignore_can2',False) else 'normal')
+        reconfigure(btn,state='disabled' if not connected or live or a.speed_profile=='race' or getattr(a,'ignore_can2',False) or getattr(a,'easy_chassis_only',False) else 'normal')
     reconfigure(a.btn_mark,state='normal' if a.recorder and a.recorder.snapshot()['accepting'] else 'disabled')
 
 SHORTCUTS='WASD 移动      Q / E 旋转      J K L 机构      1 / 2 / 3 换挡'
@@ -296,7 +297,10 @@ def redraw(a):
     elif getattr(a,'ignore_can2',False):
         axis_rates='仅底盘 · 机构控制关闭'
     elif preview or ops_guard.manual(a.bridge):
-        axis_rates=f'J  {yaw / 10000:g} rad/s      K  {lift / 100:g} RPM      L  {extend / 100:g} RPM'
+        competition = not preview and (a.mechanisms.parallel.status or {}).get('ymax') == 15000
+        lift_rpm = lift * 240 / 1000 if competition else lift / 100
+        extend_rpm = extend * 80 / 1000 if competition else extend / 100
+        axis_rates=f'J  {yaw / 10000:g} rad/s      K  {lift_rpm:g} RPM      L  {extend_rpm:g} RPM'
     if getattr(a.bridge,'ops50',False):
         age=a.lines.zero_age
         warn=age is not None and age>=42

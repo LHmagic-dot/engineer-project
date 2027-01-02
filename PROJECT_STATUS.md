@@ -1,3 +1,31 @@
+# 项目任务进度（2027-01-02 16:25，北京时间）
+
+## 同步记录：20270102-r11（部分同步）
+
+来源：本地 main `4bd6bb858eaf5c66c15534d4ce2011f00eb1b31e`。以下为清单报告，Dot 未独立重跑测试、烧录或操作硬件。伸缩轴仍触发保护停机；横移、多速定位、三轴伺服指标来自离线测试，不代表已通过全部实车验收。
+
+### 2027-01-02 16:12（北京时间）— 第11轮：比赛级三轴提速固件实机验证 + 左右横移防打滑 + 全速度段二维闭环定位 + 三轴闭环伺服
+- **STM32 比赛级三轴提速固件与实机微调验证（Codex `a55dffe`，已审查合并）**：
+  - 新增 `RC_COMPETITION_ARM=ON` 配置（`Core/Inc/competition_arm.h` 及 `CMakeLists.txt`、`board_CAN2_...h`、`dm_j4310_yaw_guard.h/.c`、`mechanism_app.c`、`mechanism_parallel.c`、`mechanism_port.c`、`x_step_observer.c`、`x_step_tracker.c`），同时保持默认 `#ifndef RC_COMPETITION_ARM` 为 0 以确保既有 45+ 项历史 C 单测零回归，并新增 `tests_offline/test_competition_arm.c` 与 `tests_offline/test_competition_arm.py`。
+  - 解除原 `0.065 rad/s / 1.3 RPM` 爬行限制：新固件上报 `ymax=15000`，上位机 `mechanism_panel.py`、`mechanism_client.py`、`parallel_client.py`、`console_theme.py` 按驾驶模式自动提供三档比赛速度：
+    - `精细`（对位）：回转 `0.30 rad/s`（`17.2 °/s`）、升降 `48 RPM`、伸缩 `16 RPM`；
+    - `联动`（常规）：回转 `0.85 rad/s`（`48.7 °/s`）、升降 `144 RPM`、伸缩 `48 RPM`；
+    - `原挡`（比赛高速）：回转 `1.40 rad/s`（`80.2 °/s`）、升降 `240 RPM`、伸缩 `80 RPM`。
+  - 修正低速步进纹波误报与减速制动包络，两次烧录完成 512 KiB 全片回读校验。`COM9` 实机验证（底盘 0 RPM 失能）：
+    - 回转 `DM-J4310` 往返峰值 `0.508 / 0.500 rad/s`，回原点净误差 **`0.000°`**，无故障；
+    - 升降 `ID5` 往返峰值 **`28.3 / 33.0 RPM`**（原 1.3 RPM 的 25 倍），无故障；
+    - 伸缩 `ID6` 核实原始回包：静态母线 `23.105 V`、故障前相电流已达 `599 mA`（`CAN1/CAN2 ESR=00000000`），但实际转速 `0 RPM`、编码器最大仅转动 `0.1°`，在 `se1=10.476° > 8.445°` 触发 `PORT_FAULT (fr=2, fa=2)` 安全停机，未强行施力；测试结束后四轮失能、已发 `US` 停回转且 `CAN1` 已关桥（`FLAGS=00000001`）。
+  - 续跑补充修复（Codex `9c257b1` + `keyboard_drive.py` 惰性兜底）：修复 `tests_offline/test_fine_cruise.py` 无头回放初始化缺失 `strafe_stabilizer` 的兼容问题，并在独立目录与合并版上均通过全量离线回归。
+- **左右横移防打滑与全速度段二维位置控制（Antigravity `fb4bb82` / `57ff9a8`）**：
+  - 新增 `pc_remote/strafe_stabilizer.py` + `tests_offline/test_strafe_stabilizer.py`（3/3 PASS）并接入 `keyboard_drive.py` `--easy` 模式 `A / D` 左右平移：全挡位（12–80 RPM）S 曲线静摩擦预载起步、非阻塞 OPS `OP1/OP2` 实时横移纠偏、打滑降速保抓地及对角抓地比在线学习。
+  - 新增 `pc_remote/multi_speed_navigator.py` + `tests_offline/test_multi_speed_navigator.py`（2/2 含 6 组多速场景 PASS）：支持 2–2200 mm 任意距离与 `FINE (14 RPM) / STATION (32 RPM) / CRUISE (56 RPM) / RACE (80/66 RPM)` 四档比赛速度的二维 `(x, y, yaw)` 闭环定位，在 35% 横移打滑不对称仿真下各速度段停稳误差均 **≤ 1.5 mm**。
+  - 新增 `pc_remote/arm_servo.py` + `tests_offline/test_arm_servo.py`（2/2 PASS）：三轴闭环多速定位伺服，90° 回转 + 120 mm 升降 + 150 mm 伸缩全行程 < 4.5 s 零过冲到位（回转 ±0.17° / 升降 ±0.20 mm / 伸缩 ±0.25 mm），内置软件行程软限位。
+- **全量离线回归 PASS**：C + Python + 历史回放全部通过。
+
+**发布范围**：本轮 25 个获准源码、测试与使用说明文件；`tests_offline/test_fine_cruise.py` 仍按既往排除项保留本地，`collab/HANDOFF.md` 内部协作看板仍待用户确认公开范围。其余原始日志、固件二进制、私人配置等均不上传；未记录全量同步回执。
+
+---
+
 # 项目任务进度（2027-01-02 15:00，北京时间）
 
 ## 同步记录：20270102-r10（部分同步）

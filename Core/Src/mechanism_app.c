@@ -418,7 +418,7 @@ bool Mechanism_Command(const char *s,unsigned n){
  else if(n==29&&s[1]=='V'){
   uint32_t t=0,seq=0,v[3]={0};int16_t values[3];bool valid=hex(s+2,8,&t)&&hex(s+10,4,&seq)&&t==token;
   for(unsigned a=0;a<3;a++){
-   unsigned at=14+5*a;valid=valid&&(s[at]=='+'||s[at]=='-')&&hex(s+at+1,4,&v[a])&&v[a]<=(a==MR_YAW?MR_YAW_MAX_EFFORT:250u);
+   unsigned at=14+5*a;valid=valid&&(s[at]=='+'||s[at]=='-')&&hex(s+at+1,4,&v[a])&&v[a]<=(a==MR_YAW?MR_YAW_MAX_EFFORT:RC_PARALLEL_STEP_MAX);
    values[a]=valid?(int16_t)(s[at]=='-'?-(int)v[a]:(int)v[a]):0;
   }
   if(valid)ok=PV_Command(&parallel,(uint16_t)seq,values,now);

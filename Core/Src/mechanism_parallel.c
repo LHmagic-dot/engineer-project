@@ -49,7 +49,7 @@ bool PV_Command(PV_State *s,uint16_t seq,const int16_t value[3],uint32_t now){
  }else
 #endif
  if(s->have_sequence&&(!delta||delta>=0x8000u))return false;
- for(unsigned a=0;a<3;a++){int limit=a==MR_YAW?MR_YAW_MAX_EFFORT:250;if(value[a]<-limit||value[a]>limit)return false;}
+ for(unsigned a=0;a<3;a++){int limit=a==MR_YAW?MR_YAW_MAX_EFFORT:RC_PARALLEL_STEP_MAX;if(value[a]<-limit||value[a]>limit)return false;}
  /* MP_Service runs before PV_Poll. Accept the stop edge now so a
   * just-enabled J cannot transmit its first speed after key-up. This
   * path never dispatches a nonzero target or advances the K/L cursor. */
@@ -92,9 +92,19 @@ static void step_blend(PV_State *s,unsigned a,float goal,uint32_t now){
   r->from=s->dispatched[a];r->goal=goal;r->at=now;
  }
  const float span=fabsf(goal-r->from);
+#if RC_COMPETITION_ARM
+ /* Integrate a trapezoidal acceleration with rounded 10% edges. The
+  * middle slope never exceeds the matching driver acceleration. */
+ const float rpm10=a==MR_LIFT?RC_LIFT_SPEED_LIMIT_RPM10:RC_EXTEND_SPEED_LIMIT_RPM10;
+ const float accel=a==MR_LIFT?RC_LIFT_ACCEL_RPM_S:RC_EXTEND_ACCEL_RPM_S;
+ const float duration=fmaxf(goal==0?45.f:65.f,span*rpm10/(9.f*accel));
+ const float u=fminf(1.f,(float)(now-r->at)/duration);
+ const float w=u<.1f?u*u/.18f:u>.9f?1.f-(1.f-u)*(1.f-u)/.18f:(u-.05f)/.9f;
+#else
  const float duration=goal==0?fmaxf(40.f,.47f*span):fmaxf(80.f,.65f*span);
  const float u=fminf(1.f,(float)(now-r->at)/duration);
  const float w=u*u*u*(10.f+u*(6.f*u-15.f));
+#endif
  const float value=r->from+(goal-r->from)*w;
  s->filter[a]=(PV_Filter){value,value,value};
 }
@@ -104,12 +114,12 @@ static bool dispatch_axis(PV_State *s,unsigned a,uint32_t now){
   float goal=s->target[a];if(goal*s->direction[a]<0)goal=0;
   /* The deployed X drivers resolve 0.1 RPM (10 effort units). Do not
    * stretch sub-resolution tails into repeated minimum-speed commands. */
-  float cutoff=a==MR_YAW?.5f:9.5f;
+  float cutoff=(a==MR_YAW||RC_COMPETITION_ARM)?.5f:9.5f;
   bool stopping=goal==0&&fabsf(s->filter[a].x1)<cutoff&&fabsf(s->filter[a].x2)<cutoff&&fabsf(s->filter[a].x3)<cutoff;
   int16_t effort=stopping?0:(int16_t)lroundf(s->filter[a].x3);
   /* Keep the continuous filter, quantize only its output. Without this
    * MP_Output maps even 1/1000 to a full minimum-speed step. */
-  if(a!=MR_YAW&&!stopping){
+  if(!RC_COMPETITION_ARM&&a!=MR_YAW&&!stopping){
    effort=(int16_t)(10*lroundf(s->filter[a].x3*.1f));
    if(!effort&&goal!=0&&fabsf(goal)<10.f&&fabsf(s->filter[a].x3)>=.5f)
     effort=goal>0?10:-10;

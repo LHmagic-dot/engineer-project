@@ -77,6 +77,21 @@ static uint8_t calibration_state,calibration_ack;
 static uint32_t calibration_started,calibration_quiet_since;
 static uint8_t fault_reason,fault_axis;static int16_t fault_speed,fault_command;
 static int16_t step_command_rpm10[2];
+#if RC_COMPETITION_ARM
+/* A falling command reaches the shaft later. Capture the pre-brake
+ * speed once, never extend the allowance on subsequent ramp samples. */
+static uint32_t decel_at[2];
+static int decel_start[2];
+static void note_step_command(unsigned i,int rpm10,uint32_t now){
+ int prior=step_command_rpm10[i];
+ if(!(step_moving&(1u<<i))||prior*rpm10<=0||abs(rpm10)>abs(prior)){
+  decel_start[i]=0;
+ }else if(abs(rpm10)<abs(prior)&&!decel_start[i]){
+  decel_start[i]=abs(prior);
+  decel_at[i]=now;
+ }
+}
+#endif
 static uint8_t step_reference_active;static float step_reference_error[2];
 static XT_State extend_tracker;static XO_State extend_observer;
 static uint8_t stationary_samples[2],pid_write_tx;static uint32_t stationary_at[2];
@@ -152,10 +167,24 @@ static bool step_addressed(unsigned i){
 static bool manual_without_external_limits(unsigned axis){
  return axis<3u && (RC_MANUAL_COMMISSIONING_AXES_MASK&(1u<<axis)) && !neg_pin[axis] && !pos_pin[axis];
 }
+static int step_max(unsigned i){
+#if RC_COMPETITION_ARM
+ return i?RC_EXTEND_SPEED_LIMIT_RPM10:RC_LIFT_SPEED_LIMIT_RPM10;
+#else
+ (void)i;return RC_AXIS_SPEED_LIMIT_RPM10;
+#endif
+}
+static unsigned step_accel(unsigned i){
+#if RC_COMPETITION_ARM
+ return i?RC_EXTEND_ACCEL_RPM_S:RC_LIFT_ACCEL_RPM_S;
+#else
+ (void)i;return RC_AXIS_ACCEL_RPM_S;
+#endif
+}
 static bool step_configured(unsigned i){
  bool verified_limits=(i==0?RC_LIFT_LIMITS_DIRECTION_AND_LOAD_VERIFIED:RC_EXTEND_LIMITS_DIRECTION_AND_LOAD_VERIFIED) && limits_valid(i+1);
  return step_addressed(i) && (verified_limits||manual_without_external_limits(i+1)) &&
- (step_sign[i]==1||step_sign[i]==-1) && RC_AXIS_SPEED_LIMIT_RPM10>0 && RC_AXIS_SPEED_LIMIT_RPM10<=100;
+ (step_sign[i]==1||step_sign[i]==-1) && step_max(i)>0 && step_max(i)<=(RC_COMPETITION_ARM?(i?800:2400):100);
 }
 static bool yaw_configured(void){return (RC_YAW_24V_WIRING_AND_ENVELOPE_VERIFIED && limits_valid(MR_YAW))||manual_without_external_limits(MR_YAW);}
 /* Independent of enable/stop proof: two solicited, separated, recent
@@ -426,7 +455,7 @@ static bool step_reference(unsigned i,int *rpm10,uint32_t now){
  };
  int16_t output=0;
  XT_Result result=XT_Update(&extend_tracker,&sample,step_sign[1],(int16_t)*rpm10,
-                             RC_AXIS_SPEED_LIMIT_RPM10,now,&output);
+                             step_max(i),now,&output);
  step_reference_error[1]=extend_tracker.error_deg;
  if(result!=XT_OK){
   step_reference_active&=(uint8_t)~2u;
@@ -474,12 +503,22 @@ bool MP_Output(void *context,unsigned axis,int16_t effort){
    if((step_stop_sent&(1u<<i))&&(uint32_t)(now-stop_retry[i])<50u)return true;
    stop_retry[i]=now;return step_stop(i);
   }
-  int rpm10=(int)effort*RC_AXIS_SPEED_LIMIT_RPM10/1000;
+  if(effort < -1000 || effort > 1000)return false;
+  int rpm10=(int)effort*step_max(i)/1000;
   if(!rpm10)rpm10=effort<0?-1:1;
   if(!step_reference(i,&rpm10,now))return false;
   CanFrame_t f={.id=(uint32_t)step_id[i]<<8,.ext=1,.dlc=8};
-  if(!AF_ZdtXSpeed((int16_t)(rpm10*step_sign[i]),RC_AXIS_ACCEL_RPM_S,f.data))return false;
-  bool sent=can2_send(&f,step_id[i],false);if(sent){if(!(step_moving&(1u<<i)))step_run_at[i]=now;step_moving|=(uint8_t)(1u<<i);step_command_rpm10[i]=(int16_t)rpm10;}return sent;
+  if(!AF_ZdtXSpeed((int16_t)(rpm10*step_sign[i]),step_accel(i),f.data))return false;
+  bool sent=can2_send(&f,step_id[i],false);
+  if(sent){
+#if RC_COMPETITION_ARM
+   note_step_command(i,rpm10,now);
+#endif
+   if(!(step_moving&(1u<<i)))step_run_at[i]=now;
+   step_moving|=(uint8_t)(1u<<i);
+   step_command_rpm10[i]=(int16_t)rpm10;
+  }
+  return sent;
  }
  unsigned i=axis-3;uint16_t pulse;
  if(!pwm_ready||servo_kind[i]!=1)return effort==0;
@@ -729,8 +768,25 @@ static void pid_receive(const CanFrame_t *f,uint32_t now){
   if(pid_unverified&&pid_write_ack&&!pid_write_waiting&&pid_axis==2&&pid_values[0]==126640&&pid_values[1]==126640&&pid_values[2]==pid_expected_vkp&&pid_values[3]==pid_expected_ki)pid_unverified=false;
  }
 }
-static int step_speed_limit(unsigned i){
+static int step_speed_limit(unsigned i,int rpm10){
+ (void)rpm10;
+#if RC_COMPETITION_ARM
+ int ceiling=step_max(i)*11/10;
+ int limit=abs(step_command_rpm10[i])*5/4+100;
+ /* One 39 ms dispatch period plus 11 ms transport allowance. Compare
+  * against the decelerating reference, never against measured overspeed.
+  * 0.1 RPM per ms = 100 RPM/s. Absolute ceiling applies throughout. */
+ uint32_t age=HAL_GetTick()-decel_at[i];
+ if(decel_start[i]&&age<1500u&&rpm10*step_command_rpm10[i]>0){
+  int drop=age>50u?(int)((age-50u)*step_accel(i)/100u):0;
+  int braking=decel_start[i]-drop+60;
+  if(braking>limit)limit=braking;
+ }
+ if(limit<150)limit=150;
+ return limit<ceiling?limit:ceiling;
+#else
  int limit=3*abs(step_command_rpm10[i])+10;if(limit<40)limit=40;if(limit>100)limit=100;return limit;
+#endif
 }
 static void step_speed_fault(unsigned i,int16_t rpm10){
  if(!port_fault){fault_reason=1;fault_axis=(uint8_t)(i+1);fault_speed=rpm10;fault_command=step_command_rpm10[i];}
@@ -787,7 +843,7 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
    if(i==1){
     XO_Update(&extend_observer,diag_pos_mag[i],diag_pos_negative[i]!=0,now);
     if(RC_EXTEND_HOST_TRACKING_ENABLED&&(step_moving&2u)&&extend_observer.valid&&
-       abs(extend_observer.rpm10)>step_speed_limit(i))step_speed_fault(i,extend_observer.rpm10);
+       abs(extend_observer.rpm10)>step_speed_limit(i,extend_observer.rpm10))step_speed_fault(i,extend_observer.rpm10);
    }
   }
   int16_t rpm10;
@@ -806,16 +862,22 @@ static void step_receive(const CanFrame_t *f,uint32_t now){
     parked_speed|=bit;parked_speed_at[i]=diag_speed_at[i];
    }
    diag_speed_rpm10[i]=rpm10;diag_speed_at[i]=now;diag_speed_valid|=bit;
-   if((parallel_monitor||(i==1&&RC_EXTEND_HOST_TRACKING_ENABLED))&&(step_moving&(1u<<i))){
+   if((RC_COMPETITION_ARM||parallel_monitor||(i==1&&RC_EXTEND_HOST_TRACKING_ENABLED))&&(step_moving&(1u<<i))){
     /* Keep an immediate absolute ceiling; sustained ID6 overspeed is measured
        from position above, rather than an isolated native velocity impulse. */
-    int limit=(i==1&&RC_EXTEND_HOST_TRACKING_ENABLED)?RC_AXIS_SPEED_LIMIT_RPM10:step_speed_limit(i);
+    int limit=(!RC_COMPETITION_ARM&&i==1&&RC_EXTEND_HOST_TRACKING_ENABLED)?step_max(i):step_speed_limit(i,rpm10);
     if(abs(rpm10)>limit)step_speed_fault(i,rpm10);
    }
    if(step_stopping&(1u<<i)){
     if(rpm10)zero_samples[i]=0;
     else if((uint32_t)(now-stop_started[i])>=100u && (uint32_t)(now-stop_started[i])<0x80000000u && (!zero_samples[i]||(uint32_t)(now-zero_at[i])>=40u)){
-     zero_at[i]=now;if(++zero_samples[i]>=2)step_stopping&=(uint8_t)~(1u<<i);
+     zero_at[i]=now;
+     if(++zero_samples[i]>=2){
+      step_stopping&=(uint8_t)~(1u<<i);
+      /* Clear the live setpoint only after two independent stop proofs.
+       * The latched fault_command remains available for diagnosis. */
+      if(RC_COMPETITION_ARM)step_command_rpm10[i]=0;
+     }
     }
    }
   }
@@ -1041,10 +1103,10 @@ void MP_Service(uint32_t now){
   }
  }
  __HAL_CAN_CLEAR_FLAG(&mechanism_can2,CAN_FLAG_FOV0);
- if(parallel_monitor||RC_EXTEND_HOST_TRACKING_ENABLED){
-  for(unsigned i=0;i<2;i++)if((parallel_monitor||(i==1&&RC_EXTEND_HOST_TRACKING_ENABLED))&&(step_moving&(1u<<i))&&(uint32_t)(now-step_run_at[i])>=400u &&
+ if(RC_COMPETITION_ARM||parallel_monitor||RC_EXTEND_HOST_TRACKING_ENABLED){
+  for(unsigned i=0;i<2;i++)if((RC_COMPETITION_ARM||parallel_monitor||(i==1&&RC_EXTEND_HOST_TRACKING_ENABLED))&&(step_moving&(1u<<i))&&(uint32_t)(now-step_run_at[i])>=(RC_COMPETITION_ARM?150u:400u) &&
    (!(diag_speed_valid&(1u<<i))||!(diag_pos_valid&(1u<<i))||
-    (uint32_t)(now-diag_speed_at[i])>=300u||(uint32_t)(now-diag_pos_at[i])>=300u))port_fault=true;
+    (uint32_t)(now-diag_speed_at[i])>=(RC_COMPETITION_ARM?150u:300u)||(uint32_t)(now-diag_pos_at[i])>=(RC_COMPETITION_ARM?150u:300u)))port_fault=true;
  }
  invalidate_extend_preparation(now);
  if(port_fault){step_prepared=0;MP_StopAll();}

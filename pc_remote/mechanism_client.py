@@ -37,7 +37,7 @@ def parse_status(line):
         if result['mix'] and result['uack']!=1:return None
         if result['vd'] and (not result['mix'] or raw.get('va')!='1'):return None
         if result['uack'] not in (0,1):return None
-        if result['ymax'] not in (1000,5000):return None
+        if result['ymax'] not in (1000,5000,15000):return None
         if not 0<=result['yprobe']<=300:return None
         if result['xhost'] not in (0,1):return None
         if not 0<=result['hold']<=7:return None

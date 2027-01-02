@@ -59,7 +59,8 @@ class ParallelClient:
         # While active, vm also includes an axis waiting for its zero-speed
         # proof before a queued restart. Firmware owns that per-axis gate.
         available = s['ready'] | (s['vm'] if self.phase == 'active' else 0)
-        return all(not value or (abs(value)<=(s.get('ymax',1000) if axis==0 else 250) and available & (1 << axis) and
+        step_max = 1000 if s.get('ymax') == 15000 else 250
+        return all(not value or (abs(value)<=(s.get('ymax',1000) if axis==0 else step_max) and available & (1 << axis) and
                    not s['neg' if value < 0 else 'pos'] & (1 << axis))
                    for axis, value in enumerate(self.values))
 
@@ -99,8 +100,12 @@ class ParallelClient:
         s = parse_status(line)
         if s is None:
             return
+        changed = self.status and self.status.get('ymax') != s['ymax']
         self.status = s
         self.status_at = now
+        if changed and self.busy():
+            self.cancel()
+            return
         if not self.busy():
             # A delayed UB acknowledgement must never revive cancelled intent.
             if s['va']:

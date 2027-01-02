@@ -1,4 +1,5 @@
 #include "x_step_tracker.h"
+#include "competition_arm.h"
 
 #include <math.h>
 
@@ -51,7 +52,9 @@ XT_Result XT_Update(XT_State *state, const XT_Sample *sample, int direction,
     }
     const double error = state->reference_deg - measured;
     state->error_deg = (float)error;
-    if (fabs(error) > 6.0) {
+    const double tolerance = RC_COMPETITION_ARM
+        ? fmin(18.0, 6.0 + .015 * fabs((double)requested_rpm10)) : 6.0;
+    if (fabs(error) > tolerance) {
         state->active = false;
         return XT_TRACKING_ERROR;
     }

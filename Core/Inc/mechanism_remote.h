@@ -1,6 +1,7 @@
 #ifndef MECHANISM_REMOTE_H
 #define MECHANISM_REMOTE_H
 #include <stdbool.h>
+#include "competition_arm.h"
 #include <stdint.h>
 #ifndef RC_YAW_HIGH_SPEED_TRIAL
 #define RC_YAW_HIGH_SPEED_TRIAL 0
@@ -11,7 +12,11 @@
 #ifndef RC_YAW_COMMAND_MAX_EFFORT
 #define RC_YAW_COMMAND_MAX_EFFORT 1000
 #endif
-#if RC_YAW_COMMAND_MAX_EFFORT != 1000 && RC_YAW_COMMAND_MAX_EFFORT != 5000
+#if RC_COMPETITION_ARM
+#if RC_YAW_COMMAND_MAX_EFFORT != 15000 || !RC_YAW_HIGH_SPEED_OPERATION
+#error "Competition arm requires the 15000 remote profile"
+#endif
+#elif RC_YAW_COMMAND_MAX_EFFORT != 1000 && RC_YAW_COMMAND_MAX_EFFORT != 5000
 #error "Unsupported yaw command capability"
 #endif
 #if RC_YAW_COMMAND_MAX_EFFORT > 1000 && !(RC_YAW_HIGH_SPEED_TRIAL || RC_YAW_HIGH_SPEED_OPERATION)

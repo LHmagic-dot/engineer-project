@@ -1,6 +1,7 @@
 #ifndef DM_J4310_YAW_GUARD_H
 #define DM_J4310_YAW_GUARD_H
 #include "yaw_point_plan.h"
+#include "competition_arm.h"
 #include "velocity_reference.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -63,10 +64,21 @@ enum {
 #define DM_TRACK_RAD 0.1f
 #define DM_PMAX_MARGIN_RAD 0.5f
 #define DM_TORQUE_LIMIT_NM 1.5f
+#if RC_COMPETITION_ARM
+#define DM_RAW_SPEED_LIMIT_RAD_S 1.95f
+#define DM_COMMAND_LIMIT_RAD_S 1.50f
+#define DM_NATIVE_ACCEL_SETTING .045f
+/* Register 6 is before the verified 10:1 reduction. Register 0x16 is
+ * the magnitude of the signed feedback range, including overspeed. */
+#define DM_NATIVE_MAX_SPEED_SETTING 15.0f
+#define DM_FEEDBACK_RANGE_RAD_S 2.5f
+#else
+#define DM_FEEDBACK_RANGE_RAD_S 1.0f
 #define DM_RAW_SPEED_LIMIT_RAD_S (DM_HIGH_SPEED_ENABLED ? .65f : .15f)
 #define DM_COMMAND_LIMIT_RAD_S (DM_HIGH_SPEED_ENABLED ? .5f : .1f)
 #define DM_NATIVE_ACCEL_SETTING (DM_HIGH_SPEED_ENABLED ? .01875f : .004f)
 #define DM_NATIVE_MAX_SPEED_SETTING (DM_HIGH_SPEED_ENABLED ? 6.0f : 1.2f)
+#endif
 #define DM_TRIAL_TRAVEL_RAD (DM_HIGH_SPEED_ENABLED ? .315f : .12f)
 
 typedef struct {uint16_t id;uint8_t len;uint8_t data[8];} DM_Frame;

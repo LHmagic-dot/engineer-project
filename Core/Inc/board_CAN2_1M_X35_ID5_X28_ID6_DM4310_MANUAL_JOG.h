@@ -30,8 +30,11 @@
 /* Electrical direction pending manual verification, not inferred from CAD. */
 #define RC_LIFT_DIRECTION 1
 #define RC_EXTEND_DIRECTION 1
+#include "competition_arm.h"
+#if !RC_COMPETITION_ARM
 #define RC_AXIS_SPEED_LIMIT_RPM10 100
 #define RC_AXIS_ACCEL_RPM_S 50
+#endif
 /* Stop retains stepper enable; a vertical axis needs a physical anti-drop measure. */
 #define RC_YAW_24V_WIRING_AND_ENVELOPE_VERIFIED 0
 /* User confirmed nameplate 24V variant on 2026-12-03; travel gates remain separate. */
