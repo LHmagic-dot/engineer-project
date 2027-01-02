@@ -308,15 +308,15 @@ static bool init_can2(void){
  __HAL_RCC_GPIOB_CLK_ENABLE();__HAL_RCC_CAN1_CLK_ENABLE();__HAL_RCC_CAN2_CLK_ENABLE();
  GPIO_InitTypeDef g={0};g.Pin=GPIO_PIN_12|GPIO_PIN_13;g.Mode=GPIO_MODE_AF_PP;g.Speed=GPIO_SPEED_FREQ_VERY_HIGH;g.Alternate=GPIO_AF9_CAN2;HAL_GPIO_Init(GPIOB,&g);
  memset(&mechanism_can2,0,sizeof mechanism_can2);
- mechanism_can2.Instance=CAN2;mechanism_can2.Init.Prescaler=RC_CAN2_COMMON_BITRATE==500000u?6u:3u;mechanism_can2.Init.Mode=CAN_MODE_NORMAL;
-#if defined(RC_LIFT_TRACE) && RC_LIFT_TRACE
- /* Keep PCLK1/3/14 and TS1/TS2. Allow up to two time quanta of
-  * resynchronization on the 1 Mbps CAN2 evaluation build only. */
- mechanism_can2.Init.SyncJumpWidth=RC_CAN2_COMMON_BITRATE==1000000u?CAN_SJW_2TQ:CAN_SJW_1TQ;
-#else
- mechanism_can2.Init.SyncJumpWidth=CAN_SJW_1TQ;
-#endif
- mechanism_can2.Init.TimeSeg1=CAN_BS1_11TQ;mechanism_can2.Init.TimeSeg2=CAN_BS2_2TQ;
+ /* 42 MHz / 3 / 14 = 1 Mbps. Sample at 11/14 on CAN2 to avoid the
+  * form errors seen polling ID6 at 12/14. Keep the 500 kbps timing. */
+ const bool fast=RC_CAN2_COMMON_BITRATE==1000000u;
+ mechanism_can2.Instance=CAN2;
+ mechanism_can2.Init.Prescaler=fast?3u:6u;
+ mechanism_can2.Init.Mode=CAN_MODE_NORMAL;
+ mechanism_can2.Init.SyncJumpWidth=fast?CAN_SJW_2TQ:CAN_SJW_1TQ;
+ mechanism_can2.Init.TimeSeg1=fast?CAN_BS1_10TQ:CAN_BS1_11TQ;
+ mechanism_can2.Init.TimeSeg2=fast?CAN_BS2_3TQ:CAN_BS2_2TQ;
  mechanism_can2.Init.ReceiveFifoLocked=ENABLE;mechanism_can2.Init.TransmitFifoPriority=ENABLE;
  mechanism_can2.Init.AutoRetransmission=ENABLE; /* NART=0; CAN1 does the same. */
  if(HAL_CAN_Init(&mechanism_can2)!=HAL_OK)return false;

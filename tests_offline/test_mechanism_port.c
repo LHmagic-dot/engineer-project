@@ -39,8 +39,11 @@ static Timer timer;static struct{uint32_t CFGR;} rcc={1};static CAN_TypeDef can2
 #define CAN_RTR_DATA 0
 #define CAN_MODE_NORMAL 0
 #define CAN_SJW_1TQ 0
-#define CAN_BS1_11TQ 0
-#define CAN_BS2_2TQ 0
+#define CAN_SJW_2TQ 0x01000000u
+#define CAN_BS1_10TQ 0x00090000u
+#define CAN_BS1_11TQ 0x000a0000u
+#define CAN_BS2_2TQ 0x00100000u
+#define CAN_BS2_3TQ 0x00200000u
 #define CAN_FILTERMODE_IDMASK 0
 #define CAN_FILTERSCALE_32BIT 0
 #define CAN_FILTER_FIFO0 0
@@ -145,7 +148,18 @@ int HAL_CAN_AddTxMessage(CAN_HandleTypeDef *h,CAN_TxHeaderTypeDef *t,const uint8
   memcpy(last_frame.data,d,t->DLC);assert(sends<4096);sent_frames[sends++]=last_frame;return 0;
  }return 1;
 }
-int HAL_CAN_Init(CAN_HandleTypeDef *h){assert(h->Instance==CAN2);assert(h->Init.Prescaler==(RC_CAN2_COMMON_BITRATE==500000u?6u:3u));assert(h->Init.AutoRetransmission==ENABLE);init_count++;return fail_init?1:0;}
+int HAL_CAN_Init(CAN_HandleTypeDef *h){
+ assert(h->Instance==CAN2);
+ const bool fast=RC_CAN2_COMMON_BITRATE==1000000u;
+ assert(fast||RC_CAN2_COMMON_BITRATE==500000u);
+ assert(h->Init.Prescaler==(fast?3u:6u));
+ assert(h->Init.SyncJumpWidth==(fast?CAN_SJW_2TQ:CAN_SJW_1TQ));
+ assert(h->Init.TimeSeg1==(fast?CAN_BS1_10TQ:CAN_BS1_11TQ));
+ assert(h->Init.TimeSeg2==(fast?CAN_BS2_3TQ:CAN_BS2_2TQ));
+ assert(h->Init.AutoRetransmission==ENABLE);
+ init_count++;
+ return fail_init?1:0;
+}
 int HAL_CAN_Start(CAN_HandleTypeDef *h){(void)h;return 0;}
 int HAL_CAN_Stop(CAN_HandleTypeDef *h){(void)h;return 0;}
 int HAL_CAN_ConfigFilter(CAN_HandleTypeDef *h,CAN_FilterTypeDef *f){assert(h->Instance==CAN2);assert(f->FilterBank>=14&&f->SlaveStartFilterBank==14);filters[filter_count++%3]=*f;return 0;}

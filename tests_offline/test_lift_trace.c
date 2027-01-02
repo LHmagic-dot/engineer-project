@@ -1,5 +1,4 @@
 /* No hardware. Real application plus simulated CAN mailboxes, timers and UART. */
-#define CAN_SJW_2TQ 0x01000000u
 #define STOP_INTEGRATION_ENTRY lift_stop_integration
 #include "test_mechanism_stop_integration.c"
 #undef STOP_INTEGRATION_ENTRY
@@ -67,7 +66,7 @@ int main(int argc,char **argv){
  if(argc!=1)return 1;
  verify_speed_decoder();
  now=1000;boot_idle();
- assert(mechanism_can2.Init.SyncJumpWidth==CAN_SJW_2TQ&&mechanism_can2.Init.TimeSeg1==CAN_BS1_11TQ&&mechanism_can2.Init.TimeSeg2==CAN_BS2_2TQ&&mechanism_can2.Init.Prescaler==3);
+ assert(mechanism_can2.Init.SyncJumpWidth==CAN_SJW_2TQ&&mechanism_can2.Init.TimeSeg1==CAN_BS1_10TQ&&mechanism_can2.Init.TimeSeg2==CAN_BS2_3TQ&&mechanism_can2.Init.Prescaler==3);
  unsigned initial=sends;
  ask("UL?");
  assert(!strncmp(app_reply,"UL,ok=1,id=0,",13));
