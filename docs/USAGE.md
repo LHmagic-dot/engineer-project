@@ -27,6 +27,16 @@
 & D:\python\python.exe -I -B -X utf8 .\tools\check_all_motors_readonly.py --port COM9
 ```
 
+### 仅检查底盘与 OPS50
+
+在有效门禁下运行以下只读命令。默认的全车体检仍会在 CAN2 错误锁存时中止。
+
+```powershell
+& D:\python\python.exe -I -B -X utf8 .\tools\check_all_motors_readonly.py --port COM9 --ignore-can2 --json
+```
+
+此选项把 CAN2 的 ESR 锁存记为警告，跳过 ID5、ID6、回转电机和回转电压查询。主控忙、已解锁或 CAN1 故障仍会阻止开桥。四轮分别读取零速、编码器和可选的 0x24 电压，电压单位为 mV。缺少电压回复时会显示警告。程序用主控时间戳和设备序号核验约 10 秒内的 50 Hz 定位流，电脑抽读快照。结束后核对 `C` 应答和 `E` 中的 `FLAGS=00000001`。通过仅代表本次底盘与定位检查通过。
+
 ## 3. 离线全量回归与任务预演（零硬件依赖）
 
 - **全工程 C / Python / 历史回放离线回归**：
@@ -42,7 +52,15 @@
   & D:\python\python.exe -I -B -X utf8 .\tests_offline\test_ops_navigator.py -v
   ```
   - `SegmentRunner(direction, distance_mm)`：无按键自主单段控制，复用 `PrecisionLine.translate()` 与 200 ms OPS + 四轮编码器停稳确认；
-  - `PoseNavigator(forward_mm, left_mm, prefer_cardinal=True)`：默认采用高抓地正交分解（避开弱推进 2 轮斜行）并在段间用实测 OPS 位姿重投影消除前段过冲/偏线残差。
+  - `PoseNavigator(forward_mm, left_mm, prefer_cardinal=True, align_start_yaw_deg=None, target_yaw_deg=None)`：支持起步航向对齐（`TurnRunner`）、高抓地正交分段、段间实测 OPS 位姿残差重投影及终点航向转向。
+- **仅运行 OPS50 原地闭环航向对齐单测（`pc_remote/ops_turn.py`）**：
+  ```powershell
+  & D:\python\python.exe -I -B -X utf8 .\tests_offline\test_ops_turn.py -v
+  ```
+- **仅运行比赛两批任务状态机单测（`pc_remote/competition_mission.py`）**：
+  ```powershell
+  & D:\python\python.exe -I -B -X utf8 .\tests_offline\test_competition_mission.py -v
+  ```
 - **比赛任务码两批 24 条逻辑转移预演**：
   ```powershell
   .\Preview_Task_NO_HARDWARE.ps1 -Code '452+321+254+312'
@@ -50,6 +68,33 @@
 
 ## 4. 上位机遥控与离线轨迹复盘
 
+### 仅底盘模式
+
+双击 `启动_底盘OPS50_忽略CAN2.cmd`，相当于给 `pc_remote/keyboard_drive.py` 同时传入 `--ops50 --ignore-can2`。窗口不会自动连接或解锁。使用前确认现场允许相应操作，机构已独立固定，周围净空且能随时急停。只读授权期间仅使用上一节的体检命令。
+
+- 此模式不查询三轴状态、回转电压或 CAN2 健康度，也不能检测升降、伸缩或回转的意外运动。机构面板、J/K/L 联动和单轮测试禁用。主控独立保护仍可拒绝使能或运动，遇到拒绝应停用并排查。
+- 连接后等待四轮连续零速、编码器停稳和 OPS 零偏更新。四轮提供 0x24 读数时，电压必须完整、新鲜且在 20–28 V 内。无读数时显示未测。只有取得运动授权后才能按 Enter。若首次按键仅请求使能，需等待新反馈后再按 Enter。默认精细挡，松键制动，失焦或空格、Esc 触发停车。运动授权结束前锁定并断开。
+
 - **OPS50 实时遥控与轨迹界面**：双击 `启动_整车遥控_OPS50.cmd`（初始未连接；断开时可点「轨迹复盘与路线」查看历史实测与仿真）。
 - **离线复盘入口**：双击 `启动_离线复盘.cmd`（不访问串口）。
 - **双智能体实时交互监控窗口**：双击 `collab\打开实时交互窗口.cmd`。
+
+## 5. 底盘 OPS50 受控往返试验
+
+### 纯 CAN1 固件
+
+在项目根目录运行 `./Build_Firmware_ONLY_NO_FLASH.ps1 -DisableCAN2` 只生成固件，不烧录。此构建保留 EN1 和 OPS50，关闭升降诊断，并通过零波特率配置跳过 CAN2 外设初始化。三轴不可用，机构必须独立固定。此选项与 `-WithOPS` 互斥。直接用 CMake 配置时，`RC_DISABLE_CAN2=ON` 要求 `RC_ENCODER_MANUAL=ON`、`RC_EN1_OPS=ON`、`RC_LIFT_TRACE=OFF`。重新运行不带参数的构建脚本会恢复常规 CAN2 编译选项，板上固件保持不变。
+
+烧录后核对整片回读，再按第 2 节仅检查底盘与 OPS50。检查 `U?` 中的 `ready=00` 和 `fault=0`。版本号与常规版相同，仅凭版本号无法确认 CAN2 已禁用。
+
+### 选组、启动与中止
+
+在项目根目录执行 `& D:\python\python.exe -I -B -X utf8 .\tools\run_chassis_ops_trial.py` 可离线预览路线。追加 `--probe-only` 需要硬件门禁，只在指定的 COM9 主控上读取版本、能力和诊断锁存，最后发送 C 并用 E 核验关桥。该步骤不打开 CAN1，也不使能电机。
+
+**实跑会自动使能及运动。** 仅在人员撤出、机构固定、现场急停就绪且已测量场地时使用 `--live --clear-mm 前 后 左 右`。四个数分别为从同一起点出发，扣除车身旋转扫掠范围、制动距离和现场安全余量后的车心许可行程，单位为毫米。依次执行前后 600 mm、左右 500 mm、两对对角线各 400 mm、正反 90°。理想轨迹前伸 600 mm、左伸 500 mm、右伸约 283 mm，程序另留 26 mm 偏差余量。600 × 500 mm 场地无法执行全套路线。
+
+可用 `--groups 1 2` 仅选直行与横移。组号 `3A`、`3B` 分别为右前和左前出发的对角线往返，`4` 为转向，须先确认直行与横移制动正常。选组始终按原顺序执行整对，省略时执行全部。每次启动以当前位置为新起点，分组前须复核实际位置、朝向和剩余净空。
+
+脚本先检查诊断锁存，遇到非零 ESR 即退出。四轮模式运行期间不监控机构。使能前须取得四轮 20–28 V 电压、零速、同步编码器和 OPS 静止证明。主控需要约 3 秒静止学习，主机继续观察 400 ms，静止等待上限 9 秒。每段结束后复核停稳，任一保护触发即中止整套试验，不自动返航。轮端电压越界在本次连接内锁存，后续正常读数不能解锁。重复越界须停用并排查供电与驱动器。Ctrl+C 中止时程序尝试发零速、急停、失能并关桥。串口异常或未确认停车时，现场立即急停并核查车辆。
+
+原始串口和逐帧数据保存在 `recordings/<会话>/events.jsonl`。查看 `trial_sample` 的四轮转速、位置、偏线和对角线推进比，查看 `trial_result` 的停稳误差与耗时，故障见 `trial_abort`。推进比由同一时间窗内的 OPS 沿线位移与出力轮推算位移相除得到，低速或样本不足时不据此判定打滑。

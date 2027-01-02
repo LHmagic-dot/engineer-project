@@ -12,7 +12,9 @@
 #define RC_CAN2_PB13_PB12_CONFIRMED 1
 /* User confirmed common 1 Mbit/s and authorized manual motion, 2026-12-02.
  * Do not rewrite any motor's persistent bitrate or mode. */
+#ifndef RC_CAN2_COMMON_BITRATE
 #define RC_CAN2_COMMON_BITRATE 1000000u
+#endif
 /* Explicit supervised-jog permission, NOT a claim of verified travel/limit wiring.
  * No external limit pins are configured for these three axes; time/speed limits,
  * driver feedback, faults and deadman remain enforced. Never use for auto homing. */

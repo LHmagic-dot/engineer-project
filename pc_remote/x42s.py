@@ -30,6 +30,8 @@ class SlcanBridge:
     ops_v2 = ops_supported = ops_trip = encoder_v1 = False
     ops_sample = None
     ops50 = False
+    ignore_can2 = False
+    wheel_trip = None
 
     def __init__(self, port, baud=115200):
         self.port_name = port
@@ -69,6 +71,12 @@ class SlcanBridge:
 
     # ------------------------------------------------------------ low level
     def _write(self, text, *, check=None):
+        if getattr(self, 'ignore_can2', False):
+            # A whole write must consist exclusively of bridge commands, EN1/OPS
+            # polls or single-packet wheel commands. No U*, arbitrary CAN or PID.
+            if not text.endswith('\r') or not all(_CHASSIS_CMD.fullmatch(s)
+                    for s in text[:-1].split('\r')):
+                raise BridgeError('仅底盘模式拒绝非四轮指令')
         data = text.encode('ascii')
         with self._wlock:
             # A wheel refresh and a keyboard action can queue behind each
@@ -255,7 +263,21 @@ class SlcanBridge:
                 self._reply_cv.wait(left)
 
     # ----------------------------------------------------------- public API
-    def open_channel(self, *, require_ops=False, require_drive=False, require_fused=False):
+    def probe_lift_trace(self):
+        """Read the RAM latch before starting a session. Never clear it."""
+        self._checking_ul = True
+        try:
+            return can2_health.identify(self._command('UL?', ('UL,', 'U,'), timeout=.30))
+        finally:
+            self._checking_ul = False
+
+    def open_channel(self, *, require_ops=False, require_drive=False, require_fused=False, ignore_can2=False):
+        if ignore_can2 and (not require_fused or require_ops or getattr(self,'axis_watch',None) is not None
+                            or getattr(self,'can2_health',None) is not None):
+            raise BridgeError('仅底盘模式需要独立的 EN1 + OPS50 连接')
+        if getattr(self, 'ignore_can2', False) and not ignore_can2:
+            raise BridgeError('切换底盘模式需断开重连')
+        self.ignore_can2 = ignore_can2
         self.ops50 = False
         if require_fused:
             require_drive = True
@@ -283,17 +305,18 @@ class SlcanBridge:
             fused_board=capability=='LENC1OPS50'
         if require_fused and not fused_board:
             raise BridgeError('需要 EN1 + OPS 50 Hz 固件，未打开 CAN')
-        if fused_board:
+        if ignore_can2:
+            diag = dict(s.split('=',1) for s in self.diagnostics().split(',')[1:])
+            if (diag.get('FLAGS') != '00000001' or any(diag.get(k) != '00000000'
+                    for k in ('ESR','WEXP','FAILSAFE'))):
+                raise BridgeError('CAN1 状态异常，未开桥')
+        elif fused_board:
             # Probe only after the protected EN1 OPS50 capability. In particular
             # never send C/S6/O to an already failed diagnostic controller.
-            self._checking_ul=True
             try:
-                result=self._command('UL?',('UL,','U,'),timeout=.30)
-                self.can2_health=can2_health.identify(result)
+                self.can2_health = self.probe_lift_trace()
             except ValueError as exc:
                 raise BridgeError(str(exc)) from exc
-            finally:
-                self._checking_ul=False
         if self.ops_trip or getattr(self, 'wheel_timeout', False):
             raise BridgeError('主控已报停车保护，未打开 CAN')
         self._channel_started = True
@@ -344,7 +367,7 @@ class SlcanBridge:
                 # for chassis-only race feedback. EN1 always goes first.
                 query = self.ops_link.request(skip_pending=True)
                 if query is not None:
-                    self._pose_due = time.monotonic() + (.034 if watch is not None else .080)
+                    self._pose_due = time.monotonic() + (.034 if watch is not None or getattr(self,'ignore_can2',False) else .080)
                     self._write(query)
             if watch is not None and self.ops50:
                 query = watch.request()
@@ -385,7 +408,17 @@ class SlcanBridge:
     def alive(self):
         return self._running and not getattr(self, '_write_failure', None)
 
-    def close(self):
+    def close(self, *, verify_closed=False):
+        if verify_closed or (getattr(self,'ignore_can2',False) and self._channel_started):
+            try:
+                self._command('C', '')
+                if 'FLAGS=00000001' not in self.diagnostics().split(','):
+                    raise BridgeError('CAN1 关桥未确认')
+            finally:
+                self._running = False
+                self._reader.join(timeout=.5)
+                self.ser.close()
+            return
         try:
             if self._running and self._channel_started:
                 self._write("C\r")
@@ -424,6 +457,9 @@ def frame_read(code):
 
 
 READ_SPEED, READ_POSITION, READ_STATUS = 0x35, 0x36, 0x3C
+_CHASSIS_CMD = re.compile(
+    r'(?:|V|L\?|L3|LG|C|S6|O|E|P[2E][0-9A-F]{4}|T00000[1-4]00'
+    r'(?:2(?:24|35|36|3C)6B|8683800000001F46B|4FE98006B|5F3AB0[01]006B|7F60[01][0-9A-F]{6}006B))')
 
 
 class MotorState:
@@ -434,6 +470,7 @@ class MotorState:
         self.finish_after = None
         self.zero_pair = (None, None)
         self.rpm = None
+        self.bus_sample = None
         self.position = None        # accumulated counts, signed
         self.position_sample = None # immutable (rx time, counts) for synchronous batches
         self.position_pair = (None, None)  # read-only coast display
@@ -490,8 +527,9 @@ class MotorController:
 
     PERIOD = 0.1
 
-    def __init__(self, bridge, addrs, acc=10, heartbeat_ms=500, log=print):
+    def __init__(self, bridge, addrs, acc=10, heartbeat_ms=500, log=print, *, external_poll=False):
         self.bridge = bridge
+        self.external_poll = external_poll  # One owner of the PE/P2 request tokens.
         self.motors = {a: MotorState(a) for a in addrs}
         self.acc = acc
         self.log = log
@@ -702,9 +740,25 @@ class MotorController:
             return
         code = data[0]
         checksum_ok = data[-1] == CHECK
+        isolated = getattr(getattr(self,'bridge',None), 'ignore_can2', False)
+        if code == 0x24 and isolated:
+            if len(data) == 4 and checksum_ok:
+                mv = int.from_bytes(data[1:3], 'big')
+                # Latch at RX, as for overspeed. A later in-range reply
+                # cannot erase a transient before the next control tick.
+                if not 20000 <= mv <= 28000 and not getattr(self.bridge, 'wheel_trip', None):
+                    self.bridge.wheel_trip = f'ID{m.addr} 轮端电压异常 {mv} mV'
+                m.bus_sample = (time.monotonic(), mv)
+            else:
+                self.bridge.errors += 1
+            return
         if code == READ_SPEED and len(data) == 5 and checksum_ok and data[1] in (0, 1):
             v = (data[2] << 8) | data[3]
             m.rpm = -v if data[1] else v
+            if isolated:
+                from race_observation import WHEEL_TRIP_RPM
+                if v > WHEEL_TRIP_RPM and not getattr(self.bridge,'wheel_trip',None):
+                    self.bridge.wheel_trip = f'ID{m.addr} 轮速 {m.rpm} RPM 超限'
             watch = getattr(getattr(self, 'bridge', None), 'axis_watch', None)
             if watch is not None:
                 watch.wheel_speed(m.addr,m.rpm)
@@ -802,6 +856,9 @@ class MotorController:
                 self.bridge.send(addr << 8, frame_read(READ_POSITION))
         for addr in status:
             self.bridge.send(addr << 8, frame_read(READ_STATUS))
+        if getattr(self.bridge, 'ignore_can2', False) and cycle % 10 == 1:
+            for addr in self.motors:
+                self.bridge.send(addr << 8, frame_read(0x24))
         if retry is not None:
             # Only records that the read was sent. Acceptance still requires
             # an independently validated measurement in _on_frame.
@@ -832,7 +889,8 @@ class MotorController:
                 # Give OP2 a place ahead of the burst of wheel telemetry. A
                 # 10 Hz source and 10 Hz polling can line up a full frame late.
                 guarded = getattr(self.bridge,'ops_v2',False) or getattr(self.bridge,'encoder_v1',False)
-                poll = getattr(self.bridge, 'poll_ops', None) if guarded else None
+                external = getattr(self, 'external_poll', False)
+                poll = getattr(self.bridge, 'poll_ops', None) if guarded and not external else None
                 if poll:
                     poll()
                 self._poll_feedback(cycle, time.monotonic())
@@ -846,7 +904,7 @@ class MotorController:
                         time.sleep(max(0., due - time.monotonic()))
                         if self._running and self.bridge.alive and time.monotonic() - due < .015:
                             poll()
-                elif cycle % 2 == 0 or getattr(self.bridge, 'ops_v2', False):
+                elif not external and (cycle % 2 == 0 or getattr(self.bridge, 'ops_v2', False)):
                     request = getattr(self.bridge, 'request_telemetry', None)
                     if request:
                         request()

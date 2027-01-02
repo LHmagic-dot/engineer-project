@@ -61,7 +61,8 @@ static Timer timer;static struct{uint32_t CFGR;} rcc={1};static CAN_TypeDef can2
 #define __HAL_RCC_GPIOD_CLK_ENABLE() ((void)0)
 #define __HAL_RCC_GPIOE_CLK_ENABLE() ((void)0)
 #define __HAL_RCC_CAN1_CLK_ENABLE() ((void)0)
-#define __HAL_RCC_CAN2_CLK_ENABLE() ((void)0)
+static unsigned can2_clocks;
+#define __HAL_RCC_CAN2_CLK_ENABLE() ((void)++can2_clocks)
 #define __HAL_RCC_TIM4_CLK_ENABLE() ((void)0)
 static bool rx_overrun;
 #define __HAL_CAN_GET_FLAG(h,f) (rx_overrun)
@@ -313,6 +314,13 @@ static void test_yaw_trace(void){
 int main(void){
  MP_Init();assert(sends==0&&can1_sends==0&&pwm_pins_enabled==0&&TIM4->CCER==0);
 #ifdef TEST_DEPLOYED_CONFIG
+ if(RC_CAN2_COMMON_BITRATE==0u){
+  poll_at(1000);
+  assert(!can2_clocks&&!init_count&&!filter_count&&!sends&&!can2_ready&&!can2_fault);
+  assert(!MP_Fault()&&MP_ReadyMask(now)==0);
+  assert(!MP_Output(0,MR_LIFT,250)&&!sends);
+  puts("PASS deployed CAN1-only: CAN2 clock off, no TX, no fault or axes");return 0;
+ }
  assert(RC_CAN2_COMMON_BITRATE==1000000u);
  assert(init_count==1&&filter_count==3);
  assert(MP_ReadyMask(now)==0); /* Inert until actual feedback arrives. */
